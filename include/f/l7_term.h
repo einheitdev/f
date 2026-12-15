@@ -36,6 +36,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -239,6 +240,57 @@ auto OnwardRangesOf(const nlohmann::json& manifest,
                     const std::function<int(const std::string&)>& fd_of,
                     int local4, int local6) -> OnwardRanges;
 
+/// The interfaces an endpoints zone's onward leg from the node may
+/// leave by, per family: those attached to an endpoints zone that
+/// masquerades the family (the uplink), where the masquerade the leg
+/// stands in for would have given the destination the node's address.
+/// Never a pod's veth, the tunnel or WireGuard, which reach cluster
+/// addresses the ranges may miss (another node's address the API does
+/// not list).
+struct OnwardPorts {
+  std::set<int> v4;
+  std::set<int> v6;
+  auto operator==(const OnwardPorts&) const -> bool = default;
+};
+
+/// The ports of the zones a bundle's manifest (`l7`) names for its
+/// onward legs (`terminate.onward`'s `zones` and `zones6`), among
+/// `endpoints` (each attached endpoint's zone and ifindex). A bundle
+/// that names none has none, and every leg is refused.
+auto OnwardPortsOf(const nlohmann::json& manifest,
+                   const std::vector<std::pair<std::string, int>>& endpoints)
+    -> OnwardPorts;
+
+/// The kernel's route for an onward leg's destination: its type
+/// (`RTN_UNICAST`, `RTN_LOCAL`, ...) and the interface it leaves by.
+struct OnwardRoute {
+  uint8_t type = 0;
+  int oif = 0;
+};
+
+/// How the route is asked: as the leg's own socket would be routed (an
+/// output lookup, no source, no mark). nullopt where there is none.
+using RouteLookup =
+    std::function<std::optional<OnwardRoute>(const l7::Tuple& flow)>;
+
+/// The route of a `RTM_GETROUTE` answer (a `RTM_NEWROUTE`), or nullopt
+/// for an error or anything else.
+auto ParseRouteAnswer(std::span<const uint8_t> answer)
+    -> std::optional<OnwardRoute>;
+
+/// The `RTM_GETROUTE` request for `flow`'s destination.
+auto RouteRequest(const l7::Tuple& flow, uint32_t seq) -> NetlinkBytes;
+
+/// The kernel's: `RTM_GETROUTE` over rtnetlink.
+auto KernelRouteLookup() -> RouteLookup;
+
+/// Whether `flow`'s onward leg from the node routes as it should: a
+/// unicast route out of one of `ports` of its family. No route, a
+/// local, blackhole or unreachable one, or one into any other interface
+/// refuses.
+auto OnwardRouteAllowed(const l7::Tuple& flow, const OnwardPorts& ports,
+                        const RouteLookup& lk) -> bool;
+
 /// An endpoints zone's onward leg: a non-blocking TCP socket from the
 /// box's own address (a port and address the kernel picks, no mark:
 /// the node's own connection, as the proxy leg is) to `flow`'s
@@ -286,8 +338,14 @@ struct BrokerState {
   /// Whether such a leg may reach the flow's destination
   /// (`OnwardAllowed`); refused (EPERM) where absent or false.
   std::function<bool(const l7::Tuple& flow)> onward_allowed;
-  /// Told of each leg from the node refused so.
+  /// Whether its route leaves as it should (`OnwardRouteAllowed`),
+  /// asked once the range allows it; refused (`l7::kOnwardRouteRefused`)
+  /// where absent or false.
+  std::function<bool(const l7::Tuple& flow)> onward_route;
+  /// Told of each leg from the node refused so, by either check.
   std::function<void()> refused_onward;
+  /// Told of each refused by its route, besides.
+  std::function<void()> refused_onward_route;
 };
 
 /// How many ports an onward leg from a rewritten source is tried on.
@@ -343,11 +401,18 @@ class L7Broker {
   /// What those legs may reach (`OnwardRanges`); its descriptors are
   /// duplicated here, and the caller keeps its own.
   void SetOnward(const OnwardRanges& ranges);
+  /// The interfaces they may leave by (`OnwardPorts`), as the
+  /// endpoints attached now say.
+  void SetOnwardPorts(OnwardPorts ports);
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
   /// Onward legs from the node refused for their destination.
   [[nodiscard]] auto RefusedOnward() const -> uint64_t {
     return refused_onward_.load();
+  }
+  /// Of those, the ones refused for their route.
+  [[nodiscard]] auto RefusedOnwardRoute() const -> uint64_t {
+    return refused_onward_route_.load();
   }
 
  private:
@@ -365,7 +430,9 @@ class L7Broker {
   std::vector<l7::ProxyAddr> upstreams_;
   std::vector<uint32_t> from_node_;
   OnwardRanges onward_;
+  OnwardPorts onward_ports_;
   std::atomic<uint64_t> refused_onward_{0};
+  std::atomic<uint64_t> refused_onward_route_{0};
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> refused_{0};
 };

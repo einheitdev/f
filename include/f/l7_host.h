@@ -129,6 +129,13 @@ class L7Host {
   /// What to hand f-l7 from the bundle just loaded: sent now to a
   /// connected f-l7, and to the next one that connects.
   void Offer(const ZoneBundleHandles& bundle, const std::string& bundle_dir);
+  /// The interfaces an endpoints zone's onward leg from the node may
+  /// leave by (`OnwardPorts`, f/l7_term.h): fwd's broker refuses a leg
+  /// whose route goes anywhere else. Given again whenever the attached
+  /// endpoints or the bundle change.
+  void SetOnwardPorts(OnwardPorts ports) {
+    broker_.SetOnwardPorts(std::move(ports));
+  }
 
   /// The descriptors the engine's loop polls; -1 when there is none.
   [[nodiscard]] auto ListenFd() const -> int { return listen_fd_; }

@@ -413,6 +413,12 @@ auto SetForwardingFromDatapath(Engine& e, std::string_view when)
 /// contents.
 auto AttachTables(Engine& e) -> void;
 
+/// Tells fwd's broker which interfaces an endpoints zone's onward leg
+/// from the node may leave by (`L7Host::SetOnwardPorts`): those of the
+/// endpoints attached to a zone the loaded bundle's manifest names as
+/// masquerading. After a load and every change of the endpoints.
+auto SyncL7Onward(Engine& e) -> void;
+
 /// Hands f-l7 the bundle just loaded (`L7Host::Offer`), after
 /// AttachTables: the tables its ruleset reads are marked, and those no
 /// loaded object reads are given a map in memory so they take runtime

@@ -34,6 +34,7 @@
 #define INCLUDE_F_L7_BROKER_H_
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -78,6 +79,15 @@ struct BrokerRequest {
 /// `BrokerReply::flags`: fwd destroyed a TIME_WAIT socket in the
 /// onward leg's way.
 inline constexpr uint8_t kBrokerTwDestroyed = 1;
+
+/// `BrokerReply::error` for an endpoints zone's onward leg from the node
+/// that fwd refused: for its destination (a range the node's masquerade
+/// leaves alone, its own address), and, distinct, for its route (it
+/// would leave by another interface than the masquerading zone's: a
+/// pod's veth, the tunnel, WireGuard). Neither is an errno a connect
+/// returns, so f-l7 counts them apart from a far leg that failed.
+inline constexpr int32_t kOnwardRangeRefused = EPERM;
+inline constexpr int32_t kOnwardRouteRefused = EXDEV;
 
 /// A reply: 0 or an errno, and what fwd did on the way.
 struct BrokerReply {

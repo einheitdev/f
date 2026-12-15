@@ -493,12 +493,19 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
         Bump(cnt.term_proxied);
       }
     }
-    if (!up && d.state == State::kAllow && up.error() == EPERM) {
+    if (!up && d.state == State::kAllow &&
+        (up.error() == kOnwardRangeRefused ||
+         up.error() == kOnwardRouteRefused)) {
       // fwd refused the onward leg for its destination: the node would
       // not have given it the node's address (an endpoints zone's leg
       // to a pod, a node, the cluster's own ranges, a link-local
-      // service). Reset, and a drop by the rule that allowed it.
+      // service), or its route would not leave by the interface the
+      // node masquerades on. Reset, and a drop by the rule that
+      // allowed it.
       Bump(cnt.term_onward_refused);
+      if (up.error() == kOnwardRouteRefused) {
+        Bump(cnt.term_onward_refused_route);
+      }
       Refused(c, d, facts, now);
       End(c, true);
       return;

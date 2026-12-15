@@ -260,6 +260,7 @@ TEST(L7TermBroker, AnEndpointsZonesConnectionGoesOnFromTheNode) {
   auto st = State(entry);
   st.from_node = [](uint32_t zone) { return zone == 0x8EC19E4D; };
   st.onward_allowed = [](const l7::Tuple&) { return true; };
+  st.onward_route = [](const l7::Tuple&) { return true; };
   st.upstream = [](const l7::ProxyAddr&) { return true; };
   l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 6, .flow = Flow()};
   int fd = -1;
@@ -329,6 +330,175 @@ TEST(L7TermBroker, ALegFromTheNodeGoesOnlyWhereTheNodeWouldMasquerade) {
   EXPECT_EQ(AnswerBroker(req, st, ops, 0x1000, &fd).error, EPERM);
   EXPECT_EQ(refused, 2);
   EXPECT_TRUE(k.from_node.empty());
+}
+
+TEST(L7TermBroker, ALegFromTheNodeLeavesOnlyByTheMasqueradingZone) {
+  // A destination the ranges let by whose route goes elsewhere than the
+  // uplink (another node's address the API does not list, through the
+  // tunnel or WireGuard; a pod's veth): refused with its own errno,
+  // counted with the range's refusals and apart, and asked only after
+  // the range allowed it.
+  FakeKernel k;
+  auto ops = k.Ops();
+  auto entry = Entry();
+  entry.l7_base = 7;
+  auto st = State(entry);
+  st.from_node = [](uint32_t zone) { return zone == 7; };
+  bool range = true;
+  st.onward_allowed = [&range](const l7::Tuple&) { return range; };
+  int routes_asked = 0;
+  st.onward_route = [&routes_asked](const l7::Tuple&) {
+    ++routes_asked;
+    return false;
+  };
+  int refused = 0;
+  int by_route = 0;
+  st.refused_onward = [&refused] { ++refused; };
+  st.refused_onward_route = [&by_route] { ++by_route; };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 9, .flow = Flow()};
+  int fd = -1;
+  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(no.error, l7::kOnwardRouteRefused);
+  EXPECT_EQ(no.error, EXDEV);
+  EXPECT_EQ(fd, -1);
+  EXPECT_EQ(refused, 1);
+  EXPECT_EQ(by_route, 1);
+  EXPECT_TRUE(k.from_node.empty());
+  // No check given: refused all the same.
+  st.onward_route = nullptr;
+  EXPECT_EQ(AnswerBroker(req, st, ops, 0x1000, &fd).error, EXDEV);
+  EXPECT_EQ(refused, 2);
+  EXPECT_EQ(by_route, 2);
+  // The range first: a destination it refuses is not routed at all.
+  st.onward_route = [&routes_asked](const l7::Tuple&) {
+    ++routes_asked;
+    return true;
+  };
+  range = false;
+  EXPECT_EQ(AnswerBroker(req, st, ops, 0x1000, &fd).error, EPERM);
+  EXPECT_EQ(routes_asked, 1);
+  EXPECT_EQ(by_route, 2);
+  // Both allow: the leg is made.
+  range = true;
+  auto yes = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(yes.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  EXPECT_EQ(k.from_node.size(), 1U);
+}
+
+TEST(L7TermOnward, ARouteOutOfTheMasqueradingZoneOnly) {
+  // The uplink is ifindex 2 (both families), a pod's veth 9, the
+  // tunnel 5, WireGuard 6.
+  OnwardPorts ports{.v4 = {2}, .v6 = {2}};
+  std::optional<OnwardRoute> route;
+  l7::Tuple asked;
+  RouteLookup lk = [&](const l7::Tuple& flow) {
+    asked = flow;
+    return route;
+  };
+  route = OnwardRoute{.type = RTN_UNICAST, .oif = 2};
+  EXPECT_TRUE(OnwardRouteAllowed(Flow(), ports, lk));
+  EXPECT_EQ(asked.daddr, Flow().daddr);
+  for (int oif : {9, 5, 6, 0}) {
+    route = OnwardRoute{.type = RTN_UNICAST, .oif = oif};
+    EXPECT_FALSE(OnwardRouteAllowed(Flow(), ports, lk)) << oif;
+  }
+  // Out of the uplink, but not a unicast route: the node's own address,
+  // a blackhole, an unreachable or prohibited destination.
+  for (uint8_t type : {RTN_LOCAL, RTN_BLACKHOLE, RTN_UNREACHABLE,
+                       RTN_PROHIBIT, RTN_BROADCAST}) {
+    route = OnwardRoute{.type = type, .oif = 2};
+    EXPECT_FALSE(OnwardRouteAllowed(Flow(), ports, lk)) << int{type};
+  }
+  // No route at all.
+  route = std::nullopt;
+  EXPECT_FALSE(OnwardRouteAllowed(Flow(), ports, lk));
+  // A family no zone masquerades, no ports, no lookup.
+  route = OnwardRoute{.type = RTN_UNICAST, .oif = 2};
+  auto v6 = Flow();
+  v6.family = l7::kFamilyIpv6;
+  EXPECT_TRUE(OnwardRouteAllowed(v6, ports, lk));
+  EXPECT_FALSE(OnwardRouteAllowed(v6, OnwardPorts{.v4 = {2}}, lk));
+  EXPECT_FALSE(OnwardRouteAllowed(Flow(), OnwardPorts{}, lk));
+  EXPECT_FALSE(OnwardRouteAllowed(Flow(), ports, nullptr));
+}
+
+TEST(L7TermOnward, ThePortsAreTheMasqueradingZonesEndpoints) {
+  auto m = nlohmann::json::parse(R"({"terminate": {"onward": {
+      "masquerade": ["cluster"], "masquerade6": ["cluster6"],
+      "zones": ["uplink"], "zones6": ["uplink"]}}})");
+  std::vector<std::pair<std::string, int>> eps = {
+      {"pods", 9}, {"pods", 10}, {"uplink", 2}, {"tunnel", 5}, {"wg", 6}};
+  EXPECT_EQ(OnwardPortsOf(m, eps), (OnwardPorts{.v4 = {2}, .v6 = {2}}));
+  // IPv4 alone masqueraded.
+  m["terminate"]["onward"]["zones6"] = nlohmann::json::array();
+  EXPECT_EQ(OnwardPortsOf(m, eps), (OnwardPorts{.v4 = {2}}));
+  // The uplink not attached (yet): no port, every leg refused.
+  EXPECT_EQ(OnwardPortsOf(m, {{"pods", 9}}), OnwardPorts{});
+  // A bundle that names no zones (compiled before they were named).
+  auto old = nlohmann::json::parse(
+      R"({"terminate": {"onward": {"masquerade": ["cluster"]}}})");
+  EXPECT_EQ(OnwardPortsOf(old, eps), OnwardPorts{});
+  EXPECT_EQ(OnwardPortsOf(nlohmann::json::object(), eps), OnwardPorts{});
+}
+
+TEST(L7TermOnward, TheKernelsRouteIsAskedAndReadAsIpRouteGetDoes) {
+  auto req = RouteRequest(Flow(), 7);
+  nlmsghdr h{};
+  std::memcpy(&h, req.data(), sizeof(h));
+  EXPECT_EQ(h.nlmsg_type, RTM_GETROUTE);
+  EXPECT_EQ(h.nlmsg_len, req.size());
+  rtmsg rt{};
+  std::memcpy(&rt, req.data() + NLMSG_HDRLEN, sizeof(rt));
+  EXPECT_EQ(rt.rtm_family, AF_INET);
+  EXPECT_EQ(rt.rtm_dst_len, 32);
+  rtattr a{};
+  size_t at = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(rtmsg));
+  std::memcpy(&a, req.data() + at, sizeof(a));
+  EXPECT_EQ(a.rta_type, RTA_DST);
+  EXPECT_EQ(a.rta_len, RTA_LENGTH(4));
+  EXPECT_EQ(std::memcmp(req.data() + at + RTA_LENGTH(0), Flow().daddr.data(),
+                        4),
+            0);
+  // The answer: a unicast route out of ifindex 4, its attributes in any
+  // order.
+  std::vector<uint8_t> ans(NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(rtmsg)));
+  rtmsg out{};
+  out.rtm_family = AF_INET;
+  out.rtm_type = RTN_UNICAST;
+  std::memcpy(ans.data() + NLMSG_HDRLEN, &out, sizeof(out));
+  auto attr = [&ans](uint16_t type, uint32_t v) {
+    rtattr r{};
+    r.rta_type = type;
+    r.rta_len = RTA_LENGTH(sizeof(v));
+    size_t at = ans.size();
+    ans.resize(at + RTA_ALIGN(r.rta_len));
+    std::memcpy(ans.data() + at, &r, sizeof(r));
+    std::memcpy(ans.data() + at + RTA_LENGTH(0), &v, sizeof(v));
+  };
+  attr(RTA_TABLE, 254);
+  attr(RTA_OIF, 4);
+  nlmsghdr ah{};
+  ah.nlmsg_type = RTM_NEWROUTE;
+  ah.nlmsg_len = static_cast<uint32_t>(ans.size());
+  std::memcpy(ans.data(), &ah, sizeof(ah));
+  auto got = ParseRouteAnswer(ans);
+  ASSERT_TRUE(got.has_value());
+  EXPECT_EQ(got->type, RTN_UNICAST);
+  EXPECT_EQ(got->oif, 4);
+  // An error, or a message cut short: no route.
+  ah.nlmsg_type = NLMSG_ERROR;
+  std::memcpy(ans.data(), &ah, sizeof(ah));
+  EXPECT_FALSE(ParseRouteAnswer(ans).has_value());
+  EXPECT_FALSE(ParseRouteAnswer(std::span(ans).first(8)).has_value());
+  // IPv6 asks with the whole address.
+  auto v6 = Flow();
+  v6.family = l7::kFamilyIpv6;
+  auto req6 = RouteRequest(v6, 8);
+  std::memcpy(&rt, req6.data() + NLMSG_HDRLEN, sizeof(rt));
+  EXPECT_EQ(rt.rtm_family, AF_INET6);
+  EXPECT_EQ(rt.rtm_dst_len, 128);
 }
 
 auto To(std::array<uint8_t, 16> daddr, uint8_t family) -> l7::Tuple {

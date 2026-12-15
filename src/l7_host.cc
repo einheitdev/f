@@ -850,6 +850,7 @@ auto L7Host::Status() const -> nlohmann::json {
             {"table", settings_.term.table},
             {"broker_served", broker_.Served()},
             {"broker_refused_onward", broker_.RefusedOnward()},
+            {"broker_refused_onward_route", broker_.RefusedOnwardRoute()},
             {"broker_refused", broker_.Refused()},
             {"drained", drained_}}},
           {"socket", settings_.socket},

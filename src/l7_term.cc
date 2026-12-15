@@ -585,6 +585,106 @@ auto OnwardRangesOf(const nlohmann::json& manifest,
   return r;
 }
 
+auto OnwardPortsOf(const nlohmann::json& manifest,
+                   const std::vector<std::pair<std::string, int>>& endpoints)
+    -> OnwardPorts {
+  OnwardPorts ports;
+  if (!manifest.is_object() || !manifest.contains("terminate")) {
+    return ports;
+  }
+  const auto& t = manifest["terminate"];
+  if (!t.is_object() || !t.contains("onward") || !t["onward"].is_object()) {
+    return ports;
+  }
+  const auto& o = t["onward"];
+  for (auto [key, out] : {std::pair{"zones", &ports.v4},
+                          std::pair{"zones6", &ports.v6}}) {
+    if (!o.contains(key) || !o[key].is_array()) {
+      continue;
+    }
+    for (const auto& zone : o[key]) {
+      if (!zone.is_string()) {
+        continue;
+      }
+      for (const auto& [ep_zone, ifindex] : endpoints) {
+        if (ep_zone == zone.get<std::string>() && ifindex > 0) {
+          out->insert(ifindex);
+        }
+      }
+    }
+  }
+  return ports;
+}
+
+auto ParseRouteAnswer(std::span<const uint8_t> answer)
+    -> std::optional<OnwardRoute> {
+  if (answer.size() < NLMSG_HDRLEN + sizeof(rtmsg)) {
+    return std::nullopt;
+  }
+  nlmsghdr h{};
+  std::memcpy(&h, answer.data(), sizeof(h));
+  if (h.nlmsg_type != RTM_NEWROUTE || h.nlmsg_len > answer.size() ||
+      h.nlmsg_len < NLMSG_HDRLEN + sizeof(rtmsg)) {
+    return std::nullopt;
+  }
+  rtmsg rt{};
+  std::memcpy(&rt, answer.data() + NLMSG_HDRLEN, sizeof(rt));
+  OnwardRoute route;
+  route.type = rt.rtm_type;
+  size_t at = NLMSG_HDRLEN + Align(sizeof(rtmsg));
+  while (at + sizeof(rtattr) <= h.nlmsg_len) {
+    rtattr a{};
+    std::memcpy(&a, answer.data() + at, sizeof(a));
+    if (a.rta_len < sizeof(rtattr) || at + a.rta_len > h.nlmsg_len) {
+      break;
+    }
+    if (a.rta_type == RTA_OIF && a.rta_len >= RTA_LENGTH(sizeof(uint32_t))) {
+      uint32_t oif = 0;
+      std::memcpy(&oif, answer.data() + at + RTA_LENGTH(0), sizeof(oif));
+      route.oif = static_cast<int>(oif);
+    }
+    at += RTA_ALIGN(a.rta_len);
+  }
+  return route;
+}
+
+auto RouteRequest(const l7::Tuple& flow, uint32_t seq) -> NetlinkBytes {
+  // As `ip route get <destination>` asks: an output lookup, the answer
+  // the leg's own unbound, unmarked socket would be routed by.
+  NlMsg m(RTM_GETROUTE, 0, seq);
+  rtmsg rt{};
+  bool v4 = flow.family == l7::kFamilyIpv4;
+  rt.rtm_family = v4 ? AF_INET : AF_INET6;
+  rt.rtm_dst_len = v4 ? 32 : 128;
+  m.Body(rt);
+  m.Attr(RTA_DST, flow.daddr.data(), v4 ? 4 : 16);
+  return m.Done();
+}
+
+auto KernelRouteLookup() -> RouteLookup {
+  return [](const l7::Tuple& flow) -> std::optional<OnwardRoute> {
+    NetlinkBytes answer;
+    if (Talk(NETLINK_ROUTE, RouteRequest(flow, 1), &answer) != 0) {
+      return std::nullopt;
+    }
+    return ParseRouteAnswer(answer);
+  };
+}
+
+auto OnwardRouteAllowed(const l7::Tuple& flow, const OnwardPorts& ports,
+                        const RouteLookup& lk) -> bool {
+  if (!lk) {
+    return false;
+  }
+  const auto& allowed =
+      flow.family == l7::kFamilyIpv4 ? ports.v4 : ports.v6;
+  if (allowed.empty()) {
+    return false;
+  }
+  auto route = lk(flow);
+  return route && route->type == RTN_UNICAST && allowed.contains(route->oif);
+}
+
 auto OpenFromNode(const l7::Tuple& flow) -> std::expected<int, int> {
   l7::ProxyAddr to;
   to.family = flow.family;
@@ -862,7 +962,21 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
       if (state.refused_onward) {
         state.refused_onward();
       }
-      reply.error = EPERM;
+      reply.error = l7::kOnwardRangeRefused;
+      return reply;
+    }
+    // And only where its route leaves by the masquerading zone's
+    // interface: a destination the ranges miss (another node's address
+    // the API does not list, reached through the tunnel or WireGuard; a
+    // pod's) would otherwise see the node where it should see the pod.
+    if (!state.onward_route || !state.onward_route(req.flow)) {
+      if (state.refused_onward) {
+        state.refused_onward();
+      }
+      if (state.refused_onward_route) {
+        state.refused_onward_route();
+      }
+      reply.error = l7::kOnwardRouteRefused;
       return reply;
     }
     auto s = ops.from_node(req.flow);
@@ -960,6 +1074,11 @@ void L7Broker::SetOnward(const OnwardRanges& ranges) {
   onward_.local6 = dup(ranges.local6);
 }
 
+void L7Broker::SetOnwardPorts(OnwardPorts ports) {
+  std::lock_guard lock(mu_);
+  onward_ports_ = std::move(ports);
+}
+
 void L7Broker::Run() {
   while (!stop_.load()) {
     pollfd p{.fd = sock_, .events = POLLIN, .revents = 0};
@@ -995,7 +1114,13 @@ void L7Broker::Run() {
       state.onward_allowed = [this](const l7::Tuple& flow) {
         return OnwardAllowed(flow, onward_, KernelOnwardLookups());
       };
+      state.onward_route = [this](const l7::Tuple& flow) {
+        return OnwardRouteAllowed(flow, onward_ports_, KernelRouteLookup());
+      };
       state.refused_onward = [this] { refused_onward_.fetch_add(1); };
+      state.refused_onward_route = [this] {
+        refused_onward_route_.fetch_add(1);
+      };
       reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }
     (reply.error == 0 ? served_ : refused_).fetch_add(1);

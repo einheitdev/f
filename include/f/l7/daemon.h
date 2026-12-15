@@ -255,6 +255,10 @@ struct Counters {
   /// An onward leg fwd refused for its destination (an endpoints zone's
   /// destination the node would not have masqueraded for).
   std::atomic<uint64_t> term_onward_refused{0};
+  /// Of those, the ones fwd refused for their route: the leg would have
+  /// left by another interface than the masquerading zone's (a pod's
+  /// veth, the tunnel, WireGuard).
+  std::atomic<uint64_t> term_onward_refused_route{0};
   std::atomic<uint64_t> term_tw_destroyed{0};
   std::atomic<uint64_t> term_closed{0};
   std::atomic<uint64_t> term_reset{0};

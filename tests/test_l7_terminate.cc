@@ -221,7 +221,7 @@ class LocalDialer : public Dialer {
   auto Onward(const Tuple& flow) -> std::expected<int, int> override {
     onward_to.store(flow.dport);
     if (refuse_onward) {
-      return std::unexpected(EPERM);
+      return std::unexpected(refuse_with);
     }
     return Start(origin);
   }
@@ -253,6 +253,8 @@ class LocalDialer : public Dialer {
   bool fail_proxy = false;
   /// fwd refuses the onward leg for its destination.
   bool refuse_onward = false;
+  /// The errno fwd refuses it with.
+  int refuse_with = EPERM;
   std::atomic<uint16_t> onward_to{0};
   std::mutex mu;
   std::vector<std::string> proxied;
@@ -631,8 +633,44 @@ TEST_F(TerminatorTest, AnOnwardLegFwdRefusesIsAResetAndADrop) {
   EXPECT_EQ(d.name, "www.example.com");
   EXPECT_TRUE(d.refused);
   EXPECT_EQ(Count(shared_->counters.term_onward_refused), 1U);
+  EXPECT_EQ(Count(shared_->counters.term_onward_refused_route), 0U);
   EXPECT_EQ(Count(shared_->counters.term_onward), 0U);
   EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0U);
+}
+
+TEST_F(TerminatorTest, AnOnwardLegRefusedForItsRouteIsCountedApart) {
+  // fwd refuses the leg because its route would not leave by the
+  // masquerading zone's interface (EXDEV): a reset and a drop as for
+  // its destination, counted with those and apart.
+  dialer_.refuse_onward = true;
+  dialer_.refuse_with = kOnwardRouteRefused;
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, testing::TypicalHello("www.example.com"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  ASSERT_TRUE(Eventually([&] { return !drops_.All().empty(); }));
+  EXPECT_TRUE(drops_.All().front().refused);
+  EXPECT_EQ(Count(shared_->counters.term_onward_refused), 1U);
+  EXPECT_EQ(Count(shared_->counters.term_onward_refused_route), 1U);
+  EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0U);
+}
+
+TEST_F(TerminatorTest, AFarLegThatFailsIsNotARefusal) {
+  // A connect that fails at once (no route on the node) is a far leg
+  // that failed, not fwd's refusal.
+  dialer_.refuse_onward = true;
+  dialer_.refuse_with = ENETUNREACH;
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, testing::TypicalHello("www.example.com"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_connect_failed) == 1; }));
+  EXPECT_EQ(Count(shared_->counters.term_onward_refused), 0U);
 }
 
 TEST_F(TerminatorTest, NoPickAtTheTailIsAReset) {

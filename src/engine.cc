@@ -1157,12 +1157,12 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
       auto addrs = MakeBpfEndpointAddressMap(
           e.zone_bundle.endpoint_addr4_fd, e.zone_bundle.endpoint_addr6_fd);
-      if (attach) {
-        return AttachEndpoint(e.endpoints, e.zone_bundle, map.get(),
-                              *ep_req, addrs.get()).dump();
-      }
-      return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname,
-                            addrs.get()).dump();
+      auto reply = attach ? AttachEndpoint(e.endpoints, e.zone_bundle,
+                                           map.get(), *ep_req, addrs.get())
+                          : DetachEndpoint(e.endpoints, map.get(),
+                                           ep_req->ifname, addrs.get());
+      SyncL7Onward(e);
+      return reply.dump();
     }
     case Cmd::kGetFlowEvents: {
       return FlowEventsAnswer(e, req_str.substr(1)).dump();
@@ -1194,8 +1194,18 @@ auto HandleRequest(Engine& e, const std::string& req_str)
 
 }  // namespace
 
+auto SyncL7Onward(Engine& e) -> void {
+  std::vector<std::pair<std::string, int>> attached;
+  attached.reserve(e.endpoints.endpoints.size());
+  for (const auto& [name, ep] : e.endpoints.endpoints) {
+    attached.emplace_back(ep.zone, ep.ifindex);
+  }
+  e.l7.SetOnwardPorts(OnwardPortsOf(e.zone_bundle.l7_manifest, attached));
+}
+
 auto OfferL7(Engine& e, const std::string& bundle_dir) -> void {
   e.l7.Offer(e.zone_bundle, bundle_dir);
+  SyncL7Onward(e);
   if (const auto n = AdoptL7Tables(e.tables, e.l7.TableNames()); n > 0) {
     spdlog::info("f-l7: {} table(s) only f-l7 reads take runtime writes "
                  "through their files",
@@ -1247,6 +1257,7 @@ auto AttachEndpoints(Engine& e, std::string_view when) -> void {
       RebindEndpoints(e.endpoints, e.zone_bundle, map.get(), addrs.get());
   spdlog::info("{}: {} endpoint(s) moved onto this bundle's programs, {} "
                "dropped", when, report.moved, report.dropped.size());
+  SyncL7Onward(e);
 }
 
 auto HandleControlRequest(Engine& e, const std::string& req)
@@ -1383,6 +1394,7 @@ auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
     auto d = PruneVanishedEndpoints(e.endpoints, map.get(), addrs.get());
     dropped.insert(dropped.end(), d.begin(), d.end());
   }
+  if (!dropped.empty()) SyncL7Onward(e);
   return dropped;
 }
 
