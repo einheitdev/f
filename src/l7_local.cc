@@ -257,6 +257,21 @@ auto SyncInjectPorts(int fd, const std::map<uint32_t, uint8_t>& want,
   return error;
 }
 
+auto ForgetInjectPorts(int fd, const std::vector<int>& ifindexes,
+                       const InjectPortOps& ops) -> std::string {
+  if (fd < 0) return "";
+  std::string error;
+  for (int idx : ifindexes) {
+    if (idx <= 0) continue;
+    if (int err = ops.erase(fd, static_cast<uint32_t>(idx));
+        err != 0 && error.empty()) {
+      error = std::format("removing port {} failed: {}", idx,
+                          std::strerror(-err));
+    }
+  }
+  return error;
+}
+
 auto KernelInjectSealOps() -> InjectSealOps {
   return {.read = ReadSeal, .write = WriteSeal, .random = RandomSeal};
 }

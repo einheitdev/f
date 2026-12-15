@@ -122,6 +122,15 @@ auto KernelInjectPortOps() -> InjectPortOps;
 auto SyncInjectPorts(int fd, const std::map<uint32_t, uint8_t>& want,
                      const InjectPortOps& ops) -> std::string;
 
+/// Take `ifindexes` out of the map `fd` (-1: none): ports whose XDP fwd
+/// has just taken off. The map is pinned and the guard outlives fwd, so
+/// a port left in it as generic would have f-l7's frames sealed into a
+/// stack that has no program to cut the seal off (and as native, turned
+/// into an ingress that no longer has the park's judgement behind it).
+/// "" on success, or the first removal that failed.
+auto ForgetInjectPorts(int fd, const std::vector<int>& ifindexes,
+                       const InjectPortOps& ops) -> std::string;
+
 /// The seal (`f::l7::kSealMap`): 16 random bytes in one slot, which
 /// the link guard appends to a frame it turns into a generic-XDP
 /// port's ingress, and by which the zone's program knows that frame

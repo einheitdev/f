@@ -267,6 +267,17 @@ TEST(L7InjectTest, AFailedWriteIsSaidAndTheRestWritten) {
   EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{4, kG}}));
 }
 
+TEST(L7InjectTest, APortWhoseXdpCameOffIsTakenOut) {
+  FakeInject k;
+  k.map = {{2, kN}, {4, kG}, {5, kG}};
+  EXPECT_EQ(ForgetInjectPorts(3, {4, 5, 9}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}}));
+  // No map, or no port: nothing to do.
+  EXPECT_EQ(ForgetInjectPorts(-1, {2}, k.Ops()), "");
+  EXPECT_EQ(ForgetInjectPorts(3, {}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}}));
+}
+
 TEST(L7InjectTest, EveryZonePortWithItsMode) {
   std::vector<XdpPortReport> ports(4);
   ports[0].ifindex = 2;

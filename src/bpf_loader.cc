@@ -3877,11 +3877,13 @@ auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {
   // no mode flag reached only the native slot, returned success with a
   // generic program still on the port, and the record went: the next
   // start found a program it could not name and refused the port.
+  std::vector<int> bare;
   for (const auto& prog : handles.programs) {
     const uint32_t our_id = ProgramIdOf(prog.prog_fd);
     for (int ifindex : prog.ifindexes) {
       const auto r =
           DetachOwnXdp(KernelXdpPorts(), ifindex, our_id, prog.prog_fd);
+      if (r.outcome != XdpDetachOutcome::kFailed) bare.push_back(ifindex);
       if (r.outcome == XdpDetachOutcome::kFailed) {
         spdlog::error(
             "zone '{}' could not be detached from ifindex {}: {}. The "
@@ -3897,6 +3899,13 @@ auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {
         ForgetAttachedXdp(handles.pin_root, ifindex);
       }
     }
+  }
+  // A port with no XDP of ours is no port the link guard may turn
+  // f-l7's frames into: the map is pinned and the guard outlives fwd.
+  if (const auto err = ForgetInjectPorts(handles.l7_inject_fd, bare,
+                                         KernelInjectPortOps());
+      !err.empty()) {
+    spdlog::warn("Layer 7: the zone ports' XDP modes: {}", err);
   }
   // After the XDP programs: nothing is passed up to them any more.
   DetachL7Companions(KernelTcIngress(), handles.l7_companions);
