@@ -430,6 +430,29 @@ redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
 assert HAIRPIN_POLICY != COMPAT_POLICY
 
+# The same, as `einheit-f set forward wan tcp 443 10.0.2.5:443 hairpin`
+# and the console's "Also from inside" write it (src/policy/edit.cc,
+# AddForward; tests/test_policy_edit.cc pins the text): the forward's
+# guard on the public address, a dnat and an snat to the box's DMZ
+# address, a redirect back into the DMZ, and one for the server's
+# answer to the box, which the de-NAT pass gives back to the client.
+SET_FORWARD_HAIRPIN_POLICY = COMPAT_POLICY.replace(
+    """@xdp(dmz)
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""", f"""@xdp(dmz)
+# tcp/443 on {WAN1} from dmz itself -> {DMZ_SERVER}:443 (hairpin)
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+snat to {DMZ_BOX} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+redirect to dmz if pkt.proto == tcp and pkt.src_ip == {DMZ_SERVER} and
+  pkt.src_port == 443 and pkt.dst_ip == {DMZ_BOX}
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""")
+assert SET_FORWARD_HAIRPIN_POLICY != COMPAT_POLICY
+
 # `proxy to` (LAYER7_REDESIGN.md § 12): HAProxy in the DMZ, a web
 # frontend reading the PROXY v2 header and answering what it read, and a
 # TLS one passing the connection on to the server. Routed, no
@@ -2492,6 +2515,41 @@ def scenario_hairpin_dmz(b):
   check("a hairpinned connection holds both mappings",
         (DMZ_SERVER, DMZ_SERVER, "dnat") in pairs and
         (DMZ_SERVER, DMZ_BOX, "snat") in pairs, ts)
+  scenario_hairpin_set_forward(b)
+
+
+def scenario_hairpin_set_forward(b):
+  """The hairpin as `set forward ... hairpin` writes it: the reply sent
+  back into the segment by a rule on the server's answer to the box,
+  not by a redirect of the whole subnet."""
+  print("hairpin: as `set forward ... hairpin` writes it")
+  if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY, "hairpinfwd"):
+    return
+  for i in range(3):
+    before = len(b.server_records(b.dmz_log))
+    rc, body, took = b.curl("https://www.good.example/", "www.good.example",
+                            443, addr=WAN1, ns=b.dmz)
+    got = new_records(b, b.dmz_log, before)
+    check(f"connection {i + 1}: the DMZ host gets its own server's answer "
+          "by the public address", rc == 0 and "sni=www.good.example" in
+          body, (rc, body, took))
+    check(f"connection {i + 1}: the server saw the box's DMZ address",
+          got and got[-1].get("peer") == DMZ_BOX, got)
+  rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("the LAN still reaches the internet", rc == 0, rc)
+  # The control: without the rule for the server's answer it goes on
+  # out of the uplink, and the DMZ host never hears back.
+  reply = (f"redirect to dmz if pkt.proto == tcp and pkt.src_ip == "
+           f"{DMZ_SERVER} and\n  pkt.src_port == 443 and pkt.dst_ip == "
+           f"{DMZ_BOX}\n")
+  assert reply in SET_FORWARD_HAIRPIN_POLICY
+  if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY.replace(reply, ""),
+                    "hairpinfwd_noreply"):
+    return
+  rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                    addr=WAN1, ns=b.dmz, timeout=2)
+  check("control: without the reply's rule the DMZ host gets no answer",
+        rc != 0, rc)
 
 
 def scenario_ipv6route(b):

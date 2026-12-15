@@ -32,6 +32,9 @@
     form.elements.target_port.value =
         fresh || v.target_port === v.port ? '' : v.target_port;
     form.elements.from.value = fresh ? '' : (v.from || '');
+    form.elements.hairpin.checked = !fresh && Boolean(v.hairpin);
+    form.elements.hairpin_public.value =
+        fresh ? '' : (v.hairpin_public || '');
     $('#forward-title').textContent = fresh
         ? 'New port forward'
         : 'Forward of ' + v.proto + '/' + v.port + ' on ' + v.zone;

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -532,6 +534,151 @@ auto ForwardSpec::Refusal() const -> std::string {
   return "";
 }
 
+auto ForwardSpec::HairpinCondition() const -> std::string {
+  return std::format("pkt.proto == {} and pkt.dst_ip == {} and "
+                     "pkt.dst_port == {}",
+                     proto, hairpin_public, port);
+}
+
+auto ForwardSpec::HairpinReplyCondition() const -> std::string {
+  return std::format("pkt.proto == {} and pkt.src_ip == {} and "
+                     "pkt.src_port == {} and pkt.dst_ip == {}",
+                     proto, target_ip, target_port, hairpin_source);
+}
+
+namespace {
+
+/// The hairpin of `spec` into the inside zone's block of `document`:
+/// at the top of its guarded region, refused when it is there already.
+auto AddHairpin(std::string_view document, const ForwardSpec& spec)
+    -> std::expected<std::string, std::string> {
+  if (spec.hairpin_public.empty() != spec.hairpin_source.empty()) {
+    return std::unexpected(std::string(
+        "a hairpin needs the public address its clients connect to and "
+        "the box's own address on their segment"));
+  }
+  auto lines = SplitLines(document);
+  auto view = ReadPolicy(document);
+  auto header = LocateBlock(lines, view, spec.inside_zone);
+  if (!header) {
+    return std::unexpected(std::format(
+        "the hairpin goes in zone '{}''s block, which is not in this "
+        "file: {}",
+        spec.inside_zone, header.error()));
+  }
+  const auto cond = spec.HairpinCondition();
+  for (const auto* s : view.InZone(spec.inside_zone)) {
+    if (s->verb == Verb::kTranslate && s->text.ends_with(cond)) {
+      return std::unexpected(std::format(
+          "zone '{}' already reaches {}/{} on {}, at position {}",
+          spec.inside_zone, spec.proto, spec.port, spec.hairpin_public,
+          s->index));
+    }
+  }
+  auto [begin, end] = BlockRange(lines, *header);
+  Lines block = {
+      std::format("# {}/{} on {} from {} itself -> {}:{} (hairpin)",
+                  spec.proto, spec.port, spec.hairpin_public,
+                  spec.inside_zone, spec.target_ip, spec.target_port),
+      std::format("dnat to {}:{} if {}", spec.target_ip, spec.target_port,
+                  cond),
+      std::format("snat to {} if {}", spec.hairpin_source, cond),
+      std::format("redirect to {} if {}", spec.inside_zone, cond),
+      std::format("redirect to {} if {}", spec.inside_zone,
+                  spec.HairpinReplyCondition()),
+  };
+  auto slot = TopOfGuardedRegion(lines, spec.inside_zone, begin, end, view);
+  InsertAt(&lines, slot, block);
+  return Join(lines);
+}
+
+}  // namespace
+
+namespace {
+
+/// The hairpin `AddHairpin` wrote for the forward of `proto`/`port` to
+/// `target` (`<ip>:<port>`) into `inside`'s block, taken out: the
+/// document without it and the statements removed, or nullopt when
+/// that block holds none.
+auto RemoveHairpin(std::string_view document, const std::string& inside,
+                   const std::string& proto, int port,
+                   const std::string& target)
+    -> std::optional<std::pair<std::string, std::vector<std::string>>> {
+  auto lines = SplitLines(document);
+  const auto view = ReadPolicy(document);
+  const auto stmts = view.InZone(inside);
+  const std::regex dnat(std::format(
+      R"(^dnat to {} if pkt\.proto == {} and pkt\.dst_ip == (\S+) and )"
+      R"(pkt\.dst_port == {}$)",
+      std::regex_replace(target, std::regex(R"(\.)"), R"(\.)"), proto,
+      port));
+  std::string pub;
+  for (const auto* s : stmts) {
+    std::smatch m;
+    if (s->verb == Verb::kTranslate && std::regex_match(s->text, m, dnat)) {
+      pub = m[1];
+      break;
+    }
+  }
+  if (pub.empty()) return std::nullopt;
+  const auto cond = std::format(
+      "pkt.proto == {} and pkt.dst_ip == {} and pkt.dst_port == {}", proto,
+      pub, port);
+  std::string source;
+  for (const auto* s : stmts) {
+    if (s->verb == Verb::kTranslate && s->text.starts_with("snat to ") &&
+        s->text.ends_with(" if " + cond)) {
+      source = s->text.substr(8, s->text.find(' ', 8) - 8);
+    }
+  }
+  const auto colon = target.rfind(':');
+  const auto reply = std::format(
+      "redirect to {} if pkt.proto == {} and pkt.src_ip == {} and "
+      "pkt.src_port == {} and pkt.dst_ip == {}",
+      inside, proto, target.substr(0, colon), target.substr(colon + 1),
+      source);
+  std::vector<const Statement*> hits;
+  for (const auto* s : stmts) {
+    const bool ours =
+        (s->verb == Verb::kTranslate || s->verb == Verb::kRedirect) &&
+        s->text.ends_with(" if " + cond);
+    if (ours || (!source.empty() && s->text == reply)) hits.push_back(s);
+  }
+  std::vector<std::string> removed;
+  const auto own_comment = std::format("# {}/{} on {} from {} itself -> ",
+                                       proto, port, pub, inside);
+  std::sort(hits.begin(), hits.end(),
+            [](const auto* a, const auto* b) { return a->line > b->line; });
+  std::size_t stood = lines.size();
+  for (const auto* h : hits) {
+    removed.insert(removed.begin(), h->text);
+    auto at = static_cast<std::size_t>(h->line) - 1;
+    auto n = static_cast<std::size_t>(h->lines);
+    if (at >= 1) {
+      const auto& above = lines[at - 1];
+      const auto first = above.find_first_not_of(" \t");
+      if (first != std::string::npos &&
+          std::string_view(above).substr(first).starts_with(own_comment)) {
+        --at;
+        ++n;
+      }
+    }
+    lines.erase(lines.begin() + static_cast<long>(at),
+                lines.begin() + static_cast<long>(at + n));
+    stood = at;
+  }
+  const auto blank = [&lines](std::size_t i) {
+    return lines[i].find_first_not_of(" \t") == std::string::npos;
+  };
+  while (stood >= 1 && stood < lines.size() && blank(stood) &&
+         blank(stood - 1)) {
+    lines.erase(lines.begin() + static_cast<long>(stood));
+  }
+  return std::pair{Join(lines), std::move(removed)};
+}
+
+}  // namespace
+
 auto ForwardSpec::Condition() const -> std::string {
   std::string out = std::format(
       "pkt.proto == {} and pkt.dst_port == {}", proto, port);
@@ -554,6 +701,14 @@ auto AddForward(std::string_view document, const std::string& zone,
         "the target is in zone '{}', which is the zone the traffic "
         "arrives on — there is nothing to forward",
         zone));
+  }
+  // The hairpin first, so the pair's placement is where it ends up.
+  std::string hairpinned;
+  if (!spec.hairpin_public.empty() || !spec.hairpin_source.empty()) {
+    auto with = AddHairpin(document, spec);
+    if (!with) return std::unexpected(with.error());
+    hairpinned = std::move(*with);
+    document = hairpinned;
   }
   auto lines = SplitLines(document);
   auto view = ReadPolicy(document);
@@ -598,6 +753,13 @@ auto AddForward(std::string_view document, const std::string& zone,
       "this is a hole through the stateful rules below it: anything "
       "on {}/{} reaches {} whether or not the inside asked for it",
       spec.proto, spec.port, spec.target_ip));
+  if (!hairpinned.empty()) {
+    out.warnings.push_back(std::format(
+        "zone {} reaches it by {} too, and {} sees those connections "
+        "come from {}",
+        spec.inside_zone, spec.hairpin_public, spec.target_ip,
+        spec.hairpin_source));
+  }
   return out;
 }
 
@@ -696,6 +858,25 @@ auto RemoveForward(std::string_view document, const std::string& zone,
   out.document = Join(lines);
   out.placement.index = hits.front()->index;
   out.placement.line = hits.front()->line;
+  // Its hairpin, in the zone its redirect emitted into.
+  static const std::regex kDnat(R"(^dnat to (\S+):(\d+) if )");
+  static const std::regex kRedirect(R"(^redirect to (\S+) if )");
+  std::string target;
+  std::string inside;
+  for (const auto& text : out.removed) {
+    std::smatch m;
+    if (std::regex_search(text, m, kDnat)) {
+      target = m[1].str() + ":" + m[2].str();
+    }
+    if (std::regex_search(text, m, kRedirect)) inside = m[1];
+  }
+  if (!target.empty() && !inside.empty() && inside != zone) {
+    if (auto gone = RemoveHairpin(out.document, inside, proto, port,
+                                  target)) {
+      out.document = std::move(gone->first);
+      for (auto& r : gone->second) out.removed.push_back(std::move(r));
+    }
+  }
   return out;
 }
 

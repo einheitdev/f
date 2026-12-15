@@ -7883,7 +7883,14 @@ class FwAdapter final : public cli::ProductAdapter {
              "and the `redirect` as one pair with one guard — a "
              "redirect wider than its dnat sends untranslated frames "
              "into the inside zone. The inside zone is derived from "
-             "the system configuration, not asked for.";
+             "the system configuration, not asked for.\n\n"
+             "`hairpin` makes it reachable from the target's own segment "
+             "by the public address too (the box's address on the zone, "
+             "unless one is named): the inside zone's block gets the "
+             "forward's dnat on that address with an snat to the box's "
+             "own address there, so the server answers through the box, "
+             "and the redirects back into the segment. `no forward` "
+             "takes the hairpin with it.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the traffic arrives on",
@@ -7894,7 +7901,9 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "target", .help = "<ip>:<port> inside",
          .required = true},
         {.name = "from",
-         .help = "`from <cidr>` to restrict the source",
+         .help = "`from <cidr>` to restrict the source; `hairpin "
+                 "[<public address>]` to reach it from the target's own "
+                 "segment by the public address too",
          .required = false},
     };
     c.variadic = true;

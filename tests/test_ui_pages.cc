@@ -1532,7 +1532,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
 // Policy, Forwards as the route assembles it (ForwardsData): a loaded
 // policy with one forward, and a candidate that adds one and holds a
 // dnat the form cannot.
-auto ForwardsPage(bool may_change) -> json {
+auto ForwardsPage(bool may_change, bool hairpin = false) -> json {
   const std::string base =
       "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\n"
       "allow if conntrack(pkt).state in [established, related]\n"
@@ -1550,6 +1550,15 @@ auto ForwardsPage(bool may_change) -> json {
   sip.target_port = 5060;
   sip.from = "203.0.113.0/24";
   auto cand = f::policy::AddForward(loaded, "wan", sip)->document;
+  // Reached from the LAN by the public address too.
+  if (hairpin) {
+    f::policy::ForwardSpec https = web;
+    https.port = 443;
+    https.target_port = 443;
+    https.hairpin_public = "198.51.100.9";
+    https.hairpin_source = "10.10.0.1";
+    cand = f::policy::AddForward(cand, "wan", https)->document;
+  }
   cand.insert(cand.find("allow if conntrack"),
               "dnat to 10.10.0.30:25 if pkt.proto == tcp and "
               "pkt.dst_port in [25, 587]\n");
@@ -1559,6 +1568,21 @@ auto ForwardsPage(bool may_change) -> json {
       {{{"zone", "lan"}, {"address", "10.10.0.1/24"}}});
   data["view"] = "forwards";
   return data;
+}
+
+TEST(ForwardsPage, AHairpinIsSaidOnItsForwardAndAskedInTheSheet) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/forwards", ForwardsPage(true, true));
+  for (const char* want :
+       {"<span class=\"c-sub\" data-hairpin> lan reaches it by "
+        "198.51.100.9 too (the server sees 10.10.0.1)</span>",
+        "id=\"forward-hairpin\"><input type=\"checkbox\" name=\"hairpin\"",
+        "name=\"hairpin_public\" data-w=\"ipv4\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The hairpin's own statements are not listed as forwards.
+  EXPECT_FALSE(Has(html, "pkt.dst_ip == 198.51.100.9"));
 }
 
 TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
@@ -1580,6 +1604,7 @@ TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
         // A row is changed in the sheet and removed with a dialog that
         // says it is the candidate that changes.
         "data-forward data-form=\"{&quot;from&quot;:&quot;&quot;,"
+        "&quot;hairpin&quot;:false,&quot;hairpin_public&quot;:&quot;&quot;,"
         "&quot;port&quot;:80,",
         "data-post=\"/policy/forwards/edit\" data-body=\"{&quot;op&quot;: "
         "&quot;remove&quot;, &quot;zone&quot;: &quot;wan&quot;, "

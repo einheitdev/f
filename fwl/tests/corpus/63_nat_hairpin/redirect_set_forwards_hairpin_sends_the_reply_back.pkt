@@ -1,0 +1,43 @@
+name: "the hairpin `set forward ... hairpin` writes: the server's reply, undone twice, goes back into the LAN by its own rule"
+# Rules read the reply as it arrived (the server to the box's address on
+# the segment), and the de-NAT pass undoes it through both mappings: the
+# hairpin's last rule redirects exactly that back into the segment, from
+# the public address and port, with no subnet-wide redirect that would
+# take the box's own traffic too.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+    mappings:
+      - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "10.10.0.30", src_port: 8080, dst_port: 40003, new_ip: "198.51.100.9", new_port: 80, nat_type: snat }
+      - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "10.10.0.1", src_port: 8080, dst_port: 40003, new_ip: "10.10.0.30", new_port: 40003, nat_type: dnat, chain: true }
+test_packet:
+  builder: tcp(src_ip="10.10.0.20", dst_ip="10.10.0.1", src_port=8080, dst_port=40003, syn=true, ack=true)
+expected:
+  compiles: true
+  bpf_action: redirect
+  redirect_zone: lan
+  output_packet:
+    src_ip: "198.51.100.9"
+    dst_ip: "10.10.0.30"
+    src_port: 80
+    dst_port: 40003

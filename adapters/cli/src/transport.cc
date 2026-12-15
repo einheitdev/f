@@ -6485,7 +6485,7 @@ class FLocalTransport final
     if (req.args.size() < 4) {
       return MakeErr(req.id, "missing_args",
           "Usage: set forward <zone> tcp|udp <port> "
-          "<ip>:<port> [from <cidr>]");
+          "<ip>:<port> [from <cidr>] [hairpin [<public address>]]");
     }
     policy::ForwardSpec spec;
     const auto& zone = req.args[0];
@@ -6499,13 +6499,21 @@ class FLocalTransport final
     }
     spec.target_ip = target.substr(0, colon);
     spec.target_port = std::atoi(target.substr(colon + 1).c_str());
+    bool hairpin = false;
     for (std::size_t i = 4; i < req.args.size(); ++i) {
       if (req.args[i] == "from" && i + 1 < req.args.size()) {
         spec.from = req.args[++i];
+      } else if (req.args[i] == "hairpin") {
+        hairpin = true;
+        // The public address, when the box's own on the zone is not it.
+        if (i + 1 < req.args.size() && req.args[i + 1] != "from") {
+          spec.hairpin_public = req.args[++i];
+        }
       } else {
         return MakeErr(req.id, "bad_argument",
             std::format("'{}' is not part of a forward", req.args[i]),
-            "the only extra term is `from <cidr>`");
+            "the extra terms are `from <cidr>` and `hairpin [<public "
+            "address>]`");
       }
     }
 
@@ -6517,6 +6525,19 @@ class FLocalTransport final
       return MakeErr(req.id, "no_zone_for_target", inside.error());
     }
     spec.inside_zone = *inside;
+    // Reached from the target's own segment by the public address: the
+    // box's own address there is the source the server answers, and the
+    // public address is the box's on the zone unless one was named.
+    if (hairpin) {
+      auto both = einheit::adapters::fw::HairpinAddresses(
+          cfg, zone, *inside, spec.hairpin_public);
+      if (!both) {
+        return MakeErr(req.id, "no_hairpin_address", both.error(),
+                       "set forward <zone> tcp|udp <port> <ip>:<port> "
+                       "hairpin <public address>");
+      }
+      std::tie(spec.hairpin_public, spec.hairpin_source) = *both;
+    }
 
     auto file = FileForZone(zone);
     if (!file) return MakeErr(req.id, "no_such_zone", file.error());

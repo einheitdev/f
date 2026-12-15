@@ -4521,6 +4521,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       const auto inside = ZoneHolding(*cfg, ask->spec.target_ip);
       if (!inside) return Failed(inside.error());
       ask->spec.inside_zone = *inside;
+      // Reached from the target's own segment too: the addresses are
+      // the system configuration's, as for `set forward ... hairpin`.
+      if (ask->hairpin) {
+        const auto both = HairpinAddresses(*cfg, ask->zone, *inside,
+                                           ask->hairpin_public);
+        if (!both) return Failed(both.error());
+        std::tie(ask->spec.hairpin_public, ask->spec.hairpin_source) = *both;
+      }
       edit = SetForward(text, *ask);
     } else if (op == "remove") {
       const auto proto = Field(body, "proto");
