@@ -48,6 +48,12 @@ name. Each object is also held to the verifier's 64 maps a program
 with eight FQDNPolicy name sets, and 59 with one rule by name; its
 rules by name read no map, its head its selector and fed table.
 
+A FirewallPolicy by name for the node's own connections (`FW_NODE`,
+rules by name at the end of the uplink's @tc_egress, the park for the
+box's own sockets) measured on 2026-12-16: the uplink's @tc_egress and
+@tc_ingress (its server-facing check) fit, beside every other policy
+by name, and the pods' hooks cost what they did without it (`-node`).
+
 A `proxy to` by name (`FW_PROXY_NAME`) measured on 2026-12-15: with
 its bound on the cluster read from the masquerade's `cluster` and
 `cluster6`, the widest pods' @tc_ingress beside eight FQDNPolicy name
@@ -154,6 +160,38 @@ FW_L7 = textwrap.dedent("""\
   drop if pkt.dst_port in [443, 8443] and tls.sni in blocked
   drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
   """)
+
+# The widest FirewallPolicy by name for the node's own connections: the
+# same forms at the end of the uplink's @tc_egress, an allow f-l7 reads
+# carried in, every rule on tls.* holding QUIC as well.
+FW_NODE = textwrap.dedent("""\
+  table blocked {
+    kind = fqdn
+    max = 100000
+    source = "/x"
+  }
+  table ours {
+    kind = cidr4
+    max = 1024
+    source = "/y"
+  }
+  endpoints uplink
+  @tc_egress(uplink)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_ip in ours
+  drop if pkt.dst_port in [443, 8443] and tls.sni == "www.tiktok.com"
+  drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".tiktok.com"
+  drop if pkt.dst_port in [443, 8443] and tls.sni in blocked
+  drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
+  """)
+
+def fw_node():
+  """FW_NODE, checked."""
+  c = firewall.check(firewall.FirewallPolicy("node-by-name", {
+    "policy": FW_NODE,
+    "tables": {"blocked": ["*.tiktok.com"], "ours": ["10.0.0.0/8"]}}))
+  assert c.ok, firewall.format_check(c)
+  return c.embedded
 
 def fw_l7():
   """FW_L7, checked: what the node embeds."""
@@ -290,6 +328,11 @@ def all_shapes():
       yield (f"{name}-sni-fwl7-proxyname-reset",
              render(shape, SNI_SLOTS, fw=[fw_l7(), n]))
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
+    yield f"{name}-node", render(shape, fw=[fw_node()])
+    yield f"{name}-fwl7-node", render(shape, fw=[fw_l7(), fw_node()])
+    if shape["fqdn_on"]:
+      yield (f"{name}-sni-fwl7-node",
+             render(shape, SNI_SLOTS, fw=[fw_l7(), fw_node()]))
     p = fw_proxy()
     yield f"{name}-proxy", render(shape, fw=[p], proxy=[p])
     yield f"{name}-fwl7-proxy", render(shape, fw=[fw_l7(), p], proxy=[p])
@@ -586,6 +629,28 @@ def test_proxy_to_beside_every_policy_by_name_is_past_the_maps():
     assert translate.pods_ingress_maps(over) > MAPS_MAX, name
     reset = render(shape, SNI_SLOTS, fw=[e, p])
     assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
+
+def test_the_nodes_rules_by_name_hold_at_the_uplink_alone(measured):
+  # The park for the box's own sockets is in the uplink's @tc_egress
+  # and its server-facing check in the uplink's @tc_ingress; the pods'
+  # hooks are as they were without it, in maps and in stack.
+  for name, shape in widest():
+    prog = analyzer.analyze(parser.parse(render(shape, fw=[fw_node()])))
+    parks = {(z.zone_name, z.hook.kind) for z in prog.programs
+             if z.l7_park is not None}
+    assert parks == {("uplink", "tc_egress")}, name
+    for a, b in ((f"{name}-fwl7", f"{name}-fwl7-node"),) + (
+        ((f"{name}-sni-fwl7", f"{name}-sni-fwl7-node"),)
+        if shape["fqdn_on"] else ()):
+      for obj in ("pods.tc_ingress", "pods.tc_egress"):
+        assert measured.maps[a][obj] == measured.maps[b][obj], (b, obj)
+        for kernel in ("6.6", "6.12"):
+          before = measured.shapes[a][obj][kernel]
+          after = measured.shapes[b][obj][kernel]
+          assert {p: c.bytes for p, c in before.items()} == {
+            p: c.bytes for p, c in after.items()}, (b, obj, kernel)
+      for obj in ("uplink.tc_egress", "uplink.tc_ingress"):
+        assert measured.maps[b][obj] <= MAPS_MAX, (b, obj)
 
 def test_a_proxy_by_name_costs_what_one_by_port_does(measured):
   # A `proxy to` by name terminates by its packet part (the sources'
