@@ -819,6 +819,41 @@ def _check_tc_ingress(program: ast.Program, zp: ast.ZoneProgram,
       f"zone whose endpoints open the flows", first_rule.span)
 
 
+def _check_tc_egress(program: ast.Program, zp: ast.ZoneProgram,
+                     first_rule: ast.Rule) -> None:
+  """Rule 2 at an endpoints zone's @tc_egress: the park there holds the
+  flows the box's own sockets open out of the zone's interfaces (a
+  Kubernetes node's processes and hostNetwork pods, out of its
+  uplink), which enter f's view at that hook and no earlier. What the
+  hook sees of anything else (a forwarded packet, which has no socket)
+  is not held, and every L7 rule is false for it. A zone whose
+  @tc_egress encapsulates (a tunnel's), or whose program is fixed (a
+  handoff's), is refused; so is a zone that holds at its @tc_ingress
+  as well (one zone, one ruleset for f-l7) and a `proxy to` there (a
+  connection of the box's own is not handed to a proxy by the box)."""
+  e = _endpoints_decl(program, zp.zone_name)
+  why = None
+  if e is not None and e.is_tunnel:
+    why = ("is a tunnel's: its @tc_egress encapsulates what the stack "
+           "routes into it, and the flows inside were held where they "
+           "entered")
+  elif e is not None and e.is_handoff:
+    why = "is a handoff's, whose programs are fixed"
+  elif any(p is not zp and p.zone_name == zp.zone_name
+           and p.hook.kind == ast.HOOK_TC_INGRESS
+           and any(is_l7_rule(r) for r in p.rules)
+           for p in program.programs):
+    why = ("holds flows at its @tc_ingress too, and f-l7 has one "
+           "ruleset for a zone")
+  elif any(is_proxy_rule(r) for r in zp.rules):
+    why = ("would hand the box's own connections to a proxy, which a "
+           "`proxy to` does only for connections the box forwards")
+  if why is not None:
+    raise _err(
+      f"an L7 field in @tc_egress({zp.zone_name}): endpoints "
+      f"'{zp.zone_name}' {why}", first_rule.span)
+
+
 def l7_table_refs(program: ast.Program):
   """Every table an L7 comparison names, in source order."""
   for zp in program.programs:
@@ -1163,10 +1198,7 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
         _check_table(c, decls)
   # Rule 2: where the park can sit.
   if zp.hook.kind == ast.HOOK_TC_EGRESS:
-    raise _err(
-      "an L7 field in a @tc_egress block: f-l7 must see a flow where "
-      "it enters, before the egress translation, so L7 rules go in "
-      "the client-facing @xdp or @tc_ingress block", first_rule.span)
+    _check_tc_egress(program, zp, first_rule)
   if zp.hook.kind == ast.HOOK_TC_INGRESS:
     _check_tc_ingress(program, zp, first_rule)
   if zp.chain_boundaries:

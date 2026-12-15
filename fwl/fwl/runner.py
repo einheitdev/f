@@ -1531,7 +1531,18 @@ def _station_source(full, station: tuple, force_nat: bool) -> str:
       box_dns=analyzer.box_dns_refs(full),
       decls=emitter.table_decls_by_name(full),
       ct=emitter.bundle_reads_conntrack(full), pinned=False)
-  return emitter.emit(_zone_program(full, *station), force_nat=force_nat)
+  program = _zone_program(full, *station)
+  # The other hook of a zone whose park is at @tc_egress carries the
+  # server-facing check, which only the whole unit says.
+  unit = full if out_holds(full, station[0]) else None
+  return emitter.emit(program, force_nat=force_nat, unit=unit)
+
+
+def out_holds(full, zone) -> bool:
+  """Whether `zone`'s @tc_egress block holds the box's own flows (a
+  case with no zone: some zone's does)."""
+  held = emitter.tc_out_holding_zones(full)
+  return bool(held) and (zone is None or zone in held)
 
 
 def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
@@ -2069,6 +2080,8 @@ def _l7_env(full, program, tables,
     return interpreter.l7_decide(zp, wire, facts, tables, tail=tail)
   return interpreter.L7Env(standin=l7_standin.Standin(decide),
                            tc_holders=emitter.tc_holding_zones(full),
+                           tc_out_holders=emitter.tc_out_holding_zones(
+                             full),
                            local=frozenset(local))
 
 
@@ -2212,7 +2225,7 @@ def _l7_feed(bench, standin, events) -> None:
 TERMINATE_MARK = 0x2000
 
 _L7_SEQ_UNSUPPORTED = ("table_add", "table_del", "endpoint_ident",
-                       "endpoint_addrs", "hook")
+                       "endpoint_addrs")
 
 
 def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
@@ -2274,8 +2287,13 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
       before = _ct_l7_from_bytes({n: bench.dump(n)
                                   for n in ("conntrack", "conntrack6")})
       want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
+      # A step may meet the zone's other hook (a park at @tc_egress
+      # and the server-facing check at the zone's @tc_ingress). A step
+      # in another zone runs on the case's own object, as it always
+      # has: every @xdp object carries the same server-facing check.
+      obj = inp.step_objects[i - 1] if step.hook and not step.zone else 0
       try:
-        action, _out = bench.run(step.packet.raw)
+        action, _out = bench.run(step.packet.raw, obj=obj)
       except RuntimeError:
         # A redirect with no devmap entry aborts in BPF_PROG_TEST_RUN
         # (see _bpf_oracle); the zone it went to is the interpreter's
@@ -2284,6 +2302,12 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
         if want != interpreter.XdpAction.REDIRECT:
           raise
         action = interpreter.XdpAction.REDIRECT
+      if (action == interpreter.XdpAction.REDIRECT
+          and inp.hooks[obj][1] == ast.HOOK_TC_EGRESS):
+        # The only redirect a @tc_egress object makes is the park's at
+        # a box's own segment it drops (`l7park.fwl_l7_consume`, to no
+        # interface): a drop, which the socket counts as sent.
+        action = interpreter.XdpAction.DROP
       _l7_feed(bench, standin, bench.events())
       after_stats = bench.stats()
       dumps = {n: bench.dump(n) for n in ("conntrack", "conntrack6")}

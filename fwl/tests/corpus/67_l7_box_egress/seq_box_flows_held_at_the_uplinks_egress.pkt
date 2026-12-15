@@ -1,0 +1,82 @@
+name: "the box's own flows are held at its uplink's @tc_egress, decided, and a denied one's replies dropped at the uplink's @tc_ingress"
+# A park at an endpoints zone's @tc_egress holds what the box's own
+# sockets send out of the zone (a Kubernetes node's processes and
+# hostNetwork pods, out of its uplink). Every packet BPF_PROG_TEST_RUN
+# runs carries a socket, as the box's own do; a forwarded packet, which
+# has none, is not held (tests/system/test_l7_endpoints.py `boxegress`).
+# A held segment the park drops is consumed (a redirect to no
+# interface), which the oracles read as a drop. The server-facing check
+# is in the zone's @tc_ingress, where the servers' replies arrive.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table cluster { kind = cidr4 max = 16 source = "/var/lib/f/tables/cluster.txt" }
+  endpoints uplink { source_check = off masquerade = cluster }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  cluster: ["10.244.0.0/16"]
+hook: tc_egress
+sequence:
+  - name: "the box's SYN: pending, passed"
+    builder: tcp(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello is copied and consumed; f-l7 allows it"
+    builder: tls(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the flow's next segment follows the decision"
+    builder: tcp(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40000, dst_port=443, ack=true, psh=true, seq=3000, ack_seq=6000, payload_hex="17030300")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
+  - name: "the server's answer, at the uplink's @tc_ingress: passed"
+    hook: tc_ingress
+    builder: tcp(src_ip="203.0.113.9", dst_ip="192.168.1.10", src_port=443, dst_port=40000, ack=true, seq=6000, ack_seq=3004, payload_hex="17030300")
+    expected:
+      bpf_action: allow
+      l7: { state: allow, rule: 1 }
+  - name: "a flow to a blocked name: the SYN"
+    builder: tcp(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: denied"
+    builder: tls(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40001, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "the server's reply, at the uplink's @tc_ingress: dropped"
+    hook: tc_ingress
+    builder: tcp(src_ip="203.0.113.9", dst_ip="192.168.1.10", src_port=443, dst_port=40001, ack=true, seq=5001, ack_seq=1200)
+    expected:
+      bpf_action: drop
+      l7: { stats: { reply_deny_drop: 1 }, state: deny }
+  - name: "the box's next segment of the denied flow: consumed"
+    builder: tcp(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40001, dst_port=443, ack=true, psh=true, seq=1300, ack_seq=5001, payload_hex="17030300")
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "the box's IPv6 flow to a blocked name: the SYN"
+    builder: tcp6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: denied"
+    builder: tls6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40002, sni="api.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "another port is not held"
+    builder: tls(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40003, dst_port=8443, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { state: none }

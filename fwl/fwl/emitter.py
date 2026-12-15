@@ -12958,7 +12958,7 @@ def bundle_uses_nat(program: ast.Program) -> bool:
 
 
 def emit(program: ast.Program, *, split: bool | None = None,
-         force_nat: bool = False) -> str:
+         force_nat: bool = False, unit: ast.Program | None = None) -> str:
   """Emit BPF C source for the first @xdp block of `program`.
 
   This is the single-object entry point used by `fwl compile -o` and
@@ -12975,7 +12975,13 @@ def emit(program: ast.Program, *, split: bool | None = None,
   whether or not its own block translates, as `emit_bundle` gives every
   zone of a unit that translates anywhere: what a sequence that crosses
   zones needs to load each zone as `fd` would.
+
+  `unit` is the whole unit `program`'s block was taken from, whose
+  Layer 7 parks decide what the object carries for them (the
+  server-facing check of a zone whose other hook holds flows); None
+  reads them from `program` itself.
   """
+  unit = unit if unit is not None else program
   _check_zone_ids(program)
   check_learned_name_collisions(program)
   return _emit_zone_source(
@@ -12985,9 +12991,10 @@ def emit(program: ast.Program, *, split: bool | None = None,
     endpoints=program.endpoints,
     policy_id=drop_abi.policy_id(program.source_sha256),
     zones=program.zones,
-    l7_reply=bundle_holds_l7(program),
-    l7_tc_holders=tc_holding_zones(program),
-    l7_udp=l7park.holds_udp(program),
+    l7_reply=bundle_holds_l7(unit),
+    l7_tc_holders=tc_holding_zones(unit),
+    l7_tc_out_holders=tc_out_holding_zones(unit),
+    l7_udp=l7park.holds_udp(unit),
   )
 
 
@@ -13004,6 +13011,7 @@ def _emit_zone_source(
   l7_reply: bool = False,
   l7_udp: bool = False,
   l7_tc_holders: frozenset = frozenset(),
+  l7_tc_out_holders: frozenset = frozenset(),
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -13062,7 +13070,9 @@ def _emit_zone_source(
   A `@tc_egress` object of such a bundle skips its policy for a packet
   carrying f-l7's mark (milestone 5), and the one of a zone in
   `l7_tc_holders` (`tc_holding_zones`: its @tc_ingress block holds
-  flows) runs the server-facing check. `l7_udp`: some `@xdp` block of
+  flows) runs the server-facing check, as does the @tc_ingress object of
+  a zone in `l7_tc_out_holders` (`tc_out_holding_zones`: its @tc_egress
+  block holds the box's own flows). `l7_udp`: some `@xdp` block of
   the unit holds UDP (QUIC; `l7park.holds_udp`), so the park and the
   server-facing check of this object read UDP too.
 
@@ -13171,10 +13181,10 @@ def _emit_zone_source(
     # program of rules; milestone 5 at an endpoints zone's @tc_ingress.
     # Tier 2 and split pipelines come with the milestones that give
     # them a reason to.
-    if accel or zp.hook.kind == ast.HOOK_TC_EGRESS:
+    if accel:
       raise _codegen_error(
         f"zone {zone_name!r}: the Layer 7 park is built for @xdp and "
-        f"@tc_ingress blocks only so far")
+        f"tc blocks only so far, not an XDP NodePort object")
     if zp.function is not None:
       raise _codegen_error(
         f"zone {zone_name!r}: the Layer 7 park is built for blocks of "
@@ -13193,6 +13203,13 @@ def _emit_zone_source(
   l7_egress = (l7_reply and target.is_tc
                and zp.hook.kind == ast.HOOK_TC_EGRESS and not accel)
   l7_egress_reply = l7_egress and zone_name in l7_tc_holders
+  # A @tc_ingress object of a zone whose @tc_egress block holds the
+  # box's own flows: the server-facing check, where the servers'
+  # replies to the box arrive.
+  l7_ingress_reply = (l7_reply and target.is_tc and park is None
+                      and zp.hook.kind == ast.HOOK_TC_INGRESS
+                      and zone_name in l7_tc_out_holders and not accel)
+  l7_out = l7park.out_park(zp)
   reachable = _reachable_helpers(zp, helpers or [])
   # The zone body plus every helper it reaches, each wrapped as a unit
   # so the per-unit collectors (conntrack/NAT/log/rate-limit/counters)
@@ -13295,7 +13312,7 @@ def _emit_zone_source(
   conntrack_decl = (
     _maybe_pin(_CONNTRACK_DECL, pinned_shared)
     if (uses_ct or nat_active or masq_zone is not None or l7_active
-        or l7_egress_reply)
+        or l7_egress_reply or l7_ingress_reply)
     else ""
   )
   # The RELATED classifier is only referenced by the prelude's ct
@@ -13311,7 +13328,7 @@ def _emit_zone_source(
   elif masq_zone is not None and masq_zone.translates6:
     # The IPv6 tc NAT's anchor, in a zone whose rules track no IPv6.
     conntrack_decl += "\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
-  elif l7_active or l7_egress_reply:
+  elif l7_active or l7_egress_reply or l7_ingress_reply:
     # The park holds IPv6 flows whatever the rules parse.
     conntrack_decl += "\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
   # The per-flow record rides alongside the conntrack declaration
@@ -13579,7 +13596,7 @@ def _emit_zone_source(
   # An endpoints zone's park that records the way in of its flows, for
   # f-l7's packet socket (`l7park.tc_records_links`).
   l7_link = target.is_tc and l7park.tc_records_links(zp, endpoints or [])
-  if l7_active or l7_egress_reply:
+  if l7_active or l7_egress_reply or l7_ingress_reply:
     maps_block += _maybe_pin(l7park.shared_decls(target.is_tc),
                              pinned_shared)
     # A Fast Open SYN's redirect says where it goes before it goes, so
@@ -13588,7 +13605,8 @@ def _emit_zone_source(
     if park is not None and not target.is_tc:
       route_helpers = l7park.note_redirects(route_helpers)
     route_helpers = (l7park.early(target.is_tc, l7_udp) + "\n"
-                     + route_helpers + l7park.late(target.is_tc, l7_link))
+                     + route_helpers
+                     + l7park.late(target.is_tc, l7_link, l7_out))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
                             counters=names.counters())
             if park is not None else None)
@@ -13607,6 +13625,8 @@ def _emit_zone_source(
     tc_pull += l7_skip
     if l7_egress_reply:
       tc_pull += l7park.EGRESS_REPLY
+  if l7_ingress_reply:
+    tc_pull += l7park.EGRESS_REPLY
 
   if plan.split and accel:
     raise _codegen_error(
@@ -13699,10 +13719,10 @@ char _license[] SEC("license") = "GPL";
       rules_text.insert(park.position, up + l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
         pending, tail=_l7_tail_pick(zp, park, counter_slots, zone_name,
-                                    names), terminate=term))
+                                    names), terminate=term, out=l7_out))
     elif park is not None:
       rules_text.insert(park.position, l7park.park_call(
-        hold, log_abi.zone_id(zone_name), park.fail_open))
+        hold, log_abi.zone_id(zone_name), park.fail_open, out=l7_out))
     body = "".join(rules_text)
   if route_out is not None:
     body = route_out(body)
@@ -14129,11 +14149,13 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   files: dict[str, str] = {}
   bundle_l7 = bundle_holds_l7(program)
   tc_holders = tc_holding_zones(program)
+  tc_out_holders = tc_out_holding_zones(program)
   for zp in program.programs:
     files[f"{object_stem(zp)}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat, l7_reply=bundle_l7,
-      l7_tc_holders=tc_holders, l7_udp=l7park.holds_udp(program),
-      helpers=program.helpers, tables=table_decls_by_name(program),
+      l7_tc_holders=tc_holders, l7_tc_out_holders=tc_out_holders,
+      l7_udp=l7park.holds_udp(program), helpers=program.helpers,
+      tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,
       policy_id=drop_abi.policy_id(program.source_sha256),
@@ -14673,6 +14695,14 @@ def bundle_holds_l7(program: ast.Program) -> bool:
   """
   return any(getattr(zp, "l7_park", None) is not None
              for zp in program.programs)
+
+
+def tc_out_holding_zones(program: ast.Program) -> frozenset:
+  """The endpoints zones whose @tc_egress block holds the box's own
+  flows for f-l7: their @tc_ingress object runs the server-facing
+  check."""
+  return frozenset(zp.zone_name for zp in program.programs
+                   if l7park.out_park(zp))
 
 
 def tc_holding_zones(program: ast.Program) -> frozenset:

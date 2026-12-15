@@ -2012,6 +2012,143 @@ TC_HELPERS_LINK = _in_scratch(
   _TC_COMMON + _TC_PARK_LINK + "\n" + INJECTED_HELPER)
 
 
+# The park at an endpoints zone's @tc_egress: the flows the box's own
+# sockets open out of the zone's interfaces (a Kubernetes node's
+# processes and hostNetwork pods, out of its uplink), which no earlier
+# hook of f's sees. The tc park's machine, with four differences.
+#
+# The frame here is the one the stack built, after its route, its
+# neighbour and netfilter: it is what leaves, so the link it leaves by
+# is this interface with these MACs (`fwl_l7_want_hop`, no
+# FWL_L7_HOP_INGRESS: f-l7's frame goes out here, past the link guard,
+# as the stack's own did), and nothing forwards it, so its copies say
+# so (FWL_L7_FLAG_LOCAL) and f-l7 sends the flow's bytes with the TTL
+# they have.
+#
+# Only a packet with a socket is held (`fwl_l7_own`): a forwarded one
+# has none (the stack orphans what it receives), and was held, if at
+# all, where it entered. f-l7's own packets carry its mark and never
+# reach the park (`EGRESS_SKIP`).
+#
+# A held segment the park drops is consumed (`fwl_l7_consume`), not
+# shot: TC_ACT_SHOT at egress is NET_XMIT_DROP to the socket, which TCP
+# reads as never sent, so it would neither advance past the bytes nor
+# take the server's acknowledgment of f-l7's copy of them, and would
+# send them again only on its probe timer. A redirect to no interface
+# frees the skb and reports NET_XMIT_SUCCESS: to the socket the segment
+# left, as it does for a pod whose segment the park dropped behind its
+# veth, and the server's answer to f-l7's copy is the answer it waits
+# for. bpf_redirect to ifindex 0 is TC_ACT_REDIRECT, which tcx passes
+# through (TC_ACT_STOLEN would be TCX_NEXT there) and skb_do_redirect
+# drops for want of a device; a @tc_egress block redirects nowhere else.
+#
+# The fail-closed resets go out of this interface as the segment would
+# have (the server's) and into its ingress as the server's own would
+# arrive (the client's, to the box's socket).
+_TC_OUT_EGRESS = """\
+static __always_inline __u32 fwl_l7_egress(struct xdp_md *ctx,
+                                           const struct fwl_l7_pkt *p) {
+  (void)p;
+  return ctx->ifindex;
+}
+"""
+
+_TC_OUT_WANT_HOP = """\
+static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
+                                            const struct fwl_l7_pkt *p) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  fwl_l7_tuple_of(p, &s->hop_key);
+  // An Ethernet frame without a tag, as the guard lets one go out.
+  if (p->l3_off != 14 || ctx->vlan_present ||
+      bpf_skb_load_bytes(ctx, 0, s->hop_val.dmac, 12)) {
+    bpf_map_delete_elem(&fwl_l7_hop, &s->hop_key);
+    return;
+  }
+  s->hop_val.ifindex = ctx->ifindex;
+  bpf_map_update_elem(&fwl_l7_hop, &s->hop_key, &s->hop_val, BPF_ANY);
+}
+"""
+
+_TC_OUT_COPY_FROM = (
+  "__u8 flags = len < p->pkt_len ? FWL_L7_FLAG_TRUNCATED : 0;")
+_TC_OUT_COPY_TO = (
+  "__u8 flags = (len < p->pkt_len ? FWL_L7_FLAG_TRUNCATED : 0) |\n"
+  "              FWL_L7_FLAG_LOCAL;")
+if _TC_OUT_COPY_FROM not in _TC_COPY:
+  raise ValueError("the tc park's copy no longer sets its flags as the "
+                   "@tc_egress park's expects")
+_TC_OUT_COPY = _TC_COPY.replace(_TC_OUT_COPY_FROM, _TC_OUT_COPY_TO)
+
+_TC_OUT_RESET = """\
+// A pending flow's data segment met while f-l7 is gone, at a park that
+// holds the box's own flows (fail closed): a RST to each side and the
+// segment consumed. The server's from the tuple as it stands, at
+// `base`, out of this interface with the MACs the stack gave it; the
+// box's socket's from the tuple turned round, at what it acknowledged,
+// into this interface's ingress, as the server's own would arrive.
+// Both carry f-l7's mark. A segment with IPv4 options, IPv6 extension
+// headers or no Ethernet header is consumed alone.
+static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base) {
+  __u32 z = 0;
+  struct fwl_l7_tcbuf *b = bpf_map_lookup_elem(&fwl_l7_tcbuf, &z);
+  if (!b || p->l3_off != 14 || p->l4_off != (p->family == 4 ? 20 : 40))
+    return XDP_DROP;
+  struct fwl_l7_seg g = {};
+  fwl_l7_seg_of(p, &g);
+  __u16 sport = bpf_htons(p->sport), dport = bpf_htons(p->dport);
+  __u8 *macs = fwl_l7_macs_slot();
+  if (!macs || bpf_skb_load_bytes(ctx, 0, macs, 12)) return XDP_DROP;
+  fwl_l7_tc_mark(ctx);
+  if (fwl_l7_tc_cut(ctx, &g, 20)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  if (fwl_l7_tc_rst(ctx, &g, p->saddr, p->daddr, sport, dport,
+                    bpf_htonl(base), b) == 0 &&
+      bpf_clone_redirect(ctx, ctx->ifindex, 0) == 0)
+    fwl_l7_bump(FWL_L7_ST_TC_RST_SERVER);
+  if (fwl_l7_tc_rst(ctx, &g, p->daddr, p->saddr, dport, sport,
+                    bpf_htonl(p->ack_seq), b)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  __builtin_memcpy(b->new, macs + 6, 6);
+  __builtin_memcpy(b->new + 6, macs, 6);
+  if (bpf_skb_store_bytes(ctx, 0, b->new, 12, 0) ||
+      bpf_clone_redirect(ctx, ctx->ifindex, BPF_F_INGRESS)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  fwl_l7_bump(FWL_L7_ST_TC_RST_CLIENT);
+  return XDP_DROP;
+}
+"""
+
+OUT_HELPER = """\
+// Whether the packet is one of the box's own sockets': a forwarded
+// packet has none.
+static __always_inline int fwl_l7_own(struct xdp_md *ctx) {
+  return ctx->sk != 0;
+}
+
+// A held segment of the box's own, gone from the queue as if sent.
+static __always_inline int fwl_l7_consume(void) {
+  return bpf_redirect(0, 0);
+}
+"""
+
+_TC_PARK_OUT = _pkt_struct(_swap_functions(
+  HELPERS, dict(_TC_SWAP, fwl_l7_want_hop=_TC_OUT_WANT_HOP,
+                fwl_l7_egress=_TC_OUT_EGRESS, fwl_l7_copy=_TC_OUT_COPY,
+                fwl_l7_reset=_TC_SEG + "\n" + _TC_OUT_RESET)))[1]
+TC_HELPERS_OUT = _in_scratch(
+  _TC_COMMON + _TC_PARK_OUT + "\n" + OUT_HELPER)
+
+
 def holds_udp(program) -> bool:
   """Whether some block holds UDP (QUIC) for f-l7, a gateway's `@xdp`
   or an endpoints zone's `@tc_ingress`: then every object of the bundle
@@ -2082,18 +2219,23 @@ static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
 """
 
 
-def late(tc: bool = False, link: bool = False) -> str:
+def late(tc: bool = False, link: bool = False, out: bool = False) -> str:
   """The park's helpers, after the IPv6 chain walk they read through.
   `link`: a tc park whose zone checks sources, which records the way
-  in of the flows it holds (`tc_records_links`)."""
+  in of the flows it holds (`tc_records_links`). `out`: a park at an
+  endpoints zone's @tc_egress, which holds the box's own flows
+  (`TC_HELPERS_OUT`)."""
+  if tc and out:
+    return TC_HELPERS_OUT
   if tc:
     return TC_HELPERS_LINK if link else TC_HELPERS
   return HELPERS + "\n" + SEALED_HELPER
 
 
-def helpers(tc: bool = False, udp: bool = False, link: bool = False) -> str:
+def helpers(tc: bool = False, udp: bool = False, link: bool = False,
+            out: bool = False) -> str:
   """The constants, structs, scratch map and helpers, in order."""
-  return early(tc, udp) + "\n" + late(tc, link)
+  return early(tc, udp) + "\n" + late(tc, link, out)
 
 
 # A redirect into a destination zone's devmap, as the zone's redirect
@@ -2275,7 +2417,7 @@ def onward_manifest(program) -> dict:
 def park_call(hold: str, zone_id: int, fail_open: bool,
               dispatch: list[tuple[str, str]] | None = None,
               pending: str = "", tail: str | None = None,
-              terminate: str | None = None) -> str:
+              terminate: str | None = None, out: bool = False) -> str:
   """The park, at its place among the rules, after the drop of a TCP
   segment the prelude could not read far enough to judge.
 
@@ -2289,16 +2431,19 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   which every copy carries in its `tail`; None for a block without
   one, whose copies carry 0. `terminate` is the C expression of the
   block's terminate predicate (`ast.L7Park.terminate`), read inside the
-  hold, or None for a block that terminates nothing.
+  hold, or None for a block that terminates nothing. `out`: a park at
+  an endpoints zone's @tc_egress (`TC_HELPERS_OUT`), which holds only
+  what the box's own sockets send and consumes what it drops.
   """
   term = f"({terminate})" if terminate is not None else "0"
   call = (f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, "
           f"{'fwl_l7t' if tail is not None else '0'}, {term}, &fwl_l7r)")
   # A TCP segment whose header the parse could not reach may belong to
   # a held flow: the hold predicate cannot say (parse_through.py).
-  lost = ("  if (fwl_l4_lost(ctx)) {\n"
+  own = "fwl_l7_own(ctx) && " if out else ""
+  lost = (f"  if ({own}fwl_l4_lost(ctx)) {{\n"
           "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
-          "    return XDP_DROP;\n"
+          f"    return {'fwl_l7_consume()' if out else 'XDP_DROP'};\n"
           "  }\n")
   # The datapath tail's pick for the copy (`ast.L7Park.tail`), read on
   # the segment as the rules before the park left it.
@@ -2306,12 +2451,15 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   # A segment to the box itself (FWL_L7_LOCAL) is not held: it leaves
   # the park's block and meets the rules after it, where every L7 rule
   # is false for it.
-  head = (f"  if ({hold}) {{\n"
+  ends = ("fwl_l7a == XDP_DROP ? fwl_l7_consume() : fwl_l7a" if out
+          else "fwl_l7a")
+  held = f"{own}({hold})" if out else hold
+  head = (f"  if ({held}) {{\n"
           f"{pick}"
           f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
           f"    int fwl_l7a = {call};\n"
           f"    if (fwl_l7a != FWL_L7_GO && fwl_l7a != FWL_L7_LOCAL)\n"
-          f"      return fwl_l7a;\n")
+          f"      return {ends};\n")
   if dispatch is None:
     return lost + head + "  }\n"
   cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
@@ -2332,20 +2480,30 @@ def tc_records_links(zp, endpoints) -> bool:
   the way in of the flows it holds (`_TC_WANT_HOP_LINK`): its zone
   checks sources, so the program reads the address maps the record is
   checked against, and the link guard can check it again."""
-  if getattr(zp, "l7_park", None) is None or not zp.hook.is_tc:
+  if (getattr(zp, "l7_park", None) is None
+      or zp.hook.kind != "tc_ingress"):
     return False
   decl = next((e for e in endpoints if e.name == zp.zone_name), None)
   return decl is not None and decl.source_check
 
 
+def out_park(zp) -> bool:
+  """Whether `zp` is an endpoints zone's @tc_egress park, which holds
+  the box's own flows (`TC_HELPERS_OUT`)."""
+  return (getattr(zp, "l7_park", None) is not None
+          and zp.hook.kind == "tc_egress")
+
+
 def records_links(program) -> bool:
   """Whether some zone's park records the links its flows leave by
-  (`l7_abi.HOP_MAP`), an `@xdp` one or an endpoints zone's
-  (`tc_records_links`): where fwd may hand f-l7 its packet socket,
-  behind the link guard (`l7_guard.py`)."""
+  (`l7_abi.HOP_MAP`), an `@xdp` one, an endpoints zone's @tc_ingress
+  one (`tc_records_links`) or a @tc_egress one (`out_park`, every
+  frame it holds): where fwd may hand f-l7 its packet socket, behind
+  the link guard (`l7_guard.py`)."""
   return any(
     getattr(zp, "l7_park", None) is not None
-    and (not zp.hook.is_tc or tc_records_links(zp, program.endpoints))
+    and (not zp.hook.is_tc or tc_records_links(zp, program.endpoints)
+         or out_park(zp))
     for zp in program.programs)
 
 

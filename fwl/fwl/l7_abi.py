@@ -67,6 +67,10 @@ KIND_GUARD = 1
 KIND_NAMES = {KIND_PENDING: "pending", KIND_GUARD: "guard"}
 # `flags`: the copy holds less of the packet than the packet has.
 FLAG_TRUNCATED = 0x01
+# ... and the packet is one the box's own socket sent (a park at an
+# endpoints zone's @tc_egress): nothing forwards it, so f-l7 sends its
+# flow's bytes with the TTL or hop limit it has, not one less.
+FLAG_LOCAL = 0x02
 
 # One tuple: both addresses as on the wire (IPv4 in word 0), the ports
 # in host order as conntrack keys them, the family (4 or 6, 0 for none).
@@ -612,6 +616,7 @@ def c_defines() -> str:
     f"#define FWL_L7_KIND_PENDING {KIND_PENDING}",
     f"#define FWL_L7_KIND_GUARD {KIND_GUARD}",
     f"#define FWL_L7_FLAG_TRUNCATED 0x{FLAG_TRUNCATED:02X}",
+    f"#define FWL_L7_FLAG_LOCAL 0x{FLAG_LOCAL:02X}",
     f"#define FWL_L7_COPY_MAX {COPY_MAX}",
     f"#define FWL_L7_COPIES_PENDING {COPIES_PENDING}",
     f"#define FWL_L7_COPIES_MAX {COPIES_MAX}",

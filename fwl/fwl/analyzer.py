@@ -1316,9 +1316,12 @@ def _imply_l7_hooks(program: ast.Program, have: set) -> None:
   """An endpoints zone whose @tc_ingress block holds flows for f-l7 is
   given both hooks: the server-facing half of the park runs in its
   @tc_egress program, the last hook every reply to one of its
-  endpoints passes (FWL_V04_SPEC.md § Layer 7, "Endpoints zones")."""
+  endpoints passes (FWL_V04_SPEC.md § Layer 7, "Endpoints zones").
+  One whose @tc_egress block holds the box's own flows is given both
+  as well: the server-facing half runs in its @tc_ingress program,
+  where the servers' replies to the box arrive."""
   for e in program.endpoints:
-    if any(zp.zone_name == e.name and zp.hook.kind == ast.HOOK_TC_INGRESS
+    if any(zp.zone_name == e.name and zp.hook.is_tc
            and any(l7_rules.is_l7_rule(r) for r in zp.rules)
            for zp in program.programs):
       _imply_both_hooks(program, e, have)

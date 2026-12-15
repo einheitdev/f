@@ -78,6 +78,11 @@ class Outcome:
   # A second slot the segment moves: `udp_new` where a UDP datagram
   # turned its flow PENDING.
   also: str | None = None
+  # A park at an endpoints zone's @tc_egress reset both ends of a
+  # fail-closed flow (`tc_rst_server` and `tc_rst_client`): there no
+  # route decides whether they leave, since each goes by the interface
+  # the segment was leaving.
+  resets: bool = False
 
 
 def _sub32(a: int, b: int) -> int:
@@ -244,13 +249,18 @@ def terminate_wire(entry: CtValue | None, seg: Segment, now: int,
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
          local: bool = False, term: bool = False,
-         zone_id: int = 0, tail: int = 0) -> tuple[Outcome, CtValue | None]:
+         zone_id: int = 0, tail: int = 0,
+         out: bool = False) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
   one whose header the parse could not reach (UNREACHABLE). `tc`: the
   park at an endpoints zone's @tc_ingress, which resets both ends of a
   fail-closed flow itself (the RSTs' own tally, which depends on the
   routes the FIB finds, is not modelled) and strips a Fast Open SYN
   where it stands (`up` is STRIP all the same: the rules decide).
+  `out`: the park at an endpoints zone's @tc_egress, which holds the
+  box's own flows (with `tc`): its resets go by the interface the
+  segment was leaving, so their tally is modelled, for a segment
+  without IPv4 options or IPv6 extension headers (`Outcome.resets`).
   `local`: the segment is to one of the box's own addresses, which the
   park leaves unheld (`fwl_l7_to_box`), its entry untouched. `term`:
   the block's terminate predicate holds for the segment too
@@ -318,7 +328,8 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
         e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
         l7_state=l7_abi.L7_ALLOW)
     if tc:
-      return Outcome(True, stat="unavailable_drop"), e
+      return Outcome(True, stat="unavailable_drop",
+                     resets=out and seg.plain), e
     if seg.plain:
       return Outcome(True, stat="unavailable_drop",
                      up=l7_abi.META_RESET), e

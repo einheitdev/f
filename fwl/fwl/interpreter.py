@@ -1522,12 +1522,15 @@ def _evaluate_policy(
   if l7env is not None and egress and l7env.marked:
     return EvalResult(action=XdpAction.PASS, decided_by="l7_mark")
   # The server-facing check parses as every prelude does, in
-  # every @xdp block of the bundle (`fwl_l7_parse`), in a @tc_ingress
-  # block with a park, and in the @tc_egress block of a zone whose
-  # @tc_ingress holds flows.
+  # every @xdp block of the bundle (`fwl_l7_parse`), in a tc block
+  # with a park, in the @tc_egress block of a zone whose @tc_ingress
+  # holds flows, and in the @tc_ingress block of a zone whose
+  # @tc_egress holds the box's own.
   checks = l7env is not None and (
     not program.hook.is_tc or park is not None
-    or (egress and program.hook.interface in l7env.tc_holders))
+    or (egress and program.hook.interface in l7env.tc_holders)
+    or (not egress
+        and program.hook.interface in l7env.tc_out_holders))
   replied = checks and not held and _l7_reply(packet, ct, l7env)
   if replied == _L7_UP:
     return EvalResult(action=XdpAction.PASS, decided_by="l7")
@@ -2769,6 +2772,10 @@ class L7Env:
   # (`emitter.tc_holding_zones`): their @tc_egress block runs the
   # server-facing check.
   tc_holders: frozenset = frozenset()
+  # The endpoints zones whose @tc_egress block holds the box's own flows
+  # (`emitter.tc_out_holding_zones`): their @tc_ingress block runs the
+  # server-facing check.
+  tc_out_holders: frozenset = frozenset()
   # The packet carries f-l7's mark (fd.yaml `l7.mark`): one f-l7 or a
   # tc park sent, which no @tc_egress policy judges (`fwl_l7_marked`).
   marked: bool = False
@@ -3054,6 +3061,7 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
                            env.heartbeat(), park.fail_open,
                            tc=program.hook.is_tc,
                            local=_l7_to_box(key, env), term=term,
+                           out=program.hook.kind == ast.HOOK_TC_EGRESS,
                            zone_id=log_abi.zone_id(program.hook.interface),
                            tail=(l7_tail_pick(program, packet, ctx)
                                  if term else 0))
@@ -3065,6 +3073,9 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
     env.last_key = key
   env.bump(out.also)
   env.bump(out.stat)
+  if out.resets:
+    env.bump("tc_rst_server")
+    env.bump("tc_rst_client")
   if out.copy is not None and env.standin is not None:
     d = env.standin.copy(key, out.copy, new.l7_base, seg.seq,
                          packet.get("payload", b"") or b"", packet,

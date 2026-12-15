@@ -1,0 +1,44 @@
+name: "the box's own held flow while f-l7 is gone: reset both ways, the segment consumed"
+# Fail closed at a park that holds the box's own flows: a pending
+# flow's data segment met while f-l7 is gone becomes a RST to the
+# server, out of the interface, and a RST to the box's socket, into
+# the interface's ingress, as the server's would arrive; the segment
+# itself is consumed.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+hook: tc_egress
+sequence:
+  - name: "the SYN, f-l7 gone: pending, passed"
+    builder: tcp(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40010, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: both ends reset, the hello consumed"
+    builder: tls(src_ip="192.168.1.10", dst_ip="203.0.113.9", src_port=40010, sni="www.example.com", ack_seq=5001)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: drop
+      l7: { stats: { unavailable_drop: 1, tc_rst_server: 1, tc_rst_client: 1 }, state: pending }
+  - name: "the IPv6 SYN, f-l7 gone"
+    builder: tcp6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40011, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: both ends reset"
+    builder: tls6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40011, sni="www.example.com", ack_seq=5001)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: drop
+      l7: { stats: { unavailable_drop: 1, tc_rst_server: 1, tc_rst_client: 1 }, state: pending }
