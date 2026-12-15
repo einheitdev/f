@@ -219,6 +219,56 @@ def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
     if ref.kind == ast.TABLE_DNS_KIND and ref.resolved in decls}))
 
 
+# How long a seeded answer lasts (`state.dns`): through any sequence.
+_DNS_SEED_TTL_S = 10 ** 9
+
+
+def _seed_dns_tables(case: pkt.PktCase, tables: dict) -> dict:
+  """`tables` with each `state.dns` table held as the interpreter holds
+  a learned one, its answers live for the whole case."""
+  for name, rows in (case.dns_seed or {}).items():
+    learned = interpreter.DnsLearned()
+    for client, family, addr, cls in rows:
+      learned.learn(family, addr, cls, _DNS_SEED_TTL_S, client)
+    tables[name] = learned
+  return tables
+
+
+def _build_dns_seed_map_init(program: ast.Program,
+                             case: pkt.PktCase) -> dict:
+  """`state.dns` as the learned maps' entries, in the layouts the
+  datapath reads (`fwl_dnc_key`, `fwl_dns_key`), expiring never. An
+  endpoint-keyed answer is under the test run's ifindex."""
+  if not case.dns_seed:
+    return {}
+  decls = {d.name: d for d in getattr(program, "tables", ())}
+  names = emitter.MapNames()
+  out: dict[str, dict[bytes, bytes]] = {}
+  value_of = struct.Struct("=QII")
+  for name, rows in case.dns_seed.items():
+    decl = decls.get(name)
+    if decl is None or decl.kind != ast.TABLE_DNS_KIND:
+      continue
+    entries = {}
+    for client, family, addr, cls in rows:
+      addr16 = (addr.to_bytes(4, "big") if family == 4
+                else addr.to_bytes(16, "big")).ljust(16, b"\0")
+      if decl.dns_key == ast.DNS_KEY_CLIENT:
+        if client is None:
+          continue
+        cfam, caddr = client
+        c16 = (caddr.to_bytes(4, "big") if cfam == 4
+               else caddr.to_bytes(16, "big")).ljust(16, b"\0")
+        key = struct.pack("=I", cfam) + c16 + struct.pack("=I", family) + (
+          addr16)
+      else:
+        key = struct.pack("=II", bpf_runner.TC_TEST_IFINDEX, family) + addr16
+      entries[key] = value_of.pack(1 << 62, cls, 0)
+    if entries:
+      out[names.learned_map(decl)] = entries
+  return out
+
+
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
   """The interpreter's Services maps in the form `_check_services`
   compares."""
@@ -751,12 +801,15 @@ def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
   if nat_state is None and (masq is not None
                             or "nat_mappings" in case.expected):
     nat_state = interpreter.NatState()
+  table_data = case.table_data or None
+  if case.dns_seed:
+    table_data = _seed_dns_tables(case, dict(case.table_data or {}))
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
     conntrack=_seed_table(case),
     nat=nat_state,
-    table_data=(case.table_data or None),
+    table_data=table_data,
     endpoint_ident=case.endpoint_ident,
     endpoint_addrs=case.endpoint_addrs,
     services=svc_state,
@@ -1046,6 +1099,7 @@ def _bpf_oracle(
     case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(program, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   map_init.update(_source_addr_map_init(c_source, program, case))
   map_init.update(_service_lb_init(program, case.table_data or {}))
@@ -1352,6 +1406,7 @@ def _bpf_map_init(program, case, c_source):
     case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(program, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   if case.endpoints:
     map_init.update(_endpoint_addr_map_init(
@@ -1522,7 +1577,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # running box between two packets.
   # Every block's tables: a step may write one only the zone's other
   # block reads.
-  tables = _canonical_tables(full, case.table_data or {})
+  tables = _seed_dns_tables(
+    case, _canonical_tables(full, case.table_data or {}))
   # The endpoint's identity, carried across steps and changed by a
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
@@ -1756,6 +1812,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # than the compiler.
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(full, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   endpoints = _case_endpoints(program, case) if case.endpoints else ()
   map_init.update(_endpoint_addr_map_init(c_source, endpoints, case.sender))

@@ -63,7 +63,7 @@ TEST(VerdictWords, EveryRefusalSaysWhatIsMissing) {
     ASSERT_FALSE(q.has_value()) << want;
     EXPECT_TRUE(Has(q.error(), want)) << q.error();
   }
-  EXPECT_TRUE(Has(VerdictUsage(), "show verdict <zone>"));
+  EXPECT_TRUE(Has(VerdictUsage(), "show verdict [<zone>]"));
 }
 
 TEST(VerdictCase, IsACaseTheInterpreterReads) {

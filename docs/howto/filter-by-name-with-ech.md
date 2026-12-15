@@ -86,7 +86,7 @@ What f learns, it learns from the box's answers, and only those. A client that a
 
 If the clients' resolver is not the box (a filtering resolver of your own, or a public one), f reads its answers as they arrive on the uplink instead: an `observe` in the uplink's block, with a condition that says which servers' answers are believed, and a `dnat` that sends every client's DNS there.
 
-```fwl
+```
 # The resolver whose answers are believed.
 table dns_servers {
   kind = cidr4
@@ -165,7 +165,7 @@ The kids' network asks the box (`192.168.2.1`, `einheit-f set dns kids`) and rea
 $ einheit-f show table resolved
 ```
 
-lists the answers that still last, as `<client> <address>=<class>` with the seconds each has left, and counts the ones that have run out (the datapath reads those as absent). `fwd` logs a warning when the answers that still last reach 90% of the table's `max`, and the [limits](#what-it-cannot-do) say why that matters.
+lists the answers that still last, as `<client> <address>=<class>` with the seconds each has left, and counts the ones that have run out (the datapath reads those as absent). `einheit-f show verdict --from 192.168.1.20 --to 203.0.113.10:443/tcp --sni cloudflare-ech.com` (and Policy, Names, *What decides a connection*, in the console) reads them too: it says the connection is dropped by `ident(pkt.dst_ip, resolved)` for a client that resolved a blocked name to that address, and not for another. `fwd` logs a warning when the answers that still last reach 90% of the table's `max`, and the [limits](#what-it-cannot-do) say why that matters.
 
 ## What it cannot do
 

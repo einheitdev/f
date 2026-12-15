@@ -188,6 +188,99 @@ TEST(NamesView, FdDownIsNotOff) {
   EXPECT_FALSE(Has(page, "Filtering by name is off")) << page;
 }
 
+TEST(NamesAsk, TheFormIsTheWordsShowVerdictTakes) {
+  EXPECT_EQ(NamesAskWords({{"from", "192.168.1.20"},
+                           {"to", "203.0.113.9:443"},
+                           {"proto", "tcp"},
+                           {"kind", "sni"},
+                           {"name", "www.tiktok.com"},
+                           {"zone", ""}}),
+            (std::vector<std::string>{"tcp", "from", "192.168.1.20", "to",
+                                      "203.0.113.9:443", "sni",
+                                      "www.tiktok.com"}));
+  EXPECT_EQ(NamesAskWords({{"from", "a"},
+                           {"to", "b"},
+                           {"proto", "udp"},
+                           {"kind", "host"},
+                           {"name", "x.example"},
+                           {"zone", "lan"}}),
+            (std::vector<std::string>{"lan", "udp", "from", "a", "to", "b",
+                                      "host", "x.example"}));
+  // No name, or none chosen: the rules the name decides between.
+  EXPECT_EQ(NamesAskWords({{"from", "a"}, {"to", "b"}, {"kind", "none"},
+                           {"name", "x"}}),
+            (std::vector<std::string>{"tcp", "from", "a", "to", "b"}));
+}
+
+TEST(NamesAsk, TheAnswerSaysWhoDecidesAndHow) {
+  // `proxy to`: terminated and handed to the proxy, as `show verdict`
+  // says it.
+  json v = {{"action", "proxy"},
+            {"decided_by", "rule"},
+            {"line", 8},
+            {"statement", "proxy to squid if pkt.dst_port == 80"},
+            {"file", "/etc/f/rules.fw"},
+            {"zone", "lan"},
+            {"zone_found_by", "this box reaches 192.168.1.20 by lan0"},
+            {"packet", "tcp 192.168.1.20 -> 203.0.113.9:80"},
+            {"tables", "live"},
+            {"dns_answers", 2},
+            {"l7",
+             {{"held", true},
+              {"terminated", true},
+              {"decision",
+               {{"verdict", "proxy"},
+                {"upstream", "squid"},
+                {"line", 8},
+                {"statement", "proxy to squid if pkt.dst_port == 80"}}}}}};
+  const auto a = NamesAnswer(v);
+  EXPECT_EQ(a["action"], "proxy");
+  EXPECT_EQ(a["tone"], "info");
+  EXPECT_EQ(a["where"], "line 8 of /etc/f/rules.fw");
+  EXPECT_EQ(a["found_by"], "this box reaches 192.168.1.20 by lan0");
+  ASSERT_EQ(a["l7"].size(), 1u);
+  EXPECT_TRUE(Has(a["l7"][0]["text"], "hands it to the proxy squid"));
+  EXPECT_TRUE(Has(a["notes"].dump(), "the 2 DNS answers"));
+  // Held, no name given: the rules it decides between, as a list.
+  v["action"] = "drop";
+  v["l7"] = {{"held", true},
+             {"decision", nullptr},
+             {"depends", {{{"line", 7}, {"statement", "drop if x"}}}},
+             {"otherwise", {{"line", 9}, {"statement", "redirect to wan"}}},
+             {"ech_public", true}};
+  const auto b = NamesAnswer(v);
+  EXPECT_EQ(b["tone"], "bad");
+  EXPECT_EQ(b["l7"][1], json({{"text", "line 7: drop if x"}, {"item", true}}));
+  EXPECT_TRUE(Has(b["l7"].back()["text"], "Encrypted Client Hello"));
+  // Rendered: the form keeps what was asked, and the answer is there.
+  auto page = NamesView(Ok(Status("up")), Ok(Flows()), true, "");
+  page["ask"] = {{"asked", true}, {"from", "192.168.1.20"},
+                 {"to", "203.0.113.9:80"}, {"proto", "tcp"},
+                 {"kind", "host"}, {"name", "www.example.com"},
+                 {"zone", ""}, {"answer", a}};
+  auto html = Render(page);
+  for (const char* want :
+       {"id=\"names-ask-form\" method=\"get\" action=\"/policy/names\"",
+        "name=\"ask_name\" value=\"www.example.com\"",
+        "<option value=\"host\" selected>HTTP host</option>",
+        "id=\"names-ask-answer\" data-state=\"info\"",
+        "arriving in zone lan (this box reaches 192.168.1.20 by lan0)",
+        "hands it to the proxy squid", "line 8 of /etc/f/rules.fw"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  page["ask"] = {{"asked", true}, {"from", "x"}, {"to", ""}, {"proto", "tcp"},
+                 {"kind", "sni"}, {"name", ""}, {"zone", ""},
+                 {"error", "'x' is not an address"}};
+  html = Render(page);
+  EXPECT_TRUE(Has(html, "id=\"names-ask-error\" role=\"alert\">"));
+  EXPECT_TRUE(Has(html, "is not an address</div>"));
+  page["ask"] = {{"asked", false}, {"from", ""}, {"to", ""}, {"proto", ""},
+                 {"kind", ""}, {"name", ""}, {"zone", ""}};
+  html = Render(page);
+  EXPECT_TRUE(Has(html, "id=\"names-ask-form\""));
+  EXPECT_FALSE(Has(html, "names-ask-answer"));
+}
+
 TEST(NamesNav, AWordForEachState) {
   EXPECT_EQ(NamesNavWord(Status("off")), "off");
   EXPECT_EQ(NamesNavWord(Status("idle")), "on");

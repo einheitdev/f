@@ -90,6 +90,12 @@ class PktCase:
   path: Path
   geoip_data: dict[str, list[str]] = None  # type: ignore[assignment]
   table_data: dict[str, list[str]] = None  # type: ignore[assignment]
+  # The answers a `kind = dns` table holds before the first packet
+  # (`state.dns`), by table: (client, family, address, class), the
+  # client (family, address) for a client-keyed table and None for an
+  # endpoint-keyed one. Each lasts through the case. What `show
+  # verdict` hands the interpreter of a live box's learned answers.
+  dns_seed: dict = None  # type: ignore[assignment]
   # v0.4 conntrack. `conntrack_seed` holds pre-existing forward
   # 5-tuple keys (proto str, src u32, dst u32, sport, dport) from the
   # `state.conntrack` block — both oracles start with these entries
@@ -1881,7 +1887,8 @@ VERDICT_KEYS = frozenset({"pass", "drop", "redirect", "other"})
 FLOW_STAT_KEYS = frozenset({"recorded", "suppressed", "lost", "unsampled"})
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
-_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services"})
+_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services",
+                         "dns"})
 _OUTPUT_PACKET_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port",
   # RFC 5508: an ICMP error is translated in TWO places at once, and
@@ -2337,6 +2344,48 @@ def _parse_table_ops(raw: Any, where: str) -> dict[str, list[str]]:
   return out
 
 
+def _dns_seed_address(text: str, where: str) -> tuple[int, int]:
+  """(family, address as an int) of one address of a DNS seed."""
+  try:
+    a = ipaddress.ip_address(text.strip())
+  except ValueError as exc:
+    raise ValueError(f"{where}: '{text}' is not an address") from exc
+  return (a.version, int(a))
+
+
+def parse_dns_seed(raw: Any) -> dict:
+  """`state.dns`: `{<table>: ["<client> <address>=<class>", ...]}`
+  for a client-keyed table, `"<address>=<class>"` for one keyed by the
+  endpoint, as `einheit-f show table` lists them. {} when absent."""
+  if raw is None:
+    return {}
+  if not isinstance(raw, dict):
+    raise ValueError("state.dns must map a table's name to its answers")
+  out: dict[str, list] = {}
+  for name, entries in raw.items():
+    where = f"state.dns[{name}]"
+    if not isinstance(entries, list):
+      raise ValueError(f"{where} must be a list of answers")
+    rows = []
+    for text in entries:
+      text = str(text)
+      head, eq, cls = text.rpartition("=")
+      if not eq or not cls.strip().isdigit() or int(cls) == 0:
+        raise ValueError(
+          f"{where}: '{text}' is not <client> <address>=<class>, the "
+          f"class a number above 0")
+      words = head.split()
+      if len(words) not in (1, 2):
+        raise ValueError(
+          f"{where}: '{text}' is not <client> <address>=<class>")
+      client = (_dns_seed_address(words[0], where) if len(words) == 2
+                else None)
+      family, addr = _dns_seed_address(words[-1], where)
+      rows.append((client, family, addr, int(cls)))
+    out[str(name)] = rows
+  return out
+
+
 def _parse_table_data(doc: dict) -> dict[str, list[str]]:
   """Parse + validate the `table_data` block (TABLES.md)."""
   raw = doc.get("table_data") or {}
@@ -2465,6 +2514,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     path=path,
     geoip_data=_parse_geoip_data(doc),
     table_data=_parse_table_data(doc),
+    dns_seed=parse_dns_seed((doc.get("state") or {}).get("dns")),
     conntrack_seed=_parse_conntrack_seed(
       (doc.get("state") or {}).get("conntrack")
     ),
@@ -2953,6 +3003,7 @@ def load(path: Path, source_fw: str | None = None) -> PktCase:
     path=path,
     geoip_data=geoip_data,
     table_data=table_data,
+    dns_seed=parse_dns_seed((doc.get("state") or {}).get("dns")),
     conntrack_seed=conntrack_seed,
     conntrack_seed_states=_parse_conntrack_seed_states(
       (doc.get("state") or {}).get("conntrack")

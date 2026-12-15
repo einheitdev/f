@@ -992,6 +992,30 @@ auto PolicyChanges::CheckFiles(const pol::PolicyFiles& files) const -> json {
   return RunCheckFiles(files);
 }
 
+auto PolicyChanges::InterpretLive(const std::string& case_text,
+                                  const std::vector<std::string>& args) const
+    -> Interpreted {
+  std::lock_guard<std::mutex> lk(mu_);
+  Interpreted out;
+  const auto files = LiveFilesLocked();
+  const bool dir = LiveIsDirectory();
+  out.text = pol::PolicyText(files);
+  if (dir) {
+    if (auto a = pol::Assemble(files)) {
+      out.text = a->text;
+      out.segments = a->segments;
+    }
+  }
+  out.result = InterpretPolicy(Tools(), files, dir, case_text, args);
+  return out;
+}
+
+auto PolicyChanges::RunTool(const std::vector<std::string>& argv) const
+    -> ToolResult {
+  if (!deps_.run) return {};
+  return deps_.run(argv);
+}
+
 auto PolicyChanges::Check(const std::string& user) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   if (CandIsDirectory(user)) {

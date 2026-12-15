@@ -259,6 +259,22 @@ class PolicyChanges {
   /// `fwl check` on the candidate.
   auto Check(const std::string& user) const -> nlohmann::json;
 
+  /// `fwl interpret` on a copy of the live policy (what fd runs, a file
+  /// or a directory) and the `.pkt` case `case_text`, `args` after
+  /// them; with the text it ran on (the files assembled) and where each
+  /// file is in it, for `ParseVerdict`.
+  struct Interpreted {
+    ToolResult result;
+    std::string text;
+    std::vector<::f::policy::Segment> segments;
+  };
+  auto InterpretLive(const std::string& case_text,
+                     const std::vector<std::string>& args) const
+      -> Interpreted;
+
+  /// Run a program as the pipeline runs its tools (`ip route get`).
+  auto RunTool(const std::vector<std::string>& argv) const -> ToolResult;
+
   /// `fwl test` with the candidate and its tests.
   auto Test(const std::string& user) const -> nlohmann::json;
 

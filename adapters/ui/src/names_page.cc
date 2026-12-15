@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "adapters/fw/policy_verdict.h"
+
 namespace einheit::adapters::fw {
 namespace {
 
@@ -134,6 +136,69 @@ auto L7DropWords(std::string_view zone, std::string_view rule, int line,
            name.empty() ? std::string("none: the first bytes carried no "
                                       "name f-l7 could read")
                         : std::string(name)}};
+}
+
+auto NamesAskWords(const json& form) -> std::vector<std::string> {
+  auto field = [&form](const char* key) {
+    const auto it = form.find(key);
+    return it != form.end() && it->is_string() ? it->get<std::string>()
+                                               : std::string();
+  };
+  std::vector<std::string> words;
+  if (!field("zone").empty()) words.push_back(field("zone"));
+  words.push_back(field("proto").empty() ? "tcp" : field("proto"));
+  words.insert(words.end(), {"from", field("from"), "to", field("to")});
+  const auto kind = field("kind");
+  if ((kind == "sni" || kind == "host") && !field("name").empty()) {
+    words.insert(words.end(), {kind, field("name")});
+  }
+  return words;
+}
+
+auto NamesAnswer(const json& v) -> json {
+  json out;
+  const auto action = v.value("action", std::string("?"));
+  out["action"] = action;
+  out["tone"] = action == "allow"                       ? "good"
+                : action == "drop" || action == "reject" ? "bad"
+                                                         : "info";
+  out["packet"] = v.value("packet", std::string());
+  out["zone"] = v.value("zone", std::string());
+  out["found_by"] = v.value("zone_found_by", std::string());
+  const auto by = v.value("decided_by", std::string());
+  if (by == "rule" || by == "default") {
+    out["decided"] = v.value("statement", std::string());
+    out["where"] = std::format("line {} of {}", v.value("line", 0),
+                               v.value("file", std::string()));
+  } else if (by == "fallthrough") {
+    out["decided"] = std::string(
+        "no rule matched and the block has no `default`: it falls through");
+    out["where"] = std::string();
+  } else {
+    out["decided"] = v.value("why", std::string());
+    out["where"] = std::string();
+  }
+  out["l7"] = VerdictL7Lines(v.value("l7", json()));
+  json notes = json::array();
+  notes.push_back(
+      "This is the first packet of a new connection; one of an "
+      "established connection is decided by the policy's conntrack "
+      "rule, which this does not model.");
+  if (v.value("tables", std::string()) == "live") {
+    notes.push_back("Tables were read from fd as they are now.");
+  } else {
+    notes.push_back("fd did not answer, so every table was taken as "
+                    "empty.");
+  }
+  if (v.contains("dns_answers")) {
+    const int n = v.value("dns_answers", 0);
+    notes.push_back(std::format(
+        "What clients resolved is in the answer too: the {} DNS answer{} "
+        "the box holds now, each for the client it was given to.",
+        n, n == 1 ? "" : "s"));
+  }
+  out["notes"] = std::move(notes);
+  return out;
 }
 
 auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,

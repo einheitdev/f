@@ -3185,6 +3185,30 @@ def start_dnsmasq(b):
   return b.dnsmasq.poll() is None
 
 
+def interpret_live(b, name, src, dst, port, sni, answers):
+  """`fwl interpret` on the bundle `name`'s policy for a TCP SYN from
+  `src` to `dst`:`port` sending `sni`, with `answers` as the DNS
+  tables' `state.dns`: its first line."""
+  case = {"name": "show verdict", "ingress_zone": "lan",
+          "test_packet": {"builder": (
+              f'tcp(src_ip="{src}", dst_ip="{dst}", src_port=40000, '
+              f'dst_port={port}, syn=true)')},
+          "expected": {"bpf_action": "allow"},
+          "table_data": {"blocked_names": ["*.blocked.example=1"]},
+          "state": {"dns": answers}}
+  path = os.path.join(b.work, "verdict.pkt")
+  with open(path, "w", encoding="utf-8") as f:
+    json.dump(case, f)
+  env = dict(os.environ)
+  env["PYTHONPATH"] = os.pathsep.join(
+      [b.args.fwl_root] + [p for p in [env.get("PYTHONPATH")] if p])
+  r = sh([sys.executable, "-c", "from fwl.cli import main; main()",
+          "interpret", os.path.join(b.work, f"{name}.fw"), path, "--sni",
+          sni], env=env)
+  return (r.stdout or r.stderr).strip().splitlines()[0] if (
+      r.stdout or r.stderr).strip() else ""
+
+
 def scenario_boxdns(b):
   """The box's own resolver: its answers learned for each client as
   they leave (the egress tracker), deciding that client's connections."""
@@ -3238,6 +3262,20 @@ def scenario_boxdns(b):
         listed.get("key") == "client", listed)
   check("the egress tracker is attached", bool(b.status().get("egress")),
         b.status().get("egress"))
+  # `show verdict` against the live box: fd's listing of the table is
+  # the case's `state.dns`, as the CLI and the console hand it over.
+  verdict = interpret_live(b, "boxdns", "10.0.0.2", INTERNET, 443,
+                           "cloudflare-ech.com",
+                           {"resolved": listed.get("entries", [])})
+  check("show verdict's interpreter, given what fd lists, drops client A's "
+        "ECH connection by its DNS (the LAN block's first rule)",
+        verdict.startswith("XDP_DROP") and "rule 0 at line 7" in verdict,
+        verdict)
+  verdict = interpret_live(b, "boxdns", CLIENT_2, INTERNET, 443,
+                           "cloudflare-ech.com",
+                           {"resolved": listed.get("entries", [])})
+  check("and lets client B's through", not verdict.startswith("XDP_DROP"),
+        verdict)
   ans = dns_ask(b, "short.blocked.example", source=CLIENT_2, server=BOX4)
   check("client B resolves a blocked name with a TTL of 2 s through the "
         "box", ans.get("answers") and ans["answers"][0][2] <= 2, ans)

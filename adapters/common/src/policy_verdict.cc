@@ -86,8 +86,8 @@ auto LineOf(std::string_view source, int line) -> std::string {
 }  // namespace
 
 auto VerdictUsage() -> std::string {
-  return "show verdict <zone> tcp|udp|icmp from <address>[:<port>] to "
-         "<address>[:<port>] [sni <name> | host <name>]";
+  return "show verdict [<zone>] [tcp|udp|icmp] from <address>[:<port>] "
+         "to <address>[:<port>][/<protocol>] [sni <name> | host <name>]";
 }
 
 auto VerdictNameArgs(const VerdictQuery& q) -> std::vector<std::string> {
@@ -99,22 +99,46 @@ auto VerdictNameArgs(const VerdictQuery& q) -> std::vector<std::string> {
 auto ParseVerdictWords(const std::vector<std::string>& words)
     -> std::expected<VerdictQuery, std::string> {
   VerdictQuery q;
-  if (words.size() < 2) {
-    return std::unexpected(std::string(
-        "a packet is a zone it arrives in, a protocol, and where it is "
-        "from and to"));
+  const auto bare = [](std::string w) {
+    if (w.starts_with("--")) w = w.substr(2);
+    return w;
+  };
+  const auto is_key = [&bare](const std::string& w) {
+    const auto k = bare(w);
+    return k == "from" || k == "to" || k == "sni" || k == "host";
+  };
+  const auto is_proto = [](const std::string& w) {
+    return w == "tcp" || w == "udp" || w == "icmp";
+  };
+  // `<zone> <proto> from .. to ..`, as ever; or, as `explain` asks it,
+  // `from .. to <address>:<port>/<proto>`, the zone left to the box (the
+  // caller finds the one the source arrives in) and the protocol said
+  // with the port.
+  std::size_t i = 0;
+  if (i < words.size() && !is_key(words[i]) && !is_proto(words[i])) {
+    q.zone = words[i++];
   }
-  q.zone = words[0];
-  q.proto = words[1];
-  if (q.proto != "tcp" && q.proto != "udp" && q.proto != "icmp") {
-    return std::unexpected(std::format(
-        "'{}' is not a protocol this can build a packet of: tcp, udp or "
-        "icmp",
-        q.proto));
+  if (i < words.size() && !is_key(words[i])) {
+    if (!is_proto(words[i])) {
+      return std::unexpected(std::format(
+          "'{}' is not a protocol this can build a packet of: tcp, udp "
+          "or icmp",
+          words[i]));
+    }
+    q.proto = words[i++];
+  }
+  if (i >= words.size()) {
+    return std::unexpected(std::string(
+        q.zone.empty() && q.proto.empty()
+            ? "a packet is where it is from and to: `from <address> to "
+              "<address>:<port>/tcp`, and the zone it arrives in if "
+              "this box is not to find it"
+            : "a packet is a zone it arrives in, a protocol, and where "
+              "it is from and to"));
   }
   bool have_from = false;
   bool have_to = false;
-  for (std::size_t i = 2; i < words.size(); i += 2) {
+  for (; i < words.size(); i += 2) {
     auto key = words[i];
     if (key.starts_with("--")) key = key.substr(2);
     if (key == "sni" || key == "host") {
@@ -144,7 +168,26 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
     if (i + 1 >= words.size()) {
       return std::unexpected(std::format("`{}` needs an address", key));
     }
-    auto ep = ParseEndpoint(words[i + 1]);
+    auto text = words[i + 1];
+    // `to 203.0.113.9:443/tcp`: the protocol with the port.
+    if (const auto slash = text.rfind('/');
+        key == "to" && slash != std::string::npos) {
+      const auto proto = text.substr(slash + 1);
+      if (!is_proto(proto)) {
+        return std::unexpected(std::format(
+            "'{}' is not a protocol: `to <address>:<port>/tcp` (or udp, "
+            "or icmp)",
+            proto));
+      }
+      if (!q.proto.empty() && q.proto != proto) {
+        return std::unexpected(std::format(
+            "the packet is {} and the destination says {}: one protocol",
+            q.proto, proto));
+      }
+      q.proto = proto;
+      text = text.substr(0, slash);
+    }
+    auto ep = ParseEndpoint(text);
     if (!ep) return std::unexpected(ep.error());
     if (key == "from") {
       q.src = ep->address;
@@ -160,6 +203,12 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
     return std::unexpected(std::string(
         "the packet needs both ends: `from <address>` and `to "
         "<address>`"));
+  }
+  if (q.proto.empty()) {
+    return std::unexpected(std::format(
+        "which protocol: `tcp`, `udp` or `icmp` before `from`, or `to "
+        "{}:<port>/tcp`",
+        q.dst));
   }
   if ((q.src.find(':') != std::string::npos) !=
       (q.dst.find(':') != std::string::npos)) {
@@ -188,7 +237,8 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
   return q;
 }
 
-auto VerdictCase(const VerdictQuery& q, const json& tables) -> std::string {
+auto VerdictCase(const VerdictQuery& q, const json& tables,
+                 const json& answers) -> std::string {
   const bool v6 = q.src.find(':') != std::string::npos;
   std::string builder = q.proto + (v6 ? "6" : "");
   builder += std::format("(src_ip=\"{}\", dst_ip=\"{}\"", q.src, q.dst);
@@ -207,7 +257,156 @@ auto VerdictCase(const VerdictQuery& q, const json& tables) -> std::string {
               {"test_packet", {{"builder", builder}}},
               {"expected", {{"bpf_action", "allow"}}}};
   if (tables.is_object() && !tables.empty()) doc["table_data"] = tables;
+  // What the box's DNS-observed tables hold now, as they are listed.
+  if (answers.is_object() && !answers.empty()) {
+    doc["state"] = {{"dns", answers}};
+  }
   return doc.dump(2) + "\n";
+}
+
+auto VerdictL7Lines(const json& l7) -> json {
+  json out = json::array();
+  if (!l7.is_object()) return out;
+  auto say = [&out](std::string text, bool item = false) {
+    out.push_back({{"text", std::move(text)}, {"item", item}});
+  };
+  if (!l7.value("held", false)) {
+    say("No rule on a name applies to this connection: its zone does "
+        "not hold it for f-l7, so the name changes nothing.");
+    return out;
+  }
+  const auto& d = l7.value("decision", json());
+  // `proxy to`: a port some proxy takes ends at the box, and f-l7
+  // decides on the bytes it reads there.
+  const bool terminated = l7.value("terminated", false);
+  if (d.is_object() && d.value("verdict", std::string()) == "proxy") {
+    say(std::format(
+        "This connection is terminated at the box for `proxy to`: f-l7 "
+        "reads its first bytes and hands it to the proxy {} by `{}` "
+        "(line {}), a PROXY v2 header first with the client's address, "
+        "the destination it asked for and the name.",
+        d.value("upstream", std::string()),
+        d.value("statement", std::string()), d.value("line", 0)));
+  } else if (d.is_object()) {
+    const bool deny = d.value("verdict", std::string()) == "deny";
+    say(std::format(
+        "This connection is {}, which decides it once on the client's "
+        "first bytes: {} by `{}` (line {}).{}",
+        terminated ? "terminated at the box for `proxy to` and read by "
+                     "f-l7"
+                   : "held for f-l7",
+        deny ? "denied, with a reset to both ends,"
+        : terminated ? "connected onward by fwd to the destination it "
+                       "asked for"
+                     : "allowed",
+        d.value("statement", std::string()), d.value("line", 0),
+        deny ? " A drop on a name is always a reset." : ""));
+  } else {
+    say("This connection is held for f-l7, which decides it once on the "
+        "client's first bytes. The rules its name decides between:");
+    for (const auto& r : l7.value("depends", json::array())) {
+      say(std::format("line {}: {}", r.value("line", 0),
+                      r.value("statement", std::string())),
+          true);
+    }
+    const auto& o = l7.value("otherwise", json::object());
+    say(std::format("otherwise, line {}: {}", o.value("line", 0),
+                    o.value("statement", std::string())),
+        true);
+    say("Ask with its name to see which one decides: `sni <name>` for "
+        "TLS, `host <name>` for HTTP.");
+  }
+  if (l7.value("ech_public", false)) {
+    say("That name is an Encrypted Client Hello provider's outer name: "
+        "the client hid the real one, and f does not see it. A rule on "
+        "tls.sni cannot tell one site behind this provider from "
+        "another.");
+  }
+  return out;
+}
+
+auto LiveVerdictTables(
+    const std::function<std::optional<json>(const std::string&)>& ask,
+    std::vector<std::string>* missed, json* answers) -> json {
+  json out = json::object();
+  const auto list = ask("");
+  if (!list) return out;
+  for (const auto& row : list->value("tables", json::array())) {
+    const auto name = row.value("name", std::string());
+    if (name.empty() || !row.value("loaded", true)) continue;
+    const auto one = ask(json{{"table", name}}.dump());
+    const json* table = nullptr;
+    if (one && one->contains("entries")) {
+      table = &*one;
+    } else if (one && one->contains("tables") &&
+               (*one)["tables"].is_array() && !(*one)["tables"].empty()) {
+      table = &(*one)["tables"][0];
+    }
+    if (table == nullptr || !table->contains("entries")) {
+      missed->push_back(name);
+      continue;
+    }
+    // A DNS-observed table's answers, `<client> <address>=<class>`
+    // each, are what its clients resolved: the case's `state.dns`.
+    if (table->contains("key")) {
+      if (answers != nullptr &&
+          table->value("key", std::string()) == "client") {
+        (*answers)[name] = (*table)["entries"];
+      }
+      continue;
+    }
+    json entries = json::array();
+    for (const auto& e : (*table)["entries"]) {
+      if (!e.is_string()) continue;
+      // `<prefix> <identity>` for a table with a value: the key.
+      const auto text = e.get<std::string>();
+      entries.push_back(text.substr(0, text.find(' ')));
+    }
+    out[name] = std::move(entries);
+  }
+  return out;
+}
+
+auto ZoneOfInterface(std::string_view document, const std::string& iface)
+    -> std::string {
+  static const std::regex kZone(
+      R"(^\s*zone\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[([^\]]*)\])");
+  const auto parent = iface.substr(0, iface.find('.'));
+  std::string by_parent;
+  std::size_t at = 0;
+  while (at <= document.size()) {
+    const auto end = document.find('\n', at);
+    const std::string line(document.substr(
+        at, end == std::string_view::npos ? std::string_view::npos
+                                          : end - at));
+    std::smatch m;
+    if (std::regex_search(line, m, kZone)) {
+      const std::string list = m[2];
+      std::size_t p = 0;
+      while (p < list.size()) {
+        const auto comma = list.find(',', p);
+        auto name = list.substr(p, comma == std::string::npos
+                                       ? std::string::npos
+                                       : comma - p);
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        if (name == iface) return m[1];
+        if (name == parent && by_parent.empty()) by_parent = m[1];
+        if (comma == std::string::npos) break;
+        p = comma + 1;
+      }
+    }
+    if (end == std::string_view::npos) break;
+    at = end + 1;
+  }
+  return by_parent;
+}
+
+auto RouteDevice(std::string_view ip_json) -> std::string {
+  const auto j = json::parse(ip_json, nullptr, false);
+  if (!j.is_array() || j.empty() || !j[0].is_object()) return {};
+  if (j[0].value("type", std::string()) == "local") return "local";
+  return j[0].value("dev", std::string());
 }
 
 auto ParseVerdict(std::string_view output, std::string_view source,

@@ -325,3 +325,40 @@ class TestTheCorpusIsNotVacuous:
     monkeypatch.setattr(emitter, "bundle_reads_conntrack",
                         lambda program: False)
     _red(path, "bpf")
+
+
+class TestHeldAnswers:
+  """`state.dns`: the answers a table holds before the packet, which
+  `show verdict` hands the interpreter from a live box's listing."""
+
+  def test_the_listing_is_what_a_case_takes(self):
+    seed = pkt.parse_dns_seed({"resolved": [
+      "192.168.1.20 203.0.113.10=1", "fd00:1::20 2001:db8:10::10=7",
+      "203.0.113.11=2"]})
+    (a, b, c) = seed["resolved"]
+    assert a == ((4, 0xC0A80114), 4, 0xCB00710A, 1)
+    assert b[0][0] == 6 and b[1] == 6 and b[3] == 7
+    assert c[0] is None and c[3] == 2
+
+  @pytest.mark.parametrize("text", [
+    "192.168.1.20 203.0.113.10", "192.168.1.20 203.0.113.10=0",
+    "a b c=1", "192.168.1.20 banana=1", "=1"])
+  def test_a_malformed_answer_is_refused(self, text):
+    with pytest.raises(ValueError):
+      pkt.parse_dns_seed({"resolved": [text]})
+
+  @pytest.mark.parametrize("path", _cases("held_answer_decides"),
+                           ids=lambda p: p.stem)
+  def test_an_interpreter_that_ignores_them_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(fwl_runner, "_seed_dns_tables",
+                        lambda case, tables: tables)
+    _red(path, "interpreter")
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _cases("held_answer_decides"),
+                           ids=lambda p: p.stem)
+  def test_an_object_not_seeded_goes_red(self, monkeypatch, path):
+    monkeypatch.setattr(fwl_runner, "_build_dns_seed_map_init",
+                        lambda program, case: {})
+    _red(path, "bpf")

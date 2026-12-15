@@ -2317,6 +2317,13 @@ drop
 A gateway that answers its clients' DNS itself (`einheit-f set dns lan`, dnsmasq) sends each answer from its own socket, through the local stack: no `@xdp` program sees it. `box_resolver = true` on a `dns` table learns those answers, for the client each is sent to:
 
 ```fwl
+table blocked_names {
+  kind = fqdn
+  max = 10000
+  source = "/var/lib/f/tables/blocked_names.txt"
+  writable = true
+}
+
 table resolved {
   kind = dns
   names = blocked_names
@@ -2332,8 +2339,17 @@ zone wan = [wan0]
 @xdp(lan)
 drop if ident(pkt.dst_ip, resolved) == 1
 drop if ident(pkt.dst_ip6, resolved) == 1
-...
+allow if pkt.dst_ip == 192.168.1.1
+masquerade
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip == 198.51.100.7 and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
 ```
+
+with `192.168.1.1` the box's LAN address, where its resolver answers, and `198.51.100.7` its uplink address, to which its own queries' answers return (a `redirect to lan` would send them on rather than to the box).
 
 **Where it is read.** The answers leave by the egress of the interface the client is on, which is a zone's interface: the bundle's egress tracker (§ 6.9), at the clsact egress of every interface the bundle's XDP is on, runs the observe's parse (§ Semantics, steps 1 to 4, with `bpf_skb_load_bytes`) on every packet a socket of the box's sends, before its conntrack part, and learns each answer into every table that says `box_resolver = true`, keyed by the frame's destination (the client: nothing translates it on the way out), in either family. A unit with such a table has a tracker whether or not it reads conntrack; one that reads none gets a tracker that learns and tracks nothing (no `conntrack` map in it). A unit with no `@xdp` block has no such interface, and the attribute is refused there.
 
@@ -2361,6 +2377,8 @@ The `udp` and `udp6` builders take a payload: `payload_hex="..."`, any bytes, or
 ```
 
 A sequence seeds and writes the tables of every block it runs, so a step may write a `names` entry only the zone's `@tc_egress` reads.
+
+`state.dns: {<table>: ["<client> <address>=<class>", ...]}` gives the answers a `dns` table holds before the first packet, written as `einheit-f show table` lists them (`"<address>=<class>"` for an endpoint-keyed table, under the test run's interface), each lasting through the case: both oracles start with them (the interpreter's table, the learned map's entries with no expiry). It is how `show verdict` hands the interpreter what a live box's clients resolved (`fwl/tests/corpus/66_dns_observe_box/held_*`).
 
 A step may say `from_box: true`: its packet is one the box's own stack sends out of the step's zone, and meets the egress tracker (§ This box's own resolver).
 

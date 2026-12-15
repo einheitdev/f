@@ -353,7 +353,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show time` | any | ntp | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
 | `show ui users` | admin | console-users | reads | The web UI's accounts and their roles |
 | `show update` | any | updates | reads | The box's own update: the version installed, the channel, the last check and what it found, an update waiting to be confirmed with its countdown, the last outcome, and whether Debian's security updates are installed by themselves. |
-| `show verdict <zone> <protocol> <ends>...` | any | - | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
+| `show verdict [<zone>] [<protocol>] <ends>...` | any | - | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
 | `show version` | any | - | reads | What software this box is running, both this CLI and the daemon it is talking to. |
 | `show zones [<rate>] [<seconds>]` | any | - | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
 
