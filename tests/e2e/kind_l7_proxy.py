@@ -71,13 +71,15 @@ Then `proxy-out` by name and by destination (POLICY_BY_NAME,
       HAProxy's log);
   P11. beside an FQDNPolicy's `tls` (`requireSNIMatch`, the plain pods
       to www.allowed.test on 443) and a NetworkPolicy admitting them to
-      the server pod on 443, by name again: www.proxied.test goes to
-      HAProxy (the proxy decides before the names), www.allowed.test
-      goes on directly as the FQDNPolicy admits it, another name is
-      reset as the FQDNPolicy refuses it, and the server pod, which
-      only the NetworkPolicy admits, is reached by any name (the
-      datapath tail's pick, kept in the terminated connection's entry),
-      on both nodes and families;
+      the server pod and the second web server on 443, by name again:
+      www.proxied.test goes to HAProxy (the proxy decides before the
+      names), www.allowed.test goes on from the node as the FQDNPolicy
+      admits it, another name is reset as the FQDNPolicy refuses it,
+      the second web server, which only the NetworkPolicy admits, is
+      reached under any name, onward from the node (the datapath
+      tail's pick, kept in the terminated connection's entry), and the
+      server pod is reached under any name too, not terminated at all
+      (a pod: from the pod's own address), on both nodes and families;
   P12. by name, the server pod's ingress NetworkPolicy admitting only
       the tls pods: from a plain pod beside it and one on the other
       node, both families, neither a name the rule does not proxy nor
@@ -139,6 +141,16 @@ FQDN_TLS = {
                 "ports": [{"protocol": "TCP", "port": 443}]}]}}
 
 # P11: the plain pods to DNS and to the server pod on 443.
+def to_srv(web2):
+  """P11: the plain pods to DNS, the server pod and the second web
+  server (`web2`: its addresses) on 443."""
+  doc = json.loads(json.dumps(TO_SRV))
+  to = doc["spec"]["egress"][1]["to"]
+  to.append({"ipBlock": {"cidr": f"{web2[0]}/32"}})
+  if web2[1]:
+    to.append({"ipBlock": {"cidr": f"{web2[1]}/128"}})
+  return doc
+
 TO_SRV = {
   "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
   "metadata": {"name": "plain-to-srv", "namespace": "demo"},
@@ -625,7 +637,7 @@ def by_name_scenario(run, results, web, nodes, has6, image):
     f"onward per node {grew}; {detail}")
 
   l7.apply_and_wait(run, FQDN_TLS, "plain-tls in force")
-  l7.apply_and_wait(run, TO_SRV, "plain-to-srv in force")
+  l7.apply_and_wait(run, to_srv(w2), "plain-to-srv in force")
   l7.apply_and_wait(run, with_policy(POLICY_BY_NAME),
                     "proxy-out by name beside tls in force")
   base.wait("proxy-out enforced beside tls on every node", lambda: all(
@@ -643,7 +655,10 @@ def by_name_scenario(run, results, web, nodes, has6, image):
           run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"),
         (f"{pod} IPv{f} another name", l7.hello(
           run, pod, "www.allowed.test", f, "other.allowed.test"), "RST"),
-        (f"{pod} IPv{f} -> srv, the NetworkPolicy's", l7.hello(
+        (f"{pod} IPv{f} -> web2, the NetworkPolicy's", l7.hello(
+          run, pod, w2[0] if f == 4 else w2[1], f, "other.allowed.test"),
+         "OK"),
+        (f"{pod} IPv{f} -> srv, a pod", l7.hello(
           run, pod, "in.allowed.test", f, "other.allowed.test"), "OK"),
       ]
   time.sleep(1)

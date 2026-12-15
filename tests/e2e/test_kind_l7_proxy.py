@@ -122,3 +122,12 @@ class _Nodes:
 def test_a_nodes_addresses_by_family():
   assert kp.node_addresses(_Nodes(), "n2") == {
     4: "172.18.0.3", 6: "fc00:f853:ccd:e793::3"}
+
+def test_p11s_network_policy_admits_the_second_web_server():
+  doc = kp.to_srv(("172.18.0.10", "fc00::a"))
+  cidrs = [t["ipBlock"]["cidr"] for t in doc["spec"]["egress"][1]["to"]
+           if "ipBlock" in t]
+  assert cidrs == ["172.18.0.10/32", "fc00::a/128"]
+  assert kp.TO_SRV["spec"]["egress"][1]["to"] == [
+    {"podSelector": {"matchLabels": {"role": "server"}}}]
+  assert len(kp.to_srv(("172.18.0.10", ""))["spec"]["egress"][1]["to"]) == 2
