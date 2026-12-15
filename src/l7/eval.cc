@@ -346,10 +346,53 @@ auto MemoryTables::PortIn(uint32_t id, uint16_t port) const -> bool {
 auto MemoryTables::AddrIn(uint32_t id, uint8_t family,
                           const decltype(Tuple::saddr)& addr) const -> bool {
   auto it = prefixes_.find(id);
-  return it != prefixes_.end() &&
-         std::ranges::any_of(it->second, [&](const Prefix& p) {
-           return PrefixCovers(p, family, addr);
-         });
+  return it != prefixes_.end() && it->second.Covers(family, addr);
+}
+
+auto PrefixTable::Masked(uint8_t family, const decltype(Tuple::saddr)& addr,
+                         uint8_t len) -> Key {
+  Key k;
+  k.family = family;
+  size_t bits = family == kFamilyIpv4 ? kIpv4Bits : kIpv6Bits;
+  k.len = static_cast<uint8_t>(std::min<size_t>(len, bits));
+  size_t whole = k.len / kByteBits;
+  auto from = std::span<const uint8_t>(addr);
+  auto to = std::span<uint8_t>(k.addr);
+  std::ranges::copy(from.first(whole), to.begin());
+  if (size_t rest = k.len % kByteBits; rest != 0) {
+    to[whole] =
+        from[whole] & static_cast<uint8_t>(kByteMask << (kByteBits - rest));
+  }
+  return k;
+}
+
+auto PrefixTable::KeyHash::operator()(const Key& k) const -> size_t {
+  // FNV-1a over the masked address, the family and the length.
+  uint64_t h = 1469598103934665603ULL;
+  auto mix = [&h](uint8_t b) {
+    h ^= b;
+    h *= 1099511628211ULL;
+  };
+  for (uint8_t b : k.addr) {
+    mix(b);
+  }
+  mix(k.family);
+  mix(k.len);
+  return static_cast<size_t>(h);
+}
+
+void PrefixTable::Add(const Prefix& p) {
+  Key k = Masked(p.family, p.addr, p.len);
+  keys_.insert(k);
+  (p.family == kFamilyIpv4 ? lens4_ : lens6_).insert(k.len);
+}
+
+auto PrefixTable::Covers(uint8_t family,
+                         const decltype(Tuple::saddr)& addr) const -> bool {
+  const auto& lens = family == kFamilyIpv4 ? lens4_ : lens6_;
+  return std::ranges::any_of(lens, [&](uint8_t len) {
+    return keys_.contains(Masked(family, addr, len));
+  });
 }
 
 // NOLINTEND(bugprone-easily-swappable-parameters)

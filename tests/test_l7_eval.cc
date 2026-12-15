@@ -368,6 +368,80 @@ TEST(L7TablesTest, FilesInFwdsSyntax) {
   EXPECT_NE(bad.error().find(":2:"), std::string::npos);
 }
 
+TEST(L7TablesTest, AnIdentityTableIsReadByItsKeys) {
+  // The ipcache's syntax (`<prefix>=<identity>`), which a `proxy to` by
+  // name reads in a cluster: its keys, longest or not, whatever the
+  // identity.
+  MemoryTables t;
+  auto ipcache = Info(1, TableKind::kCidr4);
+  ASSERT_TRUE(ParseTable(ipcache,
+                         "10.244.1.11/32=300\n10.244.2.0/24=4\n"
+                         "10.96.0.0/12=4\n172.18.0.3/32=2\n",
+                         &t));
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 244, 1, 11)));
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 244, 1, 12)));
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 244, 2, 99)));
+  // A length off a byte boundary: 10.96.0.0/12 is 10.96 to 10.111.
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 111, 255, 1)));
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 112, 0, 1)));
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(172, 18, 0, 3)));
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv4, testing::V4(203, 0, 113, 9)));
+  // An IPv4 table answers no IPv6 address.
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv6, testing::V6(0x0a60, 0)));
+  auto ipcache6 = Info(2, TableKind::kCidr6);
+  ASSERT_TRUE(ParseTable(ipcache6,
+                         "fd00:10:244:2::/64=4\nfd00:10:244:1::11/128=300\n",
+                         &t));
+  // fd00:10:244:2::99, then ...:3::99 and fd00:10:244:1::11.
+  auto a = testing::V6(0xfd00, 0x99);
+  a[3] = 0x10;
+  a[4] = 0x02;
+  a[5] = 0x44;
+  a[7] = 0x02;
+  EXPECT_TRUE(t.AddrIn(2, kFamilyIpv6, a));
+  a[7] = 0x03;
+  EXPECT_FALSE(t.AddrIn(2, kFamilyIpv6, a));
+  a[7] = 0x01;
+  a[15] = 0x11;
+  EXPECT_TRUE(t.AddrIn(2, kFamilyIpv6, a));
+}
+
+TEST(L7TablesTest, ALargeAddressTableAnswersEveryEntry) {
+  // A cluster's ipcache: tens of thousands of /32s and a range. Each
+  // lookup is a probe a length present, not a scan.
+  MemoryTables t;
+  auto& p = t.Prefixes(1);
+  for (uint32_t i = 0; i < 65536; ++i) {
+    Prefix x;
+    x.family = kFamilyIpv4;
+    x.addr = testing::V4(10, 200, static_cast<uint8_t>(i >> 8),
+                         static_cast<uint8_t>(i & 0xff));
+    x.len = 32;
+    p.Add(x);
+  }
+  Prefix range;
+  range.family = kFamilyIpv4;
+  range.addr = testing::V4(10, 96, 0, 0);
+  range.len = 12;
+  p.Add(range);
+  EXPECT_EQ(p.Size(), 65537U);
+  for (uint32_t i = 0; i < 65536; i += 257) {
+    EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4,
+                         testing::V4(10, 200, static_cast<uint8_t>(i >> 8),
+                                     static_cast<uint8_t>(i & 0xff))));
+  }
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 100, 1, 1)));
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv4, testing::V4(10, 201, 0, 0)));
+  // Bits past a prefix's length do not count.
+  Prefix sloppy;
+  sloppy.family = kFamilyIpv4;
+  sloppy.addr = testing::V4(192, 168, 7, 99);
+  sloppy.len = 24;
+  p.Add(sloppy);
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv4, testing::V4(192, 168, 7, 1)));
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv4, testing::V4(192, 168, 8, 1)));
+}
+
 TEST(L7TablesTest, MissingFiles) {
   auto rs = LoadRuleset(CompiledText());
   ASSERT_TRUE(rs);
