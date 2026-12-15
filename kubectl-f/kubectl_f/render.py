@@ -88,10 +88,10 @@ L7_FD_YAML = """\
 # f-l7, the DaemonSet's `l7` container (docs/kubernetes.md, "Names
 # in TLS"): fwd hands it the datapath over the socket, given to the
 # group f-l7 (gid 65532 in f's image, the container's group). The
-# mark is a bit no tunnel stamp and no kube-proxy mark uses, and so is
-# terminate_mark, which a connection a FirewallPolicy hands to a proxy
-# carries to f-l7's listener (docs/kubernetes.md, "Handing connections
-# to a proxy").
+# mark is a bit no tunnel stamp and no kube-proxy mark uses, and so
+# is terminate_mark, which a connection a FirewallPolicy hands to a
+# proxy carries to f-l7's listener (docs/kubernetes.md, "Handing
+# connections to a proxy").
 l7:
   enabled: true
   mark: 0x1000
