@@ -1168,6 +1168,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       f"@tc_egress({UPLINK_ZONE})",
     ]
     out += _firewall_lines(firewall, fwpol.HOST_ZONE, "tc_egress")
+    # Last, the rules by name of what the node's own sockets send: f-l7
+    # decides them once per connection, from what it reads (fwl's rule
+    # 5), after every per-packet check.
+    out += _firewall_l7_lines(firewall, fw_l7, dual,
+                              block=fwpol.L7_NODE_BLOCK)
     out += [
       "allow",
       "",
@@ -1309,18 +1314,22 @@ def onward_ranges(cluster, config, dual, tables):
       if ipaddress.ip_network(r) not in have:
         tables[name].add(f"{r}={ids.CLUSTER}")
 
-def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None):
+def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None,
+                       block=fwpol.L7_BLOCK):
   """The FirewallPolicies' rules by name, in order of name, for the end
   of the pods' @tc_ingress: drops and `proxy to`s f-l7 decides once per
   connection, which read only what it reads (fwl's rule 5), so every
   check that reads `pkt.endpoint` comes before them (firewall.py,
   "Rules by name"); a `proxy to` of a policy not in `fw_proxy` as a
-  drop; a `proxy to` by name bounded by `onward` (`onward_guard`)."""
+  drop; a `proxy to` by name bounded by `onward` (`onward_guard`).
+  With `block` the uplink's @tc_egress (`fwpol.L7_NODE_BLOCK`), the
+  drops by name of the node's own connections, for the end of that
+  hook."""
   out = []
   for fw in firewall:
     if fw.name not in fw_l7:
       continue
-    lines = fw.l7_lines(*fwpol.L7_BLOCK, dual=dual,
+    lines = fw.l7_lines(*block, dual=dual,
                         proxy=fw.name in (fw_proxy or {}), onward=onward)
     if lines:
       out += [f"# FirewallPolicy {fw.name}: its rules by name, decided by "
@@ -1631,6 +1640,11 @@ def _firewall_partial(config, dual, fw_here, by_ip, pod_keys, extra6,
         tables.pop(fw.table_name(t), None)
         roles.pop(fw.table_name(t), None)
       continue
+    on.append(fw.name)
+    if not fw.pods_by_name():
+      # By name at the uplink alone: the node's own connections, which
+      # no table of addresses selects.
+      continue
     sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
     v4, v6 = _pod_addresses(config, dual, by_ip, pod_keys, extra6,
                             sel.matches)
@@ -1639,8 +1653,64 @@ def _firewall_partial(config, dual, fw_here, by_ip, pod_keys, extra6,
     if dual:
       tables[fw.l7_src(6)] = v6
       roles[fw.l7_src(6)] = "fw_addr"
-    on.append(fw.name)
   return on, partial
+
+def _fqdn_host_network(cluster, config, policy, subject, warnings):
+  """Says so when an FQDNPolicy with `tls` selects a hostNetwork pod on
+  this node: such a pod is the node, as for every NetworkPolicy, so
+  neither its names nor their SNI decide its connections. A
+  FirewallPolicy rule by name in @tc_egress(uplink) decides the node's
+  own connections."""
+  require, suffices = fqdn.tls_of(policy, [])
+  if not (require or suffices):
+    return
+  hit = sorted(
+    p.key for p in (getattr(cluster, "pods", None) or {}).values()
+    if p.host_network and p.node == config.node_name
+    and p.phase not in ("Succeeded", "Failed")
+    and subject.matches(cluster.identity_key(p)))
+  if hit:
+    warnings.append(
+      f"FQDNPolicy {policy.key} tls: it selects the hostNetwork "
+      f"pod{'s' if len(hit) > 1 else ''} {', '.join(hit)} on this node, "
+      "whose connections are the node's own: no FQDNPolicy or "
+      "NetworkPolicy applies to a hostNetwork pod, and its SNI is not "
+      f"read; a FirewallPolicy rule by name in "
+      f"@tc_egress({fwpol.HOST_ZONE}) decides the node's own connections")
+
+def _host_network_partial(cluster, config, fw_here, partial):
+  """Names in `partial` each FirewallPolicy with rules by name in
+  @tc_ingress(pods) whose selectors select a hostNetwork pod on this
+  node: such a pod's connections are the node's own, from the node's
+  address, and cross no pod's veth, so those rules never see them. The
+  rest of the policy, and its rules by name for its other pods, are in
+  force; a rule by name in @tc_egress(uplink) decides the node's own
+  connections, every one of them."""
+  mine = [p for p in (getattr(cluster, "pods", None) or {}).values()
+          if p.host_network and p.node == config.node_name
+          and p.phase not in ("Succeeded", "Failed")]
+  if not mine:
+    return
+  for fw in fw_here:
+    rules = fw.pods_by_name()
+    if not rules:
+      continue
+    sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
+    hit = sorted(p.key for p in mine if sel.matches(cluster.identity_key(p)))
+    if not hit:
+      continue
+    lines = ", ".join(str(r.line) for r in rules)
+    shown = ", ".join(hit[:3]) + (f" and {len(hit) - 3} more"
+                                  if len(hit) > 3 else "")
+    why = (f"its rules by name (line{'s' if len(rules) > 1 else ''} "
+           f"{lines}) do not decide the connections of the hostNetwork "
+           f"pod{'s' if len(hit) > 1 else ''} it selects on this node "
+           f"({shown}): those are the node's own, from the node's "
+           f"address, and cross no pod's veth; a rule by name in "
+           f"@tc_egress({fwpol.HOST_ZONE}) decides the node's own "
+           f"connections")
+    partial[fw.name] = (f"{partial[fw.name]}; and {why}"
+                        if fw.name in partial else why)
 
 def resolve_upstream(cluster, upstream):
   """The address `upstream` (firewall.UpstreamSpec) is reached at from
@@ -1801,6 +1871,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     fqdn_subjects.append(subject)
     fqdn_terms += fqdn.terms_for(policy, PodSel.make, warnings,
                                  l7=config.l7)
+    _fqdn_host_network(cluster, config, policy, subject, warnings)
 
   pod_sels, block_sels = {}, {}
   for sel in fqdn_subjects:
@@ -1986,6 +2057,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     config, dual, fw_here, by_ip, pod_keys, extra_pod_ips6, tables, roles)
   fw_proxy = _proxy_modes(cluster, fw_here, fw_l7, fw_partial)
   _unmasqueraded(config, dual, fw_here, fw_proxy, fw_partial)
+  # Said last: the policy's rules by name stay in force for the rest.
+  hostnet = {}
+  _host_network_partial(cluster, config, fw_here, hostnet)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(
@@ -2017,6 +2091,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if any(fw.name in fw_proxy and fw.named_proxies() for fw in fw_here):
     # A `proxy to` by name reads the cluster from the ipcache.
     onward_ranges(cluster, config, dual, tables)
+  for name, why in hostnet.items():
+    fw_partial[name] = (f"{fw_partial[name]}; and {why}"
+                        if name in fw_partial else why)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

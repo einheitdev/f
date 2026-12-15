@@ -76,7 +76,13 @@ admits otherwise after them, which the park reads for f-l7 (fwl's rule
 10, the datapath tail; `translate._sni_lines`). A node without Layer 7
 leaves the tails out and says so (`translate.Plan.firewall_partial`,
 `Health`): the rest of the policy is in force, its drops by name are
-not.
+not. A block of `@tc_egress(uplink)` may end in drops by name too: the
+node's own connections (its processes, hostNetwork pods), every one of
+them, held at the uplink's egress (fwl's park for the box's own
+sockets); its tail goes at the end of the node's uplink @tc_egress with
+no selector, the nodeSelector picking the nodes. A pods block by name
+that selects a hostNetwork pod on the node is said `PARTIAL` there
+(`translate._host_network_partial`): such a pod crosses no veth.
 
 **Handing connections to a proxy** (docs/kubernetes.md, "Handing
 connections to a proxy"). The tail may also say `proxy to <upstream>`,
@@ -147,6 +153,11 @@ L7_SRC6 = "l7src6"
 # Where rules by name may stand: the park sits at the pods' @tc_ingress,
 # what a selected pod sends.
 L7_BLOCK = (POD_ZONE, "tc_ingress")
+# ... and at the uplink's @tc_egress, what the node's own sockets send
+# out of it (its processes and hostNetwork pods): decided by name there
+# for every one of them, on the nodes the policy's nodeSelector picks.
+L7_NODE_BLOCK = (HOST_ZONE, "tc_egress")
+L7_BLOCKS = (L7_BLOCK, L7_NODE_BLOCK)
 # The address a Service upstream is checked with (TEST-NET-1): the
 # policy's own check and tests run before the agent resolves it.
 UPSTREAM_PLACEHOLDER = "192.0.2.1"
@@ -368,6 +379,16 @@ class Embedded:
     """The policy's rules by name, every block's, in order."""
     return [r for _zh, rules in self.blocks for r in rules if r.by_name]
 
+  def pods_by_name(self):
+    """Its rules by name in @tc_ingress(pods): those that read the
+    selected pods' addresses (`l7_src`)."""
+    return [r for r in self.rules(*L7_BLOCK) if r.by_name]
+
+  def node_by_name(self):
+    """Its rules by name in @tc_egress(uplink): the node's own
+    connections, every one of them."""
+    return [r for r in self.rules(*L7_NODE_BLOCK) if r.by_name]
+
   def l7_src(self, family=4):
     """The node's name of the table of the selected pods' addresses its
     rules by name read (f-l7's alone)."""
@@ -399,7 +420,12 @@ class Embedded:
     for r in self.rules(zone, hook):
       if not r.by_name:
         continue
-      text = r.emitted.replace(SRC_GUARD, guard, 1)
+      if zone == HOST_ZONE:
+        # The node's own connections: every one the hook holds, on the
+        # nodes the nodeSelector picks. Nothing to select them by.
+        text = r.emitted.replace(f"{SRC_GUARD} and ", "", 1)
+      else:
+        text = r.emitted.replace(SRC_GUARD, guard, 1)
       if r.proxy and r.named and proxy and onward is not None:
         text += f" and ({onward or NO_ONWARD})"
       if r.proxy and not proxy:
@@ -429,7 +455,7 @@ class Embedded:
     terminates."""
     out = [_decl(self.prefix, "ident", selector_max,
                  source=f"{table_dir}/{self.prefix}.txt")]
-    if l7 and self.by_name():
+    if l7 and self.pods_by_name():
       families = (4, 6) if dual else (4,)
       for f in families:
         name = self.l7_src(f)
@@ -592,13 +618,13 @@ def _check_by_name_blocks(parsed, where, fwl):
       continue
     r0 = zp.rules[first]
     line = r0.span.line
-    if (zp.zone_name, zp.hook.kind) != L7_BLOCK:
+    if (zp.zone_name, zp.hook.kind) not in L7_BLOCKS:
       if zp.zone_name == HOST_ZONE:
         why = ("the node's uplink is where the pods' masqueraded replies "
                "and NodePort connections arrive, translated at its "
-               "@tc_ingress, where f-l7 cannot hold a connection, and "
-               "the node's own connections leave through its @tc_egress, "
-               "where no connection is held")
+               "@tc_ingress, where f-l7 cannot hold a connection, and a "
+               "connection from outside to the node itself is never "
+               "held")
       else:
         why = ("a connection is held where it enters, and what is "
                "delivered to a pod entered at its client's veth, the "
@@ -606,7 +632,8 @@ def _check_by_name_blocks(parsed, where, fwl):
       raise PolicyError(
         f"{where}: line {line}: a rule by name in "
         f"@{zp.hook.kind}({zp.zone_name}): {why}. Rules by name go in "
-        f"@tc_ingress({POD_ZONE}), what the selected pods send")
+        f"@tc_ingress({POD_ZONE}), what the selected pods send, or "
+        f"@tc_egress({HOST_ZONE}), what the node's own sockets send")
     for r in zp.rules[first:]:
       if not fwl.l7_rules.is_l7_rule(r):
         raise PolicyError(
@@ -616,6 +643,12 @@ def _check_by_name_blocks(parsed, where, fwl):
           "name or a `proxy to`. Move it above line "
           f"{line}")
       if fwl.l7_rules.is_proxy_rule(r):
+        if zp.zone_name == HOST_ZONE:
+          raise PolicyError(
+            f"{where}: line {r.span.line}: `proxy to` in "
+            f"@tc_egress({HOST_ZONE}): the node's own connections are "
+            "not handed to a proxy; a `proxy to` stands in "
+            f"@tc_ingress({POD_ZONE}), for the selected pods'")
         _check_proxy_rule(r, where, fwl, decls)
         continue
       if r.action != fwl.ast.Action.DROP:
