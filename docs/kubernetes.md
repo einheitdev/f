@@ -664,7 +664,7 @@ PASS  FirewallPolicy no-tiktok
 ```
 
 - **The forms** are FWL's ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#layer-7-names-decided-once-per-flow-by-f-l7)): `tls.sni == "www.example.com"` (one name), `tls.sni ends_with ".example.com"` (every name under it, label by label: not `notexample.com`), and `tls.sni in <table>` with a table of kind `fqdn`, whose entries are `spec.tables` (a name, `*.` and a name for every name under it, `*` for every name; a change is table writes on every node, not a compile). The same for `http.host`; `tls.present`, `http.present`, `tls.alpn` and `tls.ech` are there too (`drop if pkt.proto == tcp and pkt.dst_port == 443 and not tls.present` refuses what is not TLS). Names are compared lowercase, without a trailing dot.
-- **Where.** Only in `@tc_ingress(pods)`, what a selected pod sends, where f-l7 holds a connection. Refused, saying why: in `@tc_egress(pods)` (what is delivered to a pod entered at its client's veth, the node's uplink or the tunnel, not here) and in the uplink's blocks (`@tc_ingress(uplink)` is where the pods' masqueraded replies and NodePort connections arrive, translated there, where no connection can be held; the node's own connections leave through `@tc_egress(uplink)`, and from no pod's veth). So a FirewallPolicy cannot drop by name what the node itself or a hostNetwork pod sends, nor what comes from outside the cluster.
+- **Where.** In `@tc_ingress(pods)`, what a selected pod sends, where f-l7 holds a connection at the pod's veth; and in `@tc_egress(uplink)`, what the node's own sockets send (below, [The node's own connections](#the-nodes-own-connections-hostnetwork-pods-and-the-nodes-processes)). Refused, saying why: in `@tc_egress(pods)` (what is delivered to a pod entered at its client's veth, the node's uplink or the tunnel, not here) and in `@tc_ingress(uplink)` (where the pods' masqueraded replies and NodePort connections arrive, translated there, where no connection can be held, and a connection from outside to the node itself is never held). So a FirewallPolicy cannot drop by name what comes from outside the cluster.
 - **The shape of the block.** Its rules by name come last: every rule from the first one on is a drop by name, and the rules above it decide every packet as before (fwl's rule that what follows the first L7 rule is decided once per connection). An `allow` above them must either say `and not l7` (the established shortcut, which fwl requires to: it then exempts no held connection) or read only what f-l7 reads (addresses, ports, protocol, and fed tables of those), since a connection's verdict is f-l7's; `default drop` and a non-name rule after them are refused. Each rule by name names its ports (`pkt.dst_port == 443`, a list, a range or a port table), and holds TCP, and UDP as well where it reads `tls.*` and names no protocol: f-l7 reads the ClientHello in a QUIC (HTTP/3) connection's Initial packets as on TCP ([FWL_V04_SPEC.md § QUIC](FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read)); `pkt.proto == tcp` holds TCP alone, and then a browser reaches the names over QUIC unless UDP/443 is dropped too. `l7` in the rules above is this policy's own: the connections its rules by name hold.
 - **The tests** can say what a name does: the `tls(...)` and `http(...)` builders send a ClientHello or a request head with the name given, and `quic(...)` a QUIC client's first Initial with its ClientHello, and `expected.l7` says the connection's state after it (`pending` after the SYN, `deny` or `allow` after the hello, `rule` the block's rule that decided, counted from 0). The hello's `bpf_action` is `drop` either way: the park copies the segment to f-l7 and drops it, and f-l7 sends it on when it allows. The agent runs them on every node before the policy is in force, as for any policy.
 
@@ -683,7 +683,40 @@ kind-worker  2026-12-13T14:02:11Z  firewall shop/web -> 203.0.113.9:443/tcp name
 
 `kubectl exec -n kube-system ds/f -c fd -- fctl l7` says whether f-l7 is up and what it decided.
 
-**Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read; a hostNetwork pod's connections are not held.
+#### The node's own connections: hostNetwork pods and the node's processes
+
+*Since 0.18*, branch `l7/uplink-names`. A hostNetwork pod has no veth: its connections are the node's own, from the node's address, and so are those of the node's processes (kubelet, the container runtime, a node agent). A rule by name in `@tc_egress(uplink)` decides them: f-l7 holds each such connection as it leaves the node's uplink, reads its first bytes and drops the ones the rules name, as at a pod's veth.
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: nodes-no-tiktok
+spec:
+  nodeSelector:
+    matchLabels: {node-role.kubernetes.io/worker: ""}
+  tables:
+    blocked: ["tiktok.com", "*.tiktok.com"]
+  policy: |
+    table blocked { kind = fqdn  max = 10000  source = "/etc/f/blocked.txt" }
+    endpoints uplink
+
+    # What the node's own sockets send out of its uplink.
+    @tc_egress(uplink)
+    allow if conntrack(pkt).state in [established, related] and not l7
+    drop if pkt.dst_port == 443 and tls.sni in blocked
+```
+
+- **Every one of the node's own connections**, on the nodes the `nodeSelector` picks: there is no selector of pods in the uplink's blocks (a hostNetwork pod has the node's address, and nothing in a packet says which process sent it). To decide one hostNetwork pod's connections by name, give it nodes of its own and a `nodeSelector` for them.
+- **What leaves the uplink as it is.** The rules read what `@tc_egress(uplink)` sees, as every rule of the block does: the node's connections to destinations outside the cluster and, natively routed, to other nodes' pods. A connection the node routes into another device is not held: to a pod on the same node (its veth), and to another node's pod through the tunnel or WireGuard (it leaves the uplink encapsulated).
+- **Only the node's own.** A pod's connection leaving by the uplink is forwarded and masqueraded, not the node's: it is decided at its own veth by the rules of `@tc_ingress(pods)`, never again at the uplink. The same name may be dropped for the node and allowed for the pods.
+- **Drops only**, as in `@tc_ingress(pods)`; `proxy to` is refused there (the node's own connections are not handed to a proxy).
+- **When f-l7 is gone** a held connection fails closed, as a pod's does: both ends are reset. That holds for **every** new connection of the node to the ports the rules name, the kubelet's, the container runtime's and f's own agent's among them: if the API server, a registry or a cloud's metadata service is reached on such a port, leave it out of the rule by name's own condition (`drop if pkt.dst_port == 443 and not pkt.dst_ip in [192.0.2.10] and tls.sni in blocked`: what a rule by name's addresses, ports and protocol leave out is never held), or name narrower ports. An `allow` above the rule does not do it: f-l7 reads such an allow, so the connection is held all the same. The agent adds no exclusion of its own.
+- **Without Layer 7** on the node, the rules by name are not enforced and the policy is reported `PARTIAL`, as for `@tc_ingress(pods)`. The uplink's blocks need the node's uplink zone (masquerade, NodePorts or encryption on, as by default); a node without one leaves the whole policy out and says so.
+
+**A pods block's rules by name and hostNetwork pods.** `@tc_ingress(pods)` holds what crosses a pod's veth, and a hostNetwork pod's connections cross none. A FirewallPolicy whose selectors select a hostNetwork pod on a node is reported `PARTIAL` there (`its rules by name (line 13) do not decide the connections of the hostNetwork pod it selects on this node (kube-system/agent): those are the node's own, ...`): its rules by name are in force for its other pods, and a rule by name in `@tc_egress(uplink)` decides the node's own connections. Likewise an FQDNPolicy with `tls` that selects a hostNetwork pod is said in the agent's log: no FQDNPolicy or NetworkPolicy applies to a hostNetwork pod. Before branch `l7/uplink-names` a rule by name in `@tc_egress(uplink)` was refused, and a hostNetwork pod a pods block selected was passed over in silence.
+
+**Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read; one hostNetwork pod's connections apart from the node's other sockets are not told apart.
 
 ### Handing connections to a proxy
 
