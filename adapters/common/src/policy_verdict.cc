@@ -4,6 +4,8 @@
 
 #include "adapters/fw/policy_verdict.h"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <charconv>
 #include <format>
@@ -261,6 +263,15 @@ auto VerdictCase(const VerdictQuery& q, const json& tables,
   if (answers.is_object() && !answers.empty()) {
     doc["state"] = {{"dns", answers}};
   }
+  // From an endpoint: its zone's @tc_ingress, run for it, with the
+  // addresses its source check holds the packet to and its identity.
+  if (q.endpoint) {
+    doc["hook"] = "tc_ingress";
+    if (!q.endpoint->addrs.empty()) {
+      doc["endpoint_addrs"] = q.endpoint->addrs;
+    }
+    if (q.endpoint->ident) doc["endpoint_ident"] = *q.endpoint->ident;
+  }
   return doc.dump(2) + "\n";
 }
 
@@ -327,7 +338,8 @@ auto VerdictL7Lines(const json& l7) -> json {
 
 auto LiveVerdictTables(
     const std::function<std::optional<json>(const std::string&)>& ask,
-    std::vector<std::string>* missed, json* answers) -> json {
+    std::vector<std::string>* missed, json* answers,
+    json* endpoint_answers) -> json {
   json out = json::object();
   const auto list = ask("");
   if (!list) return out;
@@ -347,11 +359,15 @@ auto LiveVerdictTables(
       continue;
     }
     // A DNS-observed table's answers, `<client> <address>=<class>`
-    // each, are what its clients resolved: the case's `state.dns`.
+    // each, are what its clients resolved: the case's `state.dns`. An
+    // endpoint-keyed one's, `<ifindex>/<address>=<class>`, are what each
+    // endpoint resolved, for the caller to pick the asking one's.
     if (table->contains("key")) {
-      if (answers != nullptr &&
-          table->value("key", std::string()) == "client") {
+      const auto key = table->value("key", std::string());
+      if (answers != nullptr && key == "client") {
         (*answers)[name] = (*table)["entries"];
+      } else if (endpoint_answers != nullptr && key == "endpoint") {
+        (*endpoint_answers)[name] = (*table)["entries"];
       }
       continue;
     }
@@ -365,6 +381,76 @@ auto LiveVerdictTables(
     out[name] = std::move(entries);
   }
   return out;
+}
+
+auto EndpointVerdictAnswers(const json& endpoint_answers, int ifindex)
+    -> json {
+  json out = json::object();
+  if (!endpoint_answers.is_object()) return out;
+  const auto prefix = std::format("{}/", ifindex);
+  for (const auto& [name, rows] : endpoint_answers.items()) {
+    if (!rows.is_array()) continue;
+    json mine = json::array();
+    for (const auto& r : rows) {
+      if (!r.is_string()) continue;
+      const auto text = r.get<std::string>();
+      if (text.starts_with(prefix)) mine.push_back(text.substr(prefix.size()));
+    }
+    if (!mine.empty()) out[name] = std::move(mine);
+  }
+  return out;
+}
+
+auto VerdictEndpointOf(const json& endpoint_list, const std::string& src,
+                       const std::string& dev)
+    -> std::optional<VerdictEndpoint> {
+  if (!endpoint_list.is_object()) return std::nullopt;
+  const auto rows = endpoint_list.value("endpoints", json::array());
+  if (!rows.is_array()) return std::nullopt;
+  const auto read = [](const json& row) {
+    VerdictEndpoint ep;
+    ep.ifname = row.value("endpoint", std::string());
+    ep.zone = row.value("zone", std::string());
+    ep.ifindex = row.value("ifindex", 0);
+    if (row.contains("ident") && row["ident"].is_number_integer() &&
+        row["ident"].get<int64_t>() >= 0) {
+      ep.ident = row["ident"].get<uint64_t>();
+    }
+    for (const auto& a : row.value("addrs", json::array())) {
+      if (a.is_string()) ep.addrs.push_back(a.get<std::string>());
+    }
+    return ep;
+  };
+  // By the address fd recorded for it: the endpoint the source is,
+  // compared as addresses (`fd00::20` is `fd00:0::20`).
+  const auto canon = [](const std::string& text) {
+    unsigned char raw[16] = {};
+    char buf[INET6_ADDRSTRLEN] = {};
+    const int family = text.find(':') == std::string::npos ? AF_INET
+                                                            : AF_INET6;
+    if (inet_pton(family, text.c_str(), raw) != 1 ||
+        inet_ntop(family, raw, buf, sizeof(buf)) == nullptr) {
+      return text;
+    }
+    return std::string(buf);
+  };
+  const auto want = canon(src);
+  for (const auto& row : rows) {
+    if (!row.is_object()) continue;
+    for (const auto& a : row.value("addrs", json::array())) {
+      if (a.is_string() && canon(a.get<std::string>()) == want) {
+        return read(row);
+      }
+    }
+  }
+  // Else by the interface the box reaches the source by.
+  if (dev.empty()) return std::nullopt;
+  for (const auto& row : rows) {
+    if (row.is_object() && row.value("endpoint", std::string()) == dev) {
+      return read(row);
+    }
+  }
+  return std::nullopt;
 }
 
 auto ZoneOfInterface(std::string_view document, const std::string& iface)
@@ -400,6 +486,24 @@ auto ZoneOfInterface(std::string_view document, const std::string& iface)
     at = end + 1;
   }
   return by_parent;
+}
+
+auto DeclaresEndpointsZone(std::string_view document, const std::string& zone)
+    -> bool {
+  static const std::regex kEndpoints(
+      R"(^\s*endpoints\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+  std::size_t at = 0;
+  while (at <= document.size()) {
+    const auto end = document.find('\n', at);
+    const std::string line(document.substr(
+        at, end == std::string_view::npos ? std::string_view::npos
+                                          : end - at));
+    std::smatch m;
+    if (std::regex_search(line, m, kEndpoints) && m[1] == zone) return true;
+    if (end == std::string_view::npos) break;
+    at = end + 1;
+  }
+  return false;
 }
 
 auto RouteDevice(std::string_view ip_json) -> std::string {

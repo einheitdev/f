@@ -12,6 +12,7 @@
 #ifndef INCLUDE_ADAPTERS_FW_POLICY_VERDICT_H_
 #define INCLUDE_ADAPTERS_FW_POLICY_VERDICT_H_
 
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <optional>
@@ -24,6 +25,20 @@
 #include "f/policy/files.h"
 
 namespace einheit::adapters::fw {
+
+/// The endpoint a packet comes from, when its source is one of an
+/// endpoints zone's (`show endpoints`, fd's endpoint list): what the
+/// zone's `@tc_ingress` program runs for.
+struct VerdictEndpoint {
+  std::string ifname;
+  std::string zone;
+  int ifindex = 0;
+  /// The identity fd holds for it (`pkt.endpoint`), if any.
+  std::optional<uint64_t> ident;
+  /// The addresses fd recorded for it, which the zone's source check
+  /// holds a packet's source to.
+  std::vector<std::string> addrs;
+};
 
 /// A packet, as a person describes one.
 struct VerdictQuery {
@@ -43,6 +58,10 @@ struct VerdictQuery {
   /// decides a held connection by. Empty for none.
   std::string sni;
   std::string host;
+  /// The endpoint the source is (`VerdictEndpointOf`), set by the
+  /// caller: the case is then the zone's `@tc_ingress` program's, run
+  /// for that endpoint. Not from the words.
+  std::optional<VerdictEndpoint> endpoint;
 };
 
 /// `<zone> tcp|udp|icmp from <address>[:<port>] to <address>[:<port>]
@@ -65,7 +84,11 @@ auto VerdictNameArgs(const VerdictQuery& query) -> std::vector<std::string>;
 /// connection, with `tables` (`{<name>: [<entry>, ...]}`) as the
 /// contents of the policy's tables, and `answers` (`{<name>:
 /// ["<client> <address>=<class>", ...]}`) as what its DNS-observed
-/// tables hold (`state.dns`), as `show table` lists them.
+/// tables hold (`state.dns`), as `show table` lists them; an
+/// endpoint-keyed table's as `"<address>=<class>"`, the answers of the
+/// query's endpoint (`EndpointVerdictAnswers`). A query with an
+/// endpoint is a case of its zone's `@tc_ingress` (`hook`), run for
+/// that endpoint (`endpoint_addrs`, `endpoint_ident`).
 auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables,
                  const nlohmann::json& answers = nlohmann::json::object())
     -> std::string;
@@ -83,18 +106,42 @@ auto VerdictL7Lines(const nlohmann::json& l7) -> nlohmann::json;
 /// is fd's table listing (`kTableList`) for `payload` (empty: every
 /// table; `{"table": <name>}`: one), its body or nullopt. Returns
 /// `{<name>: [<key>, ...]}`; a table fd would not list goes into
-/// `missed`, and a client-keyed DNS-observed table's answers
-/// (`<client> <address>=<class>`) into `answers` instead.
+/// `missed`, a client-keyed DNS-observed table's answers (`<client>
+/// <address>=<class>`) into `answers` instead, and an endpoint-keyed
+/// one's (`<ifindex>/<address>=<class>`, every endpoint's) into
+/// `endpoint_answers`, for `EndpointVerdictAnswers` to pick one
+/// endpoint's from.
 auto LiveVerdictTables(
     const std::function<std::optional<nlohmann::json>(
         const std::string& payload)>& ask,
-    std::vector<std::string>* missed, nlohmann::json* answers)
-    -> nlohmann::json;
+    std::vector<std::string>* missed, nlohmann::json* answers,
+    nlohmann::json* endpoint_answers = nullptr) -> nlohmann::json;
+
+/// One endpoint's answers of `endpoint_answers` (`LiveVerdictTables`'):
+/// `{<name>: ["<address>=<class>", ...]}` for the entries under
+/// `ifindex`, as `state.dns` takes an endpoint-keyed table's. A table
+/// with none for it is left out.
+auto EndpointVerdictAnswers(const nlohmann::json& endpoint_answers,
+                            int ifindex) -> nlohmann::json;
+
+/// The endpoint of fd's endpoint list (`kEndpointList`'s body,
+/// `{"endpoints": [{endpoint, ifindex, ident, zone, addrs}]}`) that
+/// `src` is: the one whose recorded addresses hold it, else the one
+/// named `dev` (the interface the box routes `src` by; empty for not
+/// known). nullopt for none.
+auto VerdictEndpointOf(const nlohmann::json& endpoint_list,
+                       const std::string& src, const std::string& dev)
+    -> std::optional<VerdictEndpoint>;
 
 /// The zone of `document` whose `zone <name> = [...]` lists `iface` (or
 /// the VLAN's parent of `iface.N` when only that is listed), or empty.
 auto ZoneOfInterface(std::string_view document, const std::string& iface)
     -> std::string;
+
+/// Whether `document` declares `endpoints <zone>`: the zone's rules are
+/// its `@tc_ingress` and `@tc_egress` blocks, which no `@xdp` names.
+auto DeclaresEndpointsZone(std::string_view document, const std::string& zone)
+    -> bool;
 
 /// The interface `ip -j route get <address>` names (`dev`), or empty;
 /// `local` when the address is this box's own.
