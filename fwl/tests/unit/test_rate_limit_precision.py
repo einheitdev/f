@@ -371,7 +371,10 @@ class TestTheCorpusIsNotVacuous:
 
   @_SKIP_NO_BPF
   @pytest.mark.parametrize("template, stem", [
-    ("RL_EXACT_TEMPLATE", "exact_default_budget_spans_cpus"),
+    # Its steps run on several CPUs: with fewer the BPF oracle skips the
+    # case, so the mutant could not go red.
+    pytest.param("RL_EXACT_TEMPLATE", "exact_default_budget_spans_cpus",
+                 marks=_SKIP_FEW_CPUS),
     ("RL_PER_CPU_TEMPLATE", "per_cpu_one_cpu_climbs"),
   ])
   def test_a_bucket_that_never_climbs_goes_red(self, monkeypatch,
