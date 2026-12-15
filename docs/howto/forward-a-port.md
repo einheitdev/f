@@ -118,13 +118,15 @@ adds, beside the forward, at the top of the LAN's block:
 
 ```
 # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 198.51.100.9
 dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
-snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+snat to 198.51.100.9 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
 redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
-redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
 ```
 
-The public address is the box's own on `wan` when that is static, so `hairpin` alone is enough there; with a DHCP uplink name it. The source is the box's own address on the LAN, from the system configuration. The last rule sends the server's answer back into the LAN (a rule reads it as it arrived, from the server to the box) and nothing else, so the box's own services on `10.10.0.1` stay reachable. `no forward wan tcp 80` takes the hairpin with the forward. In the console it is *Also from inside* in the forward's sheet. The hairpin goes into the target zone's block, which has to be in the same file as the forward's; in a policy directory with the two blocks in two files, write it there with `insert rule`.
+The public address is the box's own on `wan` when that is static, so `hairpin` alone is enough there; with a DHCP uplink name it. It is also the source the rig sees for these connections, so the rig answers the box (its default route) and the box knows the answer by that address. The first rule sends the server's answer back into the LAN (a rule reads it as it arrived, from the server to the public address) and nothing else. Nothing the hairpin writes names the box's own address on the LAN, so the box's own services on `10.10.0.1` stay reachable, and so do the box's own connections to the rig, `10.10.0.20:8080` included: their answers come to `10.10.0.1` and reach the box. The answer's rule comes first so that an answer to a client sending from the forward's own port (a WireGuard peer on 51820) is sent back rather than forwarded to the server again. `no forward wan tcp 80` takes the hairpin with the forward, the shape an earlier release wrote (an `snat` to the box's LAN address) too. In the console it is *Also from inside* in the forward's sheet. The hairpin goes into the target zone's block, which has to be in the same file as the forward's; in a policy directory with the two blocks in two files, write it there with `insert rule`.
+
+A hairpin written by an earlier release (`snat to 10.10.0.1`, its answer's rule on `pkt.dst_ip == 10.10.0.1`) also sent the answers to the box's own connections to the rig's port into the LAN. Write it again (`no forward wan tcp 80`, then `set forward ... hairpin`) to get the shape above.
 
 ## Check it
 

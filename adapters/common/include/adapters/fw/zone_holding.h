@@ -28,21 +28,21 @@ auto ZoneHolding(const ::f::sysconfig::SystemConfig& cfg,
     -> std::expected<std::string, std::string>;
 
 /// The box's own static IPv4 address in `zone` (`10.10.0.1`, its
-/// prefix left off): what a hairpin's source NAT gives the server, and
-/// the public address a forward on an uplink is reached by. Refused,
-/// naming the zone, when the box has none there or more than one.
+/// prefix left off): the public address a forward on an uplink is
+/// reached by. Refused, naming the zone, when the box has none there or
+/// more than one.
 auto BoxAddressIn(const ::f::sysconfig::SystemConfig& cfg,
                   const std::string& zone)
     -> std::expected<std::string, std::string>;
 
-/// A hairpin's addresses, for a forward arriving on `zone` to a target
-/// in `inside`: (the public address, `public_address` or else the
-/// box's own on `zone`; the box's own address in `inside`, the source
-/// the server sees). Refused in words that say what to name.
-auto HairpinAddresses(const ::f::sysconfig::SystemConfig& cfg,
-                      const std::string& zone, const std::string& inside,
-                      const std::string& public_address)
-    -> std::expected<std::pair<std::string, std::string>, std::string>;
+/// A hairpin's public address, for a forward arriving on `zone`:
+/// `public_address`, or else the box's own on `zone`. It is the source
+/// the server sees too (FWL_V04_SPEC.md § A port forward from its own
+/// segment). Refused in words that say what to name.
+auto HairpinPublic(const ::f::sysconfig::SystemConfig& cfg,
+                   const std::string& zone,
+                   const std::string& public_address)
+    -> std::expected<std::string, std::string>;
 
 }  // namespace einheit::adapters::fw
 

@@ -1875,6 +1875,25 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
     emitted_zone=emitted_zone)
 
 
+def _redirect_devmap_init(c_source: str, case: pkt.PktCase
+                          ) -> dict[str, dict[bytes, bytes]]:
+  """Slot 0 of every devmap of `c_source`, when a step expects a
+  redirect: the test namespace's loopback (ifindex 1).
+
+  `bpf_redirect_map` on an empty slot returns its flags' fallback,
+  XDP_ABORTED, which BPF_PROG_TEST_RUN reports with no verdict. With an
+  interface in the slot the program returns XDP_REDIRECT and its frame,
+  which BPF_PROG_TEST_RUN hands back without sending it, so a
+  sequence's redirecting steps are checked like any other step (the
+  action, the frame, the NAT mappings). The zone it went to stays the
+  interpreter's to check. Without such a step the maps stay empty."""
+  if not any(s.expected.get("bpf_action") == "redirect"
+             for s in case.sequence):
+    return {}
+  return {name: {struct.pack("<I", 0): struct.pack("<I", 1)}
+          for name in re.findall(r"\}\s*(fwl_devmap_\w+)\s+SEC", c_source)}
+
+
 def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   """Load the program once and run every step's packet against it."""
   try:
@@ -1892,6 +1911,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   program, c_source, others = inp.program, inp.c_source, inp.others
   step_objects, map_init, step_ops = (inp.step_objects, inp.map_init,
                                       inp.step_ops)
+  map_init.update(_redirect_devmap_init(c_source, case))
   counter_slots, has_log, packets = (inp.counter_slots, inp.has_log,
                                      inp.packets)
   endpoints, zone_by_id, emitted_zone = (inp.endpoints, inp.zone_by_id,

@@ -6525,18 +6525,18 @@ class FLocalTransport final
       return MakeErr(req.id, "no_zone_for_target", inside.error());
     }
     spec.inside_zone = *inside;
-    // Reached from the target's own segment by the public address: the
-    // box's own address there is the source the server answers, and the
-    // public address is the box's on the zone unless one was named.
+    // Reached from the target's own segment by the public address, the
+    // box's on the zone unless one was named; the server sees it as the
+    // source too.
     if (hairpin) {
-      auto both = einheit::adapters::fw::HairpinAddresses(
-          cfg, zone, *inside, spec.hairpin_public);
-      if (!both) {
-        return MakeErr(req.id, "no_hairpin_address", both.error(),
+      auto pub = einheit::adapters::fw::HairpinPublic(cfg, zone,
+                                                      spec.hairpin_public);
+      if (!pub) {
+        return MakeErr(req.id, "no_hairpin_address", pub.error(),
                        "set forward <zone> tcp|udp <port> <ip>:<port> "
                        "hairpin <public address>");
       }
-      std::tie(spec.hairpin_public, spec.hairpin_source) = *both;
+      spec.hairpin_public = *pub;
     }
 
     auto file = FileForZone(zone);

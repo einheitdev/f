@@ -1,0 +1,69 @@
+name: "a hairpinned connection and the box's own connection to the same server, port and client port each get their own answers"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# The shape `set forward ... hairpin` writes. A LAN client reaches the
+# forward by the public address from port 40003; the server's answer,
+# to the public address, is undone through both mappings and sent back
+# into the segment. The box's own connection to the same server and
+# port, from its own address and the same port 40003, gets its answer
+# at the box's stack, untranslated: nothing the hairpin wrote names the
+# box's address on the segment, and no mapping is keyed by it.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+  redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 198.51.100.9
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  snat to 198.51.100.9 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: the LAN client's SYN to the public address, to the server from the public address
+    builder: tcp(src_ip="10.10.0.30", dst_ip="198.51.100.9", src_port=40003, dst_port=80, syn=true)
+    expected:
+      bpf_action: redirect
+      redirect_zone: lan
+      output_packet:
+        src_ip: "198.51.100.9"
+        dst_ip: "10.10.0.20"
+        src_port: 40003
+        dst_port: 8080
+      nat_mappings:
+        - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "10.10.0.30", src_port: 8080, dst_port: 40003, new_ip: "198.51.100.9", new_port: 80, nat_type: snat }
+        - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 40003, new_ip: "10.10.0.30", new_port: 40003, nat_type: dnat, chain: true }
+  - name: the server's answer to it, back to the client from the public address
+    builder: tcp(src_ip="10.10.0.20", dst_ip="198.51.100.9", src_port=8080, dst_port=40003, syn=true, ack=true)
+    expected:
+      bpf_action: redirect
+      redirect_zone: lan
+      output_packet:
+        src_ip: "198.51.100.9"
+        dst_ip: "10.10.0.30"
+        src_port: 80
+        dst_port: 40003
+  - name: the server's answer to the box's own connection from port 40003, to the box
+    builder: tcp(src_ip="10.10.0.20", dst_ip="10.10.0.1", src_port=8080, dst_port=40003, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+  - name: the client's ACK still reaches the server through both mappings
+    builder: tcp(src_ip="10.10.0.30", dst_ip="198.51.100.9", src_port=40003, dst_port=80, ack=true)
+    expected:
+      bpf_action: redirect
+      redirect_zone: lan
+      output_packet:
+        src_ip: "198.51.100.9"
+        dst_ip: "10.10.0.20"
+      nat_mappings:
+        - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "10.10.0.30", src_port: 8080, dst_port: 40003, new_ip: "198.51.100.9", new_port: 80, nat_type: snat }
+        - { proto: tcp, src_ip: "10.10.0.20", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 40003, new_ip: "10.10.0.30", new_port: 40003, nat_type: dnat, chain: true }

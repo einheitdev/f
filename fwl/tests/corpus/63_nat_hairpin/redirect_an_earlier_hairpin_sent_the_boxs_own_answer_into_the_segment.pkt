@@ -1,0 +1,35 @@
+name: "the control: the hairpin an earlier `set forward ... hairpin` wrote sent the answer to the box's own connection into the segment"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# The shape before: the source NAT to the box's own address on the
+# segment and the rule for the server's answer on that address. The box's
+# own connection to the server's port (10.10.0.1 to 10.10.0.20:8080) had
+# its answer redirected into the segment, never reaching the box's
+# stack. `allow_set_forwards_hairpin_leaves_the_boxs_own_connection_alone`
+# is the same packet against the shape written now.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.10.0.20", dst_ip="10.10.0.1", src_port=8080, dst_port=40003, syn=true, ack=true)
+expected:
+  compiles: true
+  bpf_action: redirect
+  redirect_zone: lan

@@ -543,7 +543,7 @@ auto ForwardSpec::HairpinCondition() const -> std::string {
 auto ForwardSpec::HairpinReplyCondition() const -> std::string {
   return std::format("pkt.proto == {} and pkt.src_ip == {} and "
                      "pkt.src_port == {} and pkt.dst_ip == {}",
-                     proto, target_ip, target_port, hairpin_source);
+                     proto, target_ip, target_port, hairpin_public);
 }
 
 namespace {
@@ -552,11 +552,6 @@ namespace {
 /// at the top of its guarded region, refused when it is there already.
 auto AddHairpin(std::string_view document, const ForwardSpec& spec)
     -> std::expected<std::string, std::string> {
-  if (spec.hairpin_public.empty() != spec.hairpin_source.empty()) {
-    return std::unexpected(std::string(
-        "a hairpin needs the public address its clients connect to and "
-        "the box's own address on their segment"));
-  }
   auto lines = SplitLines(document);
   auto view = ReadPolicy(document);
   auto header = LocateBlock(lines, view, spec.inside_zone);
@@ -576,16 +571,23 @@ auto AddHairpin(std::string_view document, const ForwardSpec& spec)
     }
   }
   auto [begin, end] = BlockRange(lines, *header);
+  // The source is the public address, not the box's own on the
+  // segment: the server's answer then names the public address, so the
+  // rule that sends it back is the hairpin's alone, and the box's own
+  // connections to the server, from its address there, stay the box's.
+  // The answer's rule comes first, so an answer to a client whose port
+  // is the forward's (a WireGuard peer's 51820) never meets the
+  // hairpin's dnat, whose guard it would match.
   Lines block = {
       std::format("# {}/{} on {} from {} itself -> {}:{} (hairpin)",
                   spec.proto, spec.port, spec.hairpin_public,
                   spec.inside_zone, spec.target_ip, spec.target_port),
-      std::format("dnat to {}:{} if {}", spec.target_ip, spec.target_port,
-                  cond),
-      std::format("snat to {} if {}", spec.hairpin_source, cond),
-      std::format("redirect to {} if {}", spec.inside_zone, cond),
       std::format("redirect to {} if {}", spec.inside_zone,
                   spec.HairpinReplyCondition()),
+      std::format("dnat to {}:{} if {}", spec.target_ip, spec.target_port,
+                  cond),
+      std::format("snat to {} if {}", spec.hairpin_public, cond),
+      std::format("redirect to {} if {}", spec.inside_zone, cond),
   };
   auto slot = TopOfGuardedRegion(lines, spec.inside_zone, begin, end, view);
   InsertAt(&lines, slot, block);
@@ -704,7 +706,7 @@ auto AddForward(std::string_view document, const std::string& zone,
   }
   // The hairpin first, so the pair's placement is where it ends up.
   std::string hairpinned;
-  if (!spec.hairpin_public.empty() || !spec.hairpin_source.empty()) {
+  if (!spec.hairpin_public.empty()) {
     auto with = AddHairpin(document, spec);
     if (!with) return std::unexpected(with.error());
     hairpinned = std::move(*with);
@@ -758,7 +760,7 @@ auto AddForward(std::string_view document, const std::string& zone,
         "zone {} reaches it by {} too, and {} sees those connections "
         "come from {}",
         spec.inside_zone, spec.hairpin_public, spec.target_ip,
-        spec.hairpin_source));
+        spec.hairpin_public));
   }
   return out;
 }
