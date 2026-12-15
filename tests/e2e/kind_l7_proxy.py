@@ -707,22 +707,22 @@ def by_name_scenario(run, results, web, nodes, has6, image):
   time.sleep(3)
   target = node_addresses(run, nodes[-1])
   before = onward(run)
-  seen, bad = {}, []
+  answered, bad = {}, []
   for pod in plains:
     for f in fams:
       if f not in target:
         continue
       got = peer_seen(run, pod, target[f], f, "x.allowed.test")
-      seen[f"{pod} IPv{f}"] = got
+      answered[f"{pod} IPv{f}"] = got
       if got != addrs[pod][str(f)]:
         bad.append((pod, f, got))
   after = onward(run)
   grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
   results["P13. by name, a node's own address on the rule's port sees the "
           "pod's own address, never a node's"] = (
-    bool(seen) and not bad and all(v == 0 for v in grew.values()),
-    f"node {nodes[-1]} at {target}; seen {seen}; wrong {bad}; onward per "
-    f"node {grew}")
+    bool(answered) and not bad and all(v == 0 for v in grew.values()),
+    f"node {nodes[-1]} at {target}; seen {answered}; wrong {bad}; onward "
+    f"per node {grew}")
   run.k("delete", "pod", "-n", "demo", "peer", "--wait=false", check=False)
 
 def main():
