@@ -473,6 +473,14 @@ auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int> {
   return fd;
 }
 
+auto OpenFromNode(const l7::Tuple& flow) -> std::expected<int, int> {
+  l7::ProxyAddr to;
+  to.family = flow.family;
+  to.addr = flow.daddr;
+  to.port = flow.dport;
+  return OpenProxy(to);
+}
+
 auto MapClaim(int ct4_fd, int nat_fd)
     -> std::pair<std::function<bool(const l7::Tuple&, uint32_t)>,
                  std::function<void(const l7::Tuple&)>> {
@@ -571,7 +579,7 @@ auto UpstreamsOf(const nlohmann::json& ruleset)
   return out;
 }
 
-auto NoOnwardZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
+auto FromNodeZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
   std::vector<uint32_t> out;
   if (!manifest.is_object() || !manifest.contains("zones") ||
       !manifest["zones"].is_object()) {
@@ -728,11 +736,18 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
     }
     return reply;
   }
-  // Not for an endpoints zone's connection, which f-l7 hands to a
-  // proxy or resets: its onward leg would leave from the pod's address
-  // and its replies would be forwarded to the pod.
-  if (state.no_onward && state.no_onward(entry->l7_base)) {
-    reply.error = EPERM;
+  // An endpoints zone's connection (a Kubernetes node's pods): from the
+  // node's own address, to the destination the entry is keyed by. From
+  // the pod's, the replies would be forwarded to the pod and never
+  // reach f-l7; the node's address is what a destination the node
+  // masquerades for sees anyway.
+  if (state.from_node && state.from_node(entry->l7_base)) {
+    auto s = ops.from_node(req.flow);
+    if (s) {
+      *fd = *s;
+    } else {
+      reply.error = s.error();
+    }
     return reply;
   }
   // To the destination the entry is keyed by, and no other: fwd
@@ -784,9 +799,9 @@ void L7Broker::SetUpstreams(std::vector<l7::ProxyAddr> upstreams) {
   upstreams_ = std::move(upstreams);
 }
 
-void L7Broker::SetNoOnward(std::vector<uint32_t> zones) {
+void L7Broker::SetFromNode(std::vector<uint32_t> zones) {
   std::lock_guard lock(mu_);
-  no_onward_ = std::move(zones);
+  from_node_ = std::move(zones);
 }
 
 void L7Broker::Run() {
@@ -817,9 +832,9 @@ void L7Broker::Run() {
                upstreams_.end();
       };
       std::tie(state.claim, state.unclaim) = MapClaim(ct4_, nat_);
-      state.no_onward = [this](uint32_t zone) {
-        return std::find(no_onward_.begin(), no_onward_.end(), zone) !=
-               no_onward_.end();
+      state.from_node = [this](uint32_t zone) {
+        return std::find(from_node_.begin(), from_node_.end(), zone) !=
+               from_node_.end();
       };
       reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }

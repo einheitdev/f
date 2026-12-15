@@ -21,7 +21,8 @@
 ///   conntrack holds as TERMINATE: the onward leg to the tuple's own
 ///   destination (from the client's address, or from the source the
 ///   zone's rewrites would give the flow, with a TERMINATE entry and a
-///   held NAT reply key of its own), and the leg to an upstream the
+///   held NAT reply key of its own, or, for an endpoints zone's flow,
+///   from the node's own address), and the leg to an upstream the
 ///   loaded ruleset declares.
 #ifndef INCLUDE_F_L7_TERM_H_
 #define INCLUDE_F_L7_TERM_H_
@@ -182,6 +183,12 @@ auto LocalPort(int fd) -> uint16_t;
 /// errno.
 auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int>;
 
+/// An endpoints zone's onward leg: a non-blocking TCP socket from the
+/// box's own address (a port and address the kernel picks, no mark:
+/// the node's own connection, as the proxy leg is) to `flow`'s
+/// destination, connecting, or an errno.
+auto OpenFromNode(const l7::Tuple& flow) -> std::expected<int, int>;
+
 /// Destroys the TIME_WAIT socket whose local end is `flow`'s source
 /// and remote its destination (inet_diag, SOCK_DESTROY): 0, ENOENT when
 /// none on the tuple is in TIME_WAIT, or an errno.
@@ -196,6 +203,8 @@ struct BrokerOps {
   std::function<int(const l7::Tuple&)> destroy = DestroyTimeWait;
   std::function<std::expected<int, int>(const l7::ProxyAddr&)> proxy =
       OpenProxy;
+  std::function<std::expected<int, int>(const l7::Tuple&)> from_node =
+      OpenFromNode;
 };
 
 /// What the broker reads and writes of the datapath's state, and of the
@@ -213,11 +222,11 @@ struct BrokerState {
   std::function<bool(const l7::Tuple& leg, uint32_t zone)> claim;
   /// Both taken out again (a connect that failed at once).
   std::function<void(const l7::Tuple& leg)> unclaim;
-  /// Whether a TERMINATE entry's zone (its `l7_base`) connects nothing
-  /// onward: an endpoints zone's (a Kubernetes node's pods), whose
-  /// terminated connections are each handed to a proxy or reset, and
-  /// whose onward leg's replies would reach the pod, not f-l7.
-  std::function<bool(uint32_t zone)> no_onward;
+  /// Whether a TERMINATE entry's zone (its `l7_base`) connects onward
+  /// from the node's own address: an endpoints zone's (a Kubernetes
+  /// node's pods), where a leg from the pod's address would have its
+  /// replies forwarded to the pod, never to f-l7.
+  std::function<bool(uint32_t zone)> from_node;
 };
 
 /// How many ports an onward leg from a rewritten source is tried on.
@@ -239,9 +248,9 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
 auto UpstreamsOf(const nlohmann::json& ruleset) -> std::vector<l7::ProxyAddr>;
 
 /// The ids of the zones whose park a bundle's manifest (`l7`) puts at a
-/// tc hook: an endpoints zone's, which gets no onward leg
-/// (`BrokerState::no_onward`).
-auto NoOnwardZones(const nlohmann::json& manifest) -> std::vector<uint32_t>;
+/// tc hook: an endpoints zone's, whose onward legs leave from the node's
+/// own address (`BrokerState::from_node`).
+auto FromNodeZones(const nlohmann::json& manifest) -> std::vector<uint32_t>;
 
 /// fwd's end of the broker pair, answered on a thread of its own so
 /// that a request never waits for the engine's loop.
@@ -265,9 +274,10 @@ class L7Broker {
   void SetMaps(int ct4_fd, int ct6_fd, int nat_fd = -1);
   /// The upstreams the loaded ruleset declares.
   void SetUpstreams(std::vector<l7::ProxyAddr> upstreams);
-  /// The zones (by id) whose terminated connections get no onward leg
-  /// (`BrokerState::no_onward`): the bundle's parks at a tc hook.
-  void SetNoOnward(std::vector<uint32_t> zones);
+  /// The zones (by id) whose terminated connections are connected
+  /// onward from the node's own address (`BrokerState::from_node`): the
+  /// bundle's parks at a tc hook.
+  void SetFromNode(std::vector<uint32_t> zones);
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
 
@@ -284,7 +294,7 @@ class L7Broker {
   int ct6_ = -1;
   int nat_ = -1;
   std::vector<l7::ProxyAddr> upstreams_;
-  std::vector<uint32_t> no_onward_;
+  std::vector<uint32_t> from_node_;
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> refused_{0};
 };

@@ -188,6 +188,13 @@ struct FakeKernel {
       proxied.push_back(up);
       return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     };
+    ops.from_node = [this](const l7::Tuple& flow) -> std::expected<int, int> {
+      if (from_node_error != 0) {
+        return std::unexpected(from_node_error);
+      }
+      from_node.push_back(flow);
+      return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    };
     return ops;
   }
   std::vector<l7::Tuple> bound;
@@ -195,6 +202,8 @@ struct FakeKernel {
   std::vector<l7::Tuple> connected;
   std::vector<int> connect_errors;
   std::vector<l7::ProxyAddr> proxied;
+  std::vector<l7::Tuple> from_node;
+  int from_node_error = 0;
   int next_port = 33000;
   int destroyed = 0;
 };
@@ -243,38 +252,58 @@ TEST(L7TermBroker, TheOnwardLegIsConnectedByFwdToTheFlowsOwnDestination) {
   EXPECT_EQ(k.connected[0].dport, 443);
 }
 
-TEST(L7TermBroker, AnEndpointsZonesConnectionGetsNoOnwardLeg) {
+TEST(L7TermBroker, AnEndpointsZonesConnectionGoesOnFromTheNode) {
   FakeKernel k;
   auto ops = k.Ops();
   auto entry = Entry();
   entry.l7_base = 0x8EC19E4D;
   auto st = State(entry);
-  st.no_onward = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  st.from_node = [](uint32_t zone) { return zone == 0x8EC19E4D; };
   st.upstream = [](const l7::ProxyAddr&) { return true; };
   l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 6, .flow = Flow()};
   int fd = -1;
-  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
-  EXPECT_EQ(no.error, EPERM);
-  EXPECT_EQ(fd, -1);
-  EXPECT_TRUE(k.bound.empty());
-  EXPECT_TRUE(k.connected.empty());
-  // Its leg to the proxy stands.
-  req.op = l7::BrokerOp::kProxy;
   auto yes = AnswerBroker(req, st, ops, 0x1000, &fd);
   EXPECT_EQ(yes.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  // To the flow's own destination, from the node: nothing is bound to
+  // the pod's address, nothing is marked, nothing is claimed.
+  ASSERT_EQ(k.from_node.size(), 1U);
+  EXPECT_EQ(k.from_node[0].daddr, Flow().daddr);
+  EXPECT_EQ(k.from_node[0].dport, 443);
+  EXPECT_TRUE(k.bound.empty());
+  EXPECT_TRUE(k.marks.empty());
+  EXPECT_TRUE(k.connected.empty());
+  // A connect that fails at once is the reply's errno.
+  k.from_node_error = ENETUNREACH;
+  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(no.error, ENETUNREACH);
+  EXPECT_EQ(fd, -1);
+  // Another zone's flow is the gateway's: from the client's address.
+  st.from_node = [](uint32_t) { return false; };
+  auto gw = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(gw.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  EXPECT_EQ(k.bound.size(), 1U);
+  // Its leg to the proxy stands.
+  st.from_node = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  req.op = l7::BrokerOp::kProxy;
+  auto up = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(up.error, 0);
   ASSERT_GE(fd, 0);
   ::close(fd);
   EXPECT_EQ(k.proxied.size(), 1U);
 }
 
-TEST(L7TermBroker, TheZonesWithoutOnwardLegsAreTheParksAtTc) {
+TEST(L7TermBroker, TheZonesWhoseLegsLeaveFromTheNodeAreTheParksAtTc) {
   auto m = nlohmann::json::parse(R"({"zones": {
       "lan": {"zone_id": 1, "fail": "closed"},
       "pods": {"zone_id": 2399247949, "fail": "closed",
                "hook": "tc_ingress"}}})");
-  EXPECT_EQ(NoOnwardZones(m), (std::vector<uint32_t>{2399247949U}));
-  EXPECT_TRUE(NoOnwardZones(nlohmann::json()).empty());
-  EXPECT_TRUE(NoOnwardZones(nlohmann::json::parse(R"({"zones": 3})"))
+  EXPECT_EQ(FromNodeZones(m), (std::vector<uint32_t>{2399247949U}));
+  EXPECT_TRUE(FromNodeZones(nlohmann::json()).empty());
+  EXPECT_TRUE(FromNodeZones(nlohmann::json::parse(R"({"zones": 3})"))
                   .empty());
 }
 

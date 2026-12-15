@@ -325,10 +325,12 @@ void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
   c.client = fd;
   c.flow = flow;
   c.zone_id = v.l7_base;
+  c.tail = v.l7_copies;
   c.pended = true;
   c.deadline_ns = now + shared_->GetLimits().hello_timeout_ns;
   FlowView view;
   view.wire = flow;
+  view.tail = c.tail;
   c.early = DecideEarly(*zone, view, policy->tables);
   if (c.early) {
     if (c.early->state != State::kTerminate) {
@@ -460,6 +462,7 @@ void Terminator::Decide(Conn& c, bool deadline, uint64_t now) {
   }
   FlowView view;
   view.wire = c.flow;
+  view.tail = c.tail;
   Act(c, Evaluate(*zone, r.facts, view, policy->tables), r.facts, *zone, now);
 }
 

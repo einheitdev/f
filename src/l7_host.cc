@@ -432,7 +432,7 @@ auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
     mark = t.terminate_mark;
     broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd,
                     bundle.nat_fd);
-    broker_.SetNoOnward(NoOnwardZones(bundle.l7_manifest));
+    broker_.SetFromNode(FromNodeZones(bundle.l7_manifest));
     for (size_t i = 0; i < listeners_.v4.size(); ++i) {
       offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen4, i),
                               listeners_.v4[i]);

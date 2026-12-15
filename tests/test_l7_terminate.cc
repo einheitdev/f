@@ -63,6 +63,7 @@ class AnyCt : public CtMap {
     *out = ConnValue{};
     out->l7_state = static_cast<uint8_t>(State::kTerminate);
     out->l7_base = zone;
+    out->l7_copies = tail;
     return true;
   }
   auto UpdateExisting(std::span<const uint8_t> /*key*/,
@@ -71,6 +72,8 @@ class AnyCt : public CtMap {
   }
   bool holds = true;
   uint32_t zone = 0;
+  /// The datapath tail's pick the terminate step kept (0: none).
+  uint8_t tail = 0;
 };
 
 class Drops : public DropSink {
@@ -575,6 +578,50 @@ TEST_F(TerminatorTest, AClientResetIsPassedOnAsAReset) {
   ::close(o);
   EXPECT_TRUE(Eventually(
       [&] { return Count(shared_->counters.term_reset) == 1; }));
+}
+
+/// `ruleset` with its zone's entries from `tail` on decided by the
+/// datapath (fwl's rule 10), as beside an FQDNPolicy's `tls`.
+auto WithTail(json ruleset, size_t tail) -> json {
+  for (auto& [id, z] : ruleset["zones"].items()) {
+    (void)id;
+    z["tail"] = tail;
+  }
+  return ruleset;
+}
+
+TEST_F(TerminatorTest, TheTailDecidesByThePickTheEntryKeeps) {
+  // From entry 4 (`redirect to wan`) on, the datapath decides: a
+  // terminated connection no proxy takes is decided by the pick the
+  // terminate step kept in its entry (`l7_copies`, the entry plus one),
+  // as a parked flow's copy carries it.
+  ct_.tail = 5;
+  Start(WithTail(Retarget(Compiled(), {{8443, port_}}), 4));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto hello = testing::TypicalHello("www.example.com");
+  SendAll(c, hello);
+  int o = AcceptFrom(origin_);
+  ASSERT_GE(o, 0);
+  EXPECT_EQ(ReadN(o, hello.size()), hello);
+  ::close(o);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_onward) == 1; }));
+}
+
+TEST_F(TerminatorTest, NoPickAtTheTailIsAReset) {
+  // An entry with no pick (0): no rule decides, and f-l7 fails closed.
+  ct_.tail = 0;
+  Start(WithTail(Retarget(Compiled(), {{8443, port_}}), 4));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, testing::TypicalHello("www.example.com"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.term_onward), 0U);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_denied) == 1; }));
 }
 
 TEST(L7KernelDialer, BothLegsComeFromFwd) {
