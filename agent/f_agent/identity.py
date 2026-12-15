@@ -59,8 +59,14 @@ HOST = 1
 REMOTE_NODE = 2
 # A pod f-cni attached and the agent has not labelled yet.
 INIT = 3
+# An address inside the cluster's ranges (a node's pod range, an
+# operator's `cluster-cidrs`) that no pod or node holds. Written only
+# where a FirewallPolicy's `proxy to` by name reads the ipcache as the
+# cluster (translate.onward_guard); no selector holds it, so every
+# policy decides it as it decides world.
+CLUSTER = 4
 RESERVED = {WORLD: "world", HOST: "host", REMOTE_NODE: "remote-node",
-            INIT: "init"}
+            INIT: "init", CLUSTER: "cluster"}
 
 FIRST_POD = 256
 FIRST_CIDR = 0x01000000
