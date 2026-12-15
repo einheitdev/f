@@ -66,6 +66,10 @@ MAX_WINDOW_MIN = 60
 PACKAGES = ("f-firewall", "f-firewall-core", "f-cli", "f-console",
             "f-appliance", "f-kubernetes")
 META = PACKAGES[0]
+# Every apt-get that takes dpkg's lock waits up to five minutes for it:
+# a stock Debian box runs apt-daily and unattended-upgrades on timers,
+# and an update that found the lock held failed and rolled back.
+APT_LOCK_WAIT = ("-o", "DPkg::Lock::Timeout=300")
 # The services an update may restart, in the order the postinst does.
 # A unit that was active before must be active after.
 UNITS = ("f-confd.service", "fd.service", "einheit-f-ui.service",
@@ -960,10 +964,10 @@ class Updater:
   def apt_update(self):
     """apt-get update of f's source alone; the error, '' when none."""
     rc, text = self.sys.run(
-      ["apt-get", "update", "-q",
+      ["apt-get", "update", "-q", *APT_LOCK_WAIT,
        "-o", f"Dir::Etc::SourceList={self.paths.sources}",
        "-o", "Dir::Etc::SourceParts=-",
-       "-o", "APT::Get::List-Cleanup=0"], timeout=300)
+       "-o", "APT::Get::List-Cleanup=0"], timeout=600)
     if rc != 0:
       return text.strip().splitlines()[-1] if text.strip() else f"exit {rc}"
     bad = [line for line in text.splitlines()
@@ -1258,7 +1262,8 @@ class Updater:
     self.set_phase(st, st["phase"], f"downloading {version}")
     packages = self.target_packages(version)
     rc, text = self.sys.run(
-      ["apt-get", "install", "-d", "-y", "-q", "--allow-downgrades",
+      ["apt-get", "install", "-d", "-y", "-q", *APT_LOCK_WAIT,
+       "--allow-downgrades",
        "--allow-change-held-packages",
        *[f"{p}={version}" for p in packages]],
       timeout=1800, env={"DEBIAN_FRONTEND": "noninteractive"})
@@ -1441,7 +1446,8 @@ class Updater:
     and going forward takes its files over."""
     what = [what] if isinstance(what, str) else list(what)
     rc, text = self.sys.run(
-      ["apt-get", "install", "-y", "-q", "--allow-downgrades",
+      ["apt-get", "install", "-y", "-q", *APT_LOCK_WAIT,
+       "--allow-downgrades",
        "--allow-change-held-packages",
        "-o", "Dpkg::Options::=--force-confold",
        "-o", "Dpkg::Options::=--force-confdef", *what],

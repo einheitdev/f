@@ -156,6 +156,18 @@ def test_the_deadline_runs_the_kept_copy():
 
 REPO = "http://10.0.2.2:8090/repo"
 
+def _without_options(argv):
+  """`argv` without apt's `-o NAME=VALUE` pairs."""
+  out, skip = [], False
+  for a in argv:
+    if skip:
+      skip = False
+    elif a == "-o":
+      skip = True
+    else:
+      out.append(a)
+  return out
+
 class FakeBox(fu.System):
   """dpkg, apt, systemd and fd, as far as the updater asks them."""
 
@@ -297,6 +309,7 @@ class FakeBox(fu.System):
         lines.append(f"     {v} 500\n        500 {REPO} stable/main amd64 "
                      "Packages")
       return 0, "\n".join(lines) + "\n"
+    argv = _without_options(argv)
     if argv[:2] == ["apt-cache", "show"]:
       pkg, v = argv[2].split("=", 1)
       if pkg not in self.packages_at(v):
@@ -708,6 +721,20 @@ def test_a_failed_install_rolls_back(box):
   res = ask(up, "apply")
   assert res["outcome"] == "rolled-back"
   assert "the install failed" in res["message"]
+
+def test_every_apt_get_that_locks_dpkg_waits_for_the_lock(box):
+  """apt-daily or unattended-upgrades holding dpkg's lock delays an
+  update instead of failing it."""
+  fake, up, _ = box
+  ask(up, "check")
+  res = ask(up, "apply")
+  assert res["ok"], res
+  apt = [c for c in fake.calls if c[0] == "apt-get" and "-s" not in c
+         and c[1] != "download"]
+  assert {c[1] for c in apt} == {"update", "install"}
+  for c in apt:
+    i = c.index("DPkg::Lock::Timeout=300")
+    assert c[i - 1] == "-o"
 
 def test_the_download_is_held_to_the_signed_index(box):
   fake, up, _ = box
