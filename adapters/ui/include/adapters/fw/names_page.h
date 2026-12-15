@@ -19,6 +19,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +36,18 @@ namespace einheit::adapters::fw {
 /// whether the reader may turn it on or off.
 auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,
                std::string_view pattern) -> nlohmann::json;
+
+/// The page's question, "what decides this connection", as the words
+/// `show verdict` takes (`ParseVerdictWords`): the form's `from`, `to`
+/// (`<address>:<port>`), `proto` (`tcp` or `udp`), `kind` (`sni`,
+/// `host`, or none) with `name`, and `zone` (empty: the box finds it).
+auto NamesAskWords(const nlohmann::json& form) -> std::vector<std::string>;
+
+/// What the page shows of a verdict (`ParseVerdict`'s, with the `zone`,
+/// `zone_found_by`, `packet`, `tables` and `dns_answers` `show verdict`
+/// adds): `{action, tone, packet, zone, found_by, decided, where, l7:
+/// VerdictL7Lines, notes: [...]}`.
+auto NamesAnswer(const nlohmann::json& verdict) -> nlohmann::json;
 
 /// The sidebar's word for Names, from `GetStatus`'s `l7`: `off`, `on`,
 /// `up` or `down`; empty when fd says nothing of it.

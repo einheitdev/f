@@ -1,0 +1,37 @@
+name: "the hairpin `set forward ... hairpin` writes: a LAN client's SYN to the public address goes to the server from the box"
+# The shape einheit-f set forward and the console write for a forward
+# reached from the target's own segment by the public address
+# (src/policy/edit.cc, AddForward with a hairpin): the forward's guard
+# with the public address, a dnat, an snat to the box's own address on
+# the segment, and a redirect back into it.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.10.0.30", dst_ip="198.51.100.9", src_port=40003, dst_port=80, syn=true)
+expected:
+  compiles: true
+  bpf_action: redirect
+  redirect_zone: lan
+  output_packet:
+    src_ip: "10.10.0.1"
+    dst_ip: "10.10.0.20"
+    src_port: 40003
+    dst_port: 8080

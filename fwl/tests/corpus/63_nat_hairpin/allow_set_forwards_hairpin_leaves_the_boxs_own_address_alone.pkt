@@ -1,0 +1,28 @@
+name: "the hairpin `set forward ... hairpin` writes leaves a connection to the box's own LAN address to the box"
+# Its rules name the public address and port, never the segment: what a
+# LAN client sends the box itself is still the box's.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+  dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+  redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.10.0.30", dst_ip="10.10.0.1", src_port=40004, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow

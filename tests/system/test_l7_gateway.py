@@ -81,7 +81,10 @@ Scenarios, each with its control (`--only` picks):
             reflection), decided by name; and the DMZ reaches its own
             segment's forward by the public address (a destination and
             a source NAT on one connection, the reply undone through
-            both), decided by name; both mappings listed by fwd.
+            both), decided by name; both mappings listed by fwd; and
+            the hairpin as `set forward ... hairpin` writes it (a
+            redirect for the server's answer to the box, not the
+            subnet), with its control (without that rule, no answer).
   ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
             hop limit one less on every segment), decided by name.
   kernelfwd the kernel forwards (`allow`), netfilter masquerades out of
@@ -116,6 +119,16 @@ Scenarios, each with its control (`--only` picks):
             (an ECH outer name too), and client B, which did not resolve
             it, not; the answer's TTL; IPv6 end to end; `table list`;
             the same list denying a name in the clear by its SNI.
+  boxdns    the box answers its LAN's DNS itself (a real dnsmasq on the
+            LAN addresses, forwarding to the server's resolver) and
+            `box_resolver = true` learns its answers on the way out (the
+            egress tracker): client A refused the address it resolved a
+            blocked name to through the box, IPv4 and IPv6, an ECH outer
+            name too; client B, which did not, not; a forwarded answer
+            (B asking the server itself) learns nothing; the answer's
+            TTL; `table list`; `show verdict`'s interpreter given fd's
+            listing as `state.dns` (A's ECH connection dropped by its
+            DNS, B's not). Skipped without /usr/sbin/dnsmasq.
   proxy     `proxy to` (LAYER7_REDESIGN.md § 12), with a real HAProxy
             (Debian's, from a container's root file system, run in the
             DMZ's namespace; `--haproxy-rootfs`): a port handed whole
@@ -329,6 +342,37 @@ DNS_ANSWERS = {
     "www.ok.example": [["A", INTERNET, 300], ["AAAA", SERVER6, 300]],
 }
 
+# The same clients resolving through the box's own dnsmasq, its
+# answers learned as they leave (`box_resolver = true`): no observe
+# on the uplink, and no DNAT of the clients' port 53. The uplink admits
+# the box's own upstream queries' answers to the box (the egress
+# tracker made their entries) before it redirects the rest.
+BOX_DNS_POLICY = """\
+table blocked_names { kind = fqdn max = 100 \
+source = "@WORK@/blocked_names.txt" writable = true }
+table resolved { kind = dns names = blocked_names max = 1024 ttl = 300 \
+ttl_min = 1 box_resolver = true }
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if ident(pkt.dst_ip, resolved) == 1
+drop if ident(pkt.dst_ip6, resolved) == 1
+allow if pkt.dst_ip == 10.0.0.1
+allow if pkt.dst_ip6 in [fd00:a::1/128]
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip == 203.0.113.1 and conntrack(pkt).state == established
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+DNSMASQ = "/usr/sbin/dnsmasq"
+
 BYPASS_POLICY = POLICY.replace(
     "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
 ).replace("allow if pkt.dst_ip6 in [fd00:b::/64]\n", "")
@@ -390,6 +434,29 @@ redirect to dmz if pkt.dst_ip in [{WAN1}/32, 10.0.2.0/24]
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
 assert HAIRPIN_POLICY != COMPAT_POLICY
+
+# The same, as `einheit-f set forward wan tcp 443 10.0.2.5:443 hairpin`
+# and the console's "Also from inside" write it (src/policy/edit.cc,
+# AddForward; tests/test_policy_edit.cc pins the text): the forward's
+# guard on the public address, a dnat and an snat to the box's DMZ
+# address, a redirect back into the DMZ, and one for the server's
+# answer to the box, which the de-NAT pass gives back to the client.
+SET_FORWARD_HAIRPIN_POLICY = COMPAT_POLICY.replace(
+    """@xdp(dmz)
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""", f"""@xdp(dmz)
+# tcp/443 on {WAN1} from dmz itself -> {DMZ_SERVER}:443 (hairpin)
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+snat to {DMZ_BOX} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+redirect to dmz if pkt.proto == tcp and pkt.src_ip == {DMZ_SERVER} and
+  pkt.src_port == 443 and pkt.dst_ip == {DMZ_BOX}
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""")
+assert SET_FORWARD_HAIRPIN_POLICY != COMPAT_POLICY
 
 # `proxy to` (LAYER7_REDESIGN.md § 12): HAProxy in the DMZ, a web
 # frontend reading the PROXY v2 header and answering what it read, and a
@@ -2453,6 +2520,41 @@ def scenario_hairpin_dmz(b):
   check("a hairpinned connection holds both mappings",
         (DMZ_SERVER, DMZ_SERVER, "dnat") in pairs and
         (DMZ_SERVER, DMZ_BOX, "snat") in pairs, ts)
+  scenario_hairpin_set_forward(b)
+
+
+def scenario_hairpin_set_forward(b):
+  """The hairpin as `set forward ... hairpin` writes it: the reply sent
+  back into the segment by a rule on the server's answer to the box,
+  not by a redirect of the whole subnet."""
+  print("hairpin: as `set forward ... hairpin` writes it")
+  if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY, "hairpinfwd"):
+    return
+  for i in range(3):
+    before = len(b.server_records(b.dmz_log))
+    rc, body, took = b.curl("https://www.good.example/", "www.good.example",
+                            443, addr=WAN1, ns=b.dmz)
+    got = new_records(b, b.dmz_log, before)
+    check(f"connection {i + 1}: the DMZ host gets its own server's answer "
+          "by the public address", rc == 0 and "sni=www.good.example" in
+          body, (rc, body, took))
+    check(f"connection {i + 1}: the server saw the box's DMZ address",
+          got and got[-1].get("peer") == DMZ_BOX, got)
+  rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("the LAN still reaches the internet", rc == 0, rc)
+  # The control: without the rule for the server's answer it goes on
+  # out of the uplink, and the DMZ host never hears back.
+  reply = (f"redirect to dmz if pkt.proto == tcp and pkt.src_ip == "
+           f"{DMZ_SERVER} and\n  pkt.src_port == 443 and pkt.dst_ip == "
+           f"{DMZ_BOX}\n")
+  assert reply in SET_FORWARD_HAIRPIN_POLICY
+  if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY.replace(reply, ""),
+                    "hairpinfwd_noreply"):
+    return
+  rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                    addr=WAN1, ns=b.dmz, timeout=2)
+  check("control: without the reply's rule the DMZ host gets no answer",
+        rc != 0, rc)
 
 
 def scenario_ipv6route(b):
@@ -3120,6 +3222,146 @@ def scenario_dnsobs(b):
   use_policy(b, POLICY, "bundle")
 
 
+def start_dnsmasq(b):
+  """dnsmasq on the box's LAN addresses, forwarding to the server's
+  resolver; False (and the scenario skipped) without one."""
+  if getattr(b, "dnsmasq", None) is not None:
+    return True
+  if not os.path.exists(DNSMASQ):
+    print(f"  SKIP boxdns: no {DNSMASQ}")
+    return False
+  dns_up(b)
+  log = os.path.join(b.work, "dnsmasq.log")
+  b.dnsmasq = subprocess.Popen(
+      [DNSMASQ, "--keep-in-foreground", "--conf-file=/dev/null",
+       "--no-resolv", "--no-hosts", f"--server={SERVER4}",
+       "--listen-address=10.0.0.1", "--listen-address=fd00:a::1",
+       "--bind-interfaces", "--pid-file", "--user=root", "--group=root",
+       "--log-queries", f"--log-facility={log}"],
+      stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+  b.peer_srvs.append(b.dnsmasq)
+  for _ in range(50):
+    if sh("ss -Hlun '( sport = :53 )'").stdout.count("10.0.0.1") or (
+        b.dnsmasq.poll() is not None):
+      break
+    time.sleep(0.1)
+  return b.dnsmasq.poll() is None
+
+
+def interpret_live(b, name, src, dst, port, sni, answers):
+  """`fwl interpret` on the bundle `name`'s policy for a TCP SYN from
+  `src` to `dst`:`port` sending `sni`, with `answers` as the DNS
+  tables' `state.dns`: its first line."""
+  case = {"name": "show verdict", "ingress_zone": "lan",
+          "test_packet": {"builder": (
+              f'tcp(src_ip="{src}", dst_ip="{dst}", src_port=40000, '
+              f'dst_port={port}, syn=true)')},
+          "expected": {"bpf_action": "allow"},
+          "table_data": {"blocked_names": ["*.blocked.example=1"]},
+          "state": {"dns": answers}}
+  path = os.path.join(b.work, "verdict.pkt")
+  with open(path, "w", encoding="utf-8") as f:
+    json.dump(case, f)
+  env = dict(os.environ)
+  env["PYTHONPATH"] = os.pathsep.join(
+      [b.args.fwl_root] + [p for p in [env.get("PYTHONPATH")] if p])
+  r = sh([sys.executable, "-c", "from fwl.cli import main; main()",
+          "interpret", os.path.join(b.work, f"{name}.fw"), path, "--sni",
+          sni], env=env)
+  return (r.stdout or r.stderr).strip().splitlines()[0] if (
+      r.stdout or r.stderr).strip() else ""
+
+
+def scenario_boxdns(b):
+  """The box's own resolver: its answers learned for each client as
+  they leave (the egress tracker), deciding that client's connections."""
+  print("boxdns: what the box's own resolver answers decides a client")
+  if not start_dnsmasq(b):
+    return
+  files = {"blocked_names": "*.blocked.example 1\n"}
+  for name, text in files.items():
+    with open(os.path.join(b.work, f"{name}.txt"), "w",
+              encoding="utf-8") as f:
+      f.write(text)
+  bundle = b.compile(BOX_DNS_POLICY.replace("@WORK@", b.work), "boxdns")
+  check("fwd loads a policy that learns the box's own answers",
+        b.start_fwd(bundle), b.fwd_text()[-2000:])
+  check("f-l7 takes its rule by name", b.start_l7(), b.l7_text()[-2000:])
+  with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as f:
+    manifest = json.load(f)
+  row = manifest["tables"]["resolved"]
+  check("the bundle keys the table by client and has a tracker",
+        row.get("key") == "client" and row["map"].startswith("fwl_dnc_")
+        and manifest.get("egress_tracker"), (row, manifest.get(
+            "egress_tracker")))
+  sh(f"ip neigh replace {CLIENT6_2} lladdr "
+     f"{mac_of(b.client, 'cl0', colons=True)} dev lan0")
+  b.client.run(f"ip addr add {CLIENT6_2}/64 dev cl0 nodad")
+  check("before any lookup, both clients reach the address",
+        dns_curl(b, "10.0.0.2") == 0 and dns_curl(b, CLIENT_2) == 0)
+  ans = dns_ask(b, "www.ok.example", server=BOX4)
+  check("client A resolves an allowed name through the box",
+        ans.get("answers") and ans["answers"][0][1] == INTERNET, ans)
+  check("nothing is learned for it", dns_curl(b, "10.0.0.2") == 0)
+  # Client B asks the server itself, through the box: a forwarded
+  # answer, which no socket of the box's sends, teaches nothing.
+  ans = dns_ask(b, "www.blocked.example", source=CLIENT_2)
+  check("client B resolves a blocked name past the box (forwarded)",
+        ans.get("answers") == [[1, INTERNET, 300]], ans)
+  check("a forwarded answer is not learned: client B still reaches it",
+        dns_curl(b, CLIENT_2) == 0)
+  ans = dns_ask(b, "www.blocked.example", server=BOX4)
+  check("client A resolves a blocked name through the box",
+        ans.get("answers") and ans["answers"][0][1] == INTERNET, ans)
+  check("client A is now refused the address (any name it sends)",
+        dns_curl(b, "10.0.0.2") == 28)
+  check("an ECH connection from client A is refused by its DNS",
+        dns_curl(b, "10.0.0.2", sni="cloudflare-ech.com") == 28)
+  check("client B, which the box did not answer, is not",
+        dns_curl(b, CLIENT_2) == 0)
+  listed = b.control(22, json.dumps({"table": "resolved"}).encode())
+  check("table list names the client, the address and the class",
+        f"10.0.0.2 {INTERNET}=1" in listed.get("entries", []) and
+        listed.get("key") == "client", listed)
+  check("the egress tracker is attached", bool(b.status().get("egress")),
+        b.status().get("egress"))
+  # `show verdict` against the live box: fd's listing of the table is
+  # the case's `state.dns`, as the CLI and the console hand it over.
+  verdict = interpret_live(b, "boxdns", "10.0.0.2", INTERNET, 443,
+                           "cloudflare-ech.com",
+                           {"resolved": listed.get("entries", [])})
+  check("show verdict's interpreter, given what fd lists, drops client A's "
+        "ECH connection by its DNS (the LAN block's first rule)",
+        verdict.startswith("XDP_DROP") and "rule 0 at line 7" in verdict,
+        verdict)
+  verdict = interpret_live(b, "boxdns", CLIENT_2, INTERNET, 443,
+                           "cloudflare-ech.com",
+                           {"resolved": listed.get("entries", [])})
+  check("and lets client B's through", not verdict.startswith("XDP_DROP"),
+        verdict)
+  ans = dns_ask(b, "short.blocked.example", source=CLIENT_2, server=BOX4)
+  check("client B resolves a blocked name with a TTL of 2 s through the "
+        "box", ans.get("answers") and ans["answers"][0][2] <= 2, ans)
+  check("client B is refused while the answer lasts",
+        dns_curl(b, CLIENT_2) == 28)
+  time.sleep(2.5)
+  check("and reaches the address once it has run out",
+        dns_curl(b, CLIENT_2) == 0)
+  check("before an IPv6 lookup, both IPv6 clients reach the server",
+        dns_curl(b, CLIENT6, addr=SERVER6) == 0 and
+        dns_curl(b, CLIENT6_2, addr=SERVER6) == 0)
+  ans = dns_ask(b, "www.blocked.example", "AAAA", source=CLIENT6,
+                server="fd00:a::1")
+  check("client A resolves the blocked name's AAAA through the box over "
+        "IPv6", ans.get("answers") and ans["answers"][0][1] == SERVER6,
+        ans)
+  check("client A is refused the IPv6 address",
+        dns_curl(b, CLIENT6, addr=SERVER6) == 28)
+  check("client B is not", dns_curl(b, CLIENT6_2, addr=SERVER6) == 0)
+  b.client.run(f"ip addr del {CLIENT6_2}/64 dev cl0")
+  use_policy(b, POLICY, "bundle")
+
+
 def start_haproxy(b):
   """HAProxy from the root file system, in the DMZ's namespace; its log
   path, or None (and the scenario skipped) without one."""
@@ -3702,6 +3944,7 @@ SCENARIOS = {
     "records": scenario_records,
     "quic": scenario_quic,
     "dnsobs": scenario_dnsobs,
+    "boxdns": scenario_boxdns,
     "proxy": scenario_proxy,
     "proxymasq": scenario_proxymasq,
     "proxies": scenario_proxies,

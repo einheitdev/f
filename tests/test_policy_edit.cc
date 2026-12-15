@@ -466,6 +466,102 @@ TEST(PolicyForward, RemovesBothHalves) {
   EXPECT_EQ(CountIn(out->document, "wan"), CountIn(kPolicy, "wan"));
 }
 
+auto HairpinSpec() -> ForwardSpec {
+  ForwardSpec spec;
+  spec.proto = "tcp";
+  spec.port = 80;
+  spec.target_ip = "10.10.0.20";
+  spec.target_port = 8080;
+  spec.inside_zone = "lan";
+  spec.hairpin_public = "198.51.100.9";
+  spec.hairpin_source = "10.10.0.1";
+  return spec;
+}
+
+// The shape fwl/tests/corpus/63_nat_hairpin/*set_forwards_hairpin*
+// pins, statement for statement, at the top of the inside zone's
+// guarded region.
+TEST(PolicyForward, AHairpinGoesIntoTheInsideZone) {
+  auto out = AddForward(kPolicy, "wan", HairpinSpec());
+  ASSERT_TRUE(out.has_value()) << out.error();
+  std::vector<std::string> lan;
+  const auto read = ReadPolicy(out->document);
+  for (const auto* st : read.InZone("lan")) {
+    lan.push_back(st->text);
+  }
+  ASSERT_GE(lan.size(), 5u);
+  EXPECT_EQ(lan[1],
+            "dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  EXPECT_EQ(lan[2],
+            "snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  EXPECT_EQ(lan[3],
+            "redirect to lan if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  EXPECT_EQ(lan[4],
+            "redirect to lan if pkt.proto == tcp and pkt.src_ip == "
+            "10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == "
+            "10.10.0.1");
+  // Above the box's own address, which stays the box's.
+  EXPECT_EQ(lan[6], "allow if pkt.dst_ip == 10.10.0.1");
+  EXPECT_NE(out->document.find("# tcp/80 on 198.51.100.9 from lan itself "
+                               "-> 10.10.0.20:8080 (hairpin)"),
+            std::string::npos);
+  // The forward itself is where it always was, placement and all.
+  const auto view = ReadPolicy(out->document);
+  const auto wan = view.InZone("wan");
+  EXPECT_EQ(wan[out->placement.index - 1]->text,
+            "dnat to 10.10.0.20:8080 if pkt.proto == tcp and "
+            "pkt.dst_port == 80");
+  ASSERT_EQ(out->warnings.size(), 2u);
+  EXPECT_NE(out->warnings[1].find("lan reaches it by 198.51.100.9 too"),
+            std::string::npos);
+}
+
+TEST(PolicyForward, AHairpinIsRefusedTwiceAndHalfGiven) {
+  auto once = AddForward(kPolicy, "wan", HairpinSpec());
+  ASSERT_TRUE(once.has_value()) << once.error();
+  auto another = HairpinSpec();
+  another.port = 81;
+  another.hairpin_public = "198.51.100.9";
+  auto both = AddForward(once->document, "wan", another);
+  EXPECT_TRUE(both.has_value()) << both.error();
+  // The same hairpin on a document that has it (another forward's).
+  auto again = AddForward(
+      RemoveForward(once->document, "wan", "tcp", 80)->document, "wan",
+      HairpinSpec());
+  EXPECT_TRUE(again.has_value()) << again.error();
+  auto half = HairpinSpec();
+  half.hairpin_source.clear();
+  auto refused = AddForward(kPolicy, "wan", half);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().find("a hairpin needs"), std::string::npos);
+}
+
+TEST(PolicyForward, RemovingAForwardTakesItsHairpin) {
+  auto added = AddForward(kPolicy, "wan", HairpinSpec());
+  ASSERT_TRUE(added.has_value()) << added.error();
+  // Another forward's hairpin on another port stays.
+  auto other = HairpinSpec();
+  other.port = 443;
+  other.target_port = 443;
+  auto two = AddForward(added->document, "wan", other);
+  ASSERT_TRUE(two.has_value()) << two.error();
+  auto out = RemoveForward(two->document, "wan", "tcp", 80);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(out->removed.size(), 6u);
+  EXPECT_EQ(out->document.find("pkt.dst_port == 80\n"), std::string::npos);
+  EXPECT_EQ(out->document.find("(hairpin)\ndnat to 10.10.0.20:8080"),
+            std::string::npos);
+  EXPECT_NE(out->document.find("on 198.51.100.9 from lan itself -> "
+                               "10.10.0.20:443 (hairpin)"),
+            std::string::npos);
+  auto none = RemoveForward(out->document, "wan", "tcp", 443);
+  ASSERT_TRUE(none.has_value()) << none.error();
+  EXPECT_EQ(none->document, kPolicy);
+}
+
 // Port 80 is not the start of port 8080. `no forward wan tcp 80` took
 // the forward of 8080 with it while the guard was looked for as a run
 // of characters.

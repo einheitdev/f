@@ -439,6 +439,37 @@ auto WriteCopy(const fs::path& dir, const ::f::policy::PolicyFiles& files)
 
 }  // namespace
 
+auto InterpretPolicy(const PolicyTools& tools,
+                     const ::f::policy::PolicyFiles& files, bool directory,
+                     const std::string& case_text,
+                     const std::vector<std::string>& args) -> ToolResult {
+  const auto scratch = ScratchFor(tools, "interpret",
+                                  ::f::policy::PolicyText(files) + case_text);
+  std::error_code ec;
+  fs::create_directories(scratch, ec);
+  const auto pkt = scratch / "packet.pkt";
+  fs::path policy = scratch / "policy";
+  bool ok = WriteFile(pkt, case_text);
+  if (directory) {
+    ok = ok && WriteCopy(policy, files);
+  } else {
+    policy = scratch / tools.file_name;
+    ok = ok && !files.empty() && WriteFile(policy, files.front().text);
+  }
+  if (!ok) {
+    fs::remove_all(scratch, ec);
+    return {.rc = -1,
+            .out = "the copy of the policy and the packet could not be "
+                   "written under " + tools.scratch_dir};
+  }
+  std::vector<std::string> argv = {tools.fwl, "interpret", policy.string(),
+                                   pkt.string()};
+  argv.insert(argv.end(), args.begin(), args.end());
+  auto r = tools.run(argv);
+  fs::remove_all(scratch, ec);
+  return r;
+}
+
 auto CheckPolicyFiles(const PolicyTools& tools,
                       const ::f::policy::PolicyFiles& files) -> json {
   const auto scratch = ScratchFor(tools, "checkdir",

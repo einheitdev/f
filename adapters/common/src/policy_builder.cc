@@ -1469,6 +1469,116 @@ auto SetUpstream(std::string_view document, const std::string& name,
                                               name, address, port)};
 }
 
+auto UpstreamsView(std::string_view document) -> json {
+  const auto lines = SplitLines(document);
+  json out = json::array();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (!t.starts_with("upstream ")) continue;
+    auto rest = Trim(t.substr(9));
+    const auto name = std::string(rest.substr(0, rest.find_first_of(" {")));
+    if (!IsName(name)) continue;
+    const auto at = FindUpstream(lines, name);
+    if (!at || at->first != i) continue;
+    // The declaration's text, comments left out, on one line.
+    std::string body;
+    for (size_t k = at->first; k < at->second; ++k) {
+      auto l = lines[k];
+      if (const auto hash = l.find('#'); hash != std::string::npos) {
+        l.resize(hash);
+      }
+      body += " " + l;
+    }
+    std::smatch m;
+    std::string address;
+    int port = 0;
+    std::string mode = "proxy_v2";
+    static const std::regex kAddress("\\baddress\\s*=\\s*([0-9A-Fa-f:.]+)");
+    static const std::regex kPort("\\bport\\s*=\\s*([0-9]+)");
+    static const std::regex kMode("\\bmode\\s*=\\s*([A-Za-z0-9_]+)");
+    if (std::regex_search(body, m, kAddress)) address = m[1].str();
+    if (std::regex_search(body, m, kPort) && m[1].str().size() <= 5) {
+      port = std::stoi(m[1].str());
+    }
+    if (std::regex_search(body, m, kMode)) mode = m[1].str();
+    json uses = json::array();
+    const std::regex named("\\bproxy\\s+to\\s+" + name + "\\b");
+    for (size_t k = 0; k < lines.size(); ++k) {
+      auto l = lines[k];
+      if (const auto hash = l.find('#'); hash != std::string::npos) {
+        l.resize(hash);
+      }
+      if (std::regex_search(l, named)) uses.push_back(k + 1);
+    }
+    std::string used;
+    for (const auto& l : uses) {
+      used += std::format("{}{}", used.empty() ? "line " : ", ",
+                          l.get<size_t>());
+    }
+    const bool in_use = !uses.empty();
+    out.push_back({{"name", name},
+                   {"address", address},
+                   {"port", port},
+                   {"mode", mode},
+                   {"line", i + 1},
+                   {"uses", std::move(uses)},
+                   {"used", in_use ? used : std::string("no rule")},
+                   {"in_use", in_use},
+                   {"editable", !address.empty() && port > 0 &&
+                                    mode == "proxy_v2"},
+                   {"form", json{{"name", name},
+                                 {"address", address},
+                                 {"port", port}}
+                                .dump()}});
+  }
+  return out;
+}
+
+auto UpstreamFromForm(std::string_view document, const json& form)
+    -> std::expected<BuilderEdit, std::string> {
+  auto text = [&form](const char* key) -> std::string {
+    const auto it = form.find(key);
+    if (it == form.end()) return {};
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+    return {};
+  };
+  const auto name = text("name");
+  const auto op = text("op");
+  if (op == "upstream_remove") return RemoveUpstream(document, name);
+  if (op != "upstream_set") {
+    return std::unexpected(std::string("what should be done to the proxy?"));
+  }
+  const auto was = text("was");
+  if (!was.empty() && was != name) {
+    return std::unexpected(std::format(
+        "a proxy keeps its name: to call {} something else, declare the "
+        "new one, point its rules at it, and delete {}",
+        was, was));
+  }
+  if (was.empty()) {
+    for (const auto& u : UpstreamsView(document)) {
+      if (u.value("name", "") == name) {
+        return std::unexpected(std::format(
+            "the policy declares upstream {} already (line {}): change that "
+            "one",
+            name, u.value("line", 0)));
+      }
+    }
+  }
+  const auto port_text = text("port");
+  int port = 0;
+  if (!port_text.empty() && port_text.size() <= 5 &&
+      port_text.find_first_not_of("0123456789") == std::string::npos) {
+    port = std::stoi(port_text);
+  }
+  if (port < 1 || port > 65535) {
+    return std::unexpected(std::format(
+        "port: '{}' is not a port number, 1 to 65535", port_text));
+  }
+  return SetUpstream(document, name, text("address"), port);
+}
+
 auto RemoveUpstream(std::string_view document, const std::string& name)
     -> std::expected<BuilderEdit, std::string> {
   auto lines = SplitLines(document);
@@ -1585,7 +1695,8 @@ auto BuilderView(std::string_view document) -> json {
   }
   return {{"zones", std::move(zones)},
           {"other_blocks", std::move(other)},
-          {"upstreams", std::move(upstreams)}};
+          {"upstreams", std::move(upstreams)},
+          {"upstream_decls", UpstreamsView(document)}};
 }
 
 auto ReadForForm(std::string_view text)

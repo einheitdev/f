@@ -237,8 +237,10 @@ def form_checks(b, c, url, box_name):
   c.that(b.js("!document.querySelector('#f-name').hidden && "
               "!document.querySelector('#f-name-op').hidden"),
          "By name shows the match and the name")
+  # Any protocol: a rule by name holds TLS over TCP and QUIC alike
+  # (`udp` would hold QUIC alone, `tcp` TCP alone).
   c.that(b.js("document.querySelector('#rule-form').elements.proto.value")
-         == "tcp", "a rule by name is TCP")
+         == "any", "a rule by name keeps its protocol, any")
   b.wait("document.querySelector('#rule-preview').textContent.includes("
          "'tls.sni ends_with')", "the FWL under the form")
   fwl = b.js("document.querySelector('#rule-preview').textContent")
@@ -263,7 +265,7 @@ def form_save(b, c, url):
   c.that(b.js("document.querySelectorAll('.c-l7-badge').length") == 1,
          "one rule by name, one badge")
   held = b.js("(document.querySelector('#zone-held') || {}).textContent")
-  c.that(held == "holds tcp/443 for f-l7",
+  c.that(held == "holds tcp/443, udp/443 for f-l7",
          f"the zone's header says what is held ({held!r})")
   dst = b.js("document.querySelector('.c-l7-badge').closest('tr')"
              ".querySelector('.c-rule-dst').textContent")

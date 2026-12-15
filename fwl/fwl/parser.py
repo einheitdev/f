@@ -217,7 +217,8 @@ def _l7_names_all(what: str, value: str, span: Span) -> bool:
 # default at all.
 _TABLE_ATTRS = frozenset(
   {"kind", "max", "source", "ttl", "writable", "value", "backends",
-   "slots", "origins", "affinity", "names", "ttl_min", "l7_only"}
+   "slots", "origins", "affinity", "names", "ttl_min", "l7_only",
+   "box_resolver"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -433,7 +434,26 @@ def _dns_table(name: str, max_entries: int, attrs: dict,
     name=name, kind=ast.TABLE_DNS_KIND, max_entries=max_entries,
     source=None, ttl_s=ttl_s, span=span, value="ident",
     names=str(names_tok), ttl_min_s=ttl_min,
+    box_resolver=_table_flag(name, attrs, "box_resolver"),
   )
+
+
+def _table_flag(name: str, attrs: dict, key: str) -> bool:
+  """A table's `<key> = true | false`, validated; False when absent."""
+  tok = attrs.get(key)
+  if tok is None:
+    return False
+  value = _WRITABLE_VALUES.get(str(tok))
+  if value is None or tok.type != "IDENTIFIER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' needs '{key} = true' or '{key} = false', "
+        f"got '{tok}'"
+      ),
+      span=_span(tok),
+    ))
+  return value
 
 
 def _fqdn_table(name: str, max_entries: int, attrs: dict,
@@ -1365,7 +1385,7 @@ class _ToAst(Transformer):
         span=_span(max_tok),
       ))
     l7_only = _table_l7_only(name, kind, attrs)
-    for key in ("names", "ttl_min"):
+    for key in ("names", "ttl_min", "box_resolver"):
       if key in attrs and kind != ast.TABLE_DNS_KIND:
         raise FwlException(FwlError(
           category="syntax",

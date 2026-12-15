@@ -948,10 +948,44 @@
   // Fragments re-fetched by console.js carry FWL to paint again.
   function repaint() { window.Fwl.paint(); }
 
+  // The proxies' sheet (Rules, Proxies): filled from the row that
+  // opened it; Save is the console's own data-post of the form.
+  function initUpstreams() {
+    var panel = $('#upstreams');
+    var sheet = $('#upstream-sheet');
+    var form = $('#upstream-form');
+    if (!panel || !sheet || !form) return;
+    panel.addEventListener('click', function (e) {
+      var opener = e.target.closest('[data-upstream]');
+      if (!opener) return;
+      var v = {};
+      try { v = JSON.parse(opener.dataset.form || '{}'); } catch (err) {}
+      var fresh = Boolean(v.new);
+      form.elements.was.value = fresh ? '' : v.name;
+      form.elements.name.value = fresh ? '' : v.name;
+      // A proxy keeps its name; a change is to where it is.
+      form.elements.name.readOnly = !fresh;
+      form.elements.address.value = fresh ? '' : v.address;
+      form.elements.port.value = fresh ? '' : v.port;
+      $('#upstream-title').textContent =
+          fresh ? 'Declare a proxy' : 'Proxy ' + v.name;
+      var box = $('[data-error]', sheet);
+      if (box) box.hidden = true;
+      window.Console.openSheet(sheet, opener);
+    });
+    form.addEventListener('submit', function (e) { e.preventDefault(); });
+    form.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' || e.target.tagName !== 'INPUT') return;
+      e.preventDefault();
+      $('#upstream-save').click();
+    });
+  }
+
   function init() {
     initBuilder();
     initNewTable();
     initDrag();
+    initUpstreams();
     // A link from elsewhere to one rule (Tables, "used by") selects
     // it and brings it into view; the rule that was just moved is in
     // view too, so that it can be moved again.

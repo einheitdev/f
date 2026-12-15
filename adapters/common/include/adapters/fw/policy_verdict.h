@@ -13,6 +13,8 @@
 #define INCLUDE_ADAPTERS_FW_POLICY_VERDICT_H_
 
 #include <expected>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +27,8 @@ namespace einheit::adapters::fw {
 
 /// A packet, as a person describes one.
 struct VerdictQuery {
-  /// The zone it arrives in.
+  /// The zone it arrives in; empty when the words did not say one, for
+  /// the caller to find (`ZoneOfInterface`).
   std::string zone;
   /// `tcp`, `udp` or `icmp`.
   std::string proto;
@@ -44,8 +47,10 @@ struct VerdictQuery {
 
 /// `<zone> tcp|udp|icmp from <address>[:<port>] to <address>[:<port>]
 /// [sni <name> | host <name>]`. An IPv6 address with a port is written
-/// `[2001:db8::1]:443`; `--sni` and `--host` are taken as `sni` and
-/// `host`.
+/// `[2001:db8::1]:443`; `--sni`, `--host`, `--from` and `--to` are taken
+/// as the words without dashes. As `explain` asks it, the zone may be
+/// left out (the caller finds it) and the protocol given with the port,
+/// `to 203.0.113.9:443/tcp`.
 auto ParseVerdictWords(const std::vector<std::string>& words)
     -> std::expected<VerdictQuery, std::string>;
 
@@ -58,9 +63,42 @@ auto VerdictNameArgs(const VerdictQuery& query) -> std::vector<std::string>;
 
 /// The `.pkt` case for `query`: one packet, the first of a new
 /// connection, with `tables` (`{<name>: [<entry>, ...]}`) as the
-/// contents of the policy's tables.
-auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables)
+/// contents of the policy's tables, and `answers` (`{<name>:
+/// ["<client> <address>=<class>", ...]}`) as what its DNS-observed
+/// tables hold (`state.dns`), as `show table` lists them.
+auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables,
+                 const nlohmann::json& answers = nlohmann::json::object())
     -> std::string;
+
+/// What a verdict says of a connection its zone holds for f-l7 (the
+/// `l7` of `ParseVerdict`), in the words both clients print: `[{text,
+/// item}]`, a paragraph each, `item` true for a line of a list (a rule
+/// the name decides between). Whether it is held, terminated for `proxy
+/// to` and handed to which proxy, allowed, connected onward or denied
+/// by which statement, the rules its name decides between when none was
+/// given, and the Encrypted Client Hello caveat. Empty for no `l7`.
+auto VerdictL7Lines(const nlohmann::json& l7) -> nlohmann::json;
+
+/// The tables as fd holds them now, for `VerdictCase`: `ask(payload)`
+/// is fd's table listing (`kTableList`) for `payload` (empty: every
+/// table; `{"table": <name>}`: one), its body or nullopt. Returns
+/// `{<name>: [<key>, ...]}`; a table fd would not list goes into
+/// `missed`, and a client-keyed DNS-observed table's answers
+/// (`<client> <address>=<class>`) into `answers` instead.
+auto LiveVerdictTables(
+    const std::function<std::optional<nlohmann::json>(
+        const std::string& payload)>& ask,
+    std::vector<std::string>* missed, nlohmann::json* answers)
+    -> nlohmann::json;
+
+/// The zone of `document` whose `zone <name> = [...]` lists `iface` (or
+/// the VLAN's parent of `iface.N` when only that is listed), or empty.
+auto ZoneOfInterface(std::string_view document, const std::string& iface)
+    -> std::string;
+
+/// The interface `ip -j route get <address>` names (`dev`), or empty;
+/// `local` when the address is this box's own.
+auto RouteDevice(std::string_view ip_json) -> std::string;
 
 /// `fwl interpret`'s line (`drop (zone wan, rule 3 at line 12: drop)`)
 /// against the policy text it ran on: `{ok, action (allow or drop, or

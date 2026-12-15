@@ -94,4 +94,58 @@
     </section>
 {% endif %}
   </div>
+{% if exists("ask") %}
+  <div class="c-row">
+    <section class="c-panel" id="names-ask" aria-label="What decides a connection">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg><span>What decides a connection</span>
+        <button type="button" class="c-info" popovertarget="names-ask-about" aria-label="About this question" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="names-ask-about" popover>The loaded policy's own interpreter is run on a connection's first packet, with the tables, and what each client resolved, as fd holds them now; nothing is sent. Give the name the client would send (the server name of a TLS connection, the Host of an HTTP request) to see which rule f-l7 decides it by; without one, the rules its name decides between. Leave the zone out and the box finds the one it reaches the source by. The same from the CLI: <span class="c-inline-code">einheit-f show verdict --from 192.168.1.20 --to 203.0.113.9:443/tcp --sni www.example.org</span></span>
+      </div>
+      <div class="c-panel-body c-pad">
+        <form class="c-form" id="names-ask-form" method="get" action="/policy/names#names-ask" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld"><span>From</span>
+              <input name="from" data-w="ip" value="{{ ask.from }}" placeholder="192.168.1.20" spellcheck="false"></label>
+            <label class="c-fld"><span>To<small class="c-fld-q">address:port</small></span>
+              <input name="to" value="{{ ask.to }}" placeholder="203.0.113.9:443" spellcheck="false"></label>
+            <label class="c-fld"><span>Protocol</span>
+              <select name="proto"><option value="tcp"{% if ask.proto == "tcp" %} selected{% endif %}>tcp</option><option value="udp"{% if ask.proto == "udp" %} selected{% endif %}>udp (QUIC)</option></select></label>
+            <label class="c-fld"><span>Name</span>
+              <select name="kind"><option value="sni"{% if ask.kind != "host" and ask.kind != "none" %} selected{% endif %}>TLS server name</option><option value="host"{% if ask.kind == "host" %} selected{% endif %}>HTTP host</option><option value="none"{% if ask.kind == "none" %} selected{% endif %}>none given</option></select></label>
+            <label class="c-fld"><span>The name</span>
+              <input name="ask_name" value="{{ ask.name }}" placeholder="www.example.org" autocapitalize="none" spellcheck="false"></label>
+            <label class="c-fld"><span>Zone<small class="c-fld-q">optional</small></span>
+              <input name="zone" value="{{ ask.zone }}" placeholder="found by the route" spellcheck="false"></label>
+          </div>
+          <div><button type="submit" class="c-btn c-btn-solid" id="names-ask-go"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg>Ask</button></div>
+        </form>
+{% if ask.asked %}
+{% if existsIn(ask, "error") %}
+        <div class="c-form-error" id="names-ask-error" role="alert">{{ ask.error }}</div>
+{% else %}
+        <div id="names-ask-answer" data-state="{{ ask.answer.tone }}">
+          <dl class="c-kvs c-kvs-wide">
+            <div class="c-kv"><dt>Packet</dt><dd class="c-mono">{{ ask.answer.packet }}, arriving in zone {{ ask.answer.zone }}{% if ask.answer.found_by != "" %} ({{ ask.answer.found_by }}){% endif %}</dd></div>
+            <div class="c-kv"><dt>Verdict</dt><dd><span class="c-word" data-state="{{ ask.answer.tone }}">{{ ask.answer.action }}</span></dd></div>
+            <div class="c-kv"><dt>Decided by</dt><dd><code data-fwl>{{ ask.answer.decided }}</code>{% if ask.answer.where != "" %} <span class="c-sub">{{ ask.answer.where }}</span>{% endif %}</dd></div>
+          </dl>
+{% if length(ask.answer.l7) > 0 %}
+          <div class="c-names-l7" id="names-ask-l7">
+{% for l in ask.answer.l7 %}{% if l.item %}
+            <p class="c-mono c-sub">{{ l.text }}</p>
+{% else %}
+            <p>{{ l.text }}</p>
+{% endif %}{% endfor %}
+          </div>
+{% endif %}
+{% for n in ask.answer.notes %}
+          <p class="c-hint">{{ n }}</p>
+{% endfor %}
+        </div>
+{% endif %}
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% endif %}
 </div>

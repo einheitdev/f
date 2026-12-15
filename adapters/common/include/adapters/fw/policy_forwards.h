@@ -54,6 +54,11 @@ struct Forward {
   bool whole = false;
   /// Why it is not, in words for the row.
   std::string problem;
+  /// The public address its hairpin is reached by from the target's
+  /// own segment (`AddForward`'s, in the inside zone's block), or
+  /// empty; `hairpin_source` the box's address the server sees then.
+  std::string hairpin;
+  std::string hairpin_source;
 };
 
 /// Every `dnat` of every `@xdp` block of `document`, in policy order.
@@ -67,10 +72,16 @@ struct ForwardAsk {
   /// port as they were. Empty and 0 for a new one.
   std::string was_proto;
   int was_port = 0;
+  /// Reach it from the target's own segment by the public address too
+  /// (`hairpin`), and that address when it is not the box's own on the
+  /// zone (`hairpin_public`). The caller fills the spec's addresses.
+  bool hairpin = false;
+  std::string hairpin_public;
 };
 
 /// Read a forward form: `{"zone", "proto", "port", "target",
-/// "target_port", "from", "was_proto", "was_port"}`.
+/// "target_port", "from", "was_proto", "was_port", "hairpin",
+/// "hairpin_public"}`.
 ///
 /// Refused in plain words when a field is not what it has to be. A
 /// port is one number from 1 to 65535: a range (`8000-8010`) is

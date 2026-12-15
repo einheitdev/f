@@ -710,6 +710,26 @@ class ConntrackTable:
       self._fwd[key] |= CT_UNREPLIED
     return True
 
+  def egress_track(self, packet: dict[str, Any]) -> None:
+    """What the bundle's egress tracker does with a packet this box's
+    own stack sends (FWL_V04_SPEC.md § 6.9): an IPv4 flow whose entry
+    exists either way round is kept (a reverse hit is that flow's
+    reply, no longer `unreplied`); one with none is made, `tracked`
+    alone. Written from the specification, not from the program."""
+    if packet.get("ether_type") == 0x86DD:
+      return
+    key = _ct_key(packet)
+    if key is None:
+      return
+    proto, src, dst, sport, dport = key
+    if key in self._fwd:
+      return
+    rev = (proto, dst, src, dport, sport)
+    if rev in self._fwd:
+      self._fwd[rev] &= ~CT_UNREPLIED
+      return
+    self._fwd[key] = CT_TRACKED
+
   def anchor(self, packet: dict[str, Any]) -> None:
     """Track a flow the XDP NAT translated (`fwl_snat_egress`,
     `fwl_dnat_ingress`): `packet` is the translated packet, always one
@@ -3902,6 +3922,61 @@ def _observe_dns(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
   for ans in resp.answers:
     learned.learn(ans.family, ans.addr, found.value,
                   dns_model.clamp_ttl(ans.ttl, ttl_min, ttl_max), client)
+
+
+def _bundle_reads_conntrack(program: ast.Program) -> bool:
+  """True when some block of the unit, or a helper, reads conntrack."""
+  for zp in program.programs:
+    if any(_condition_uses_conntrack(r.condition) for r in zp.rules):
+      return True
+    if zp.function is not None and _stmts_use_conntrack(zp.function.body):
+      return True
+  return any(_stmts_use_conntrack(h.body) for h in program.helpers)
+
+
+def box_egress(program: ast.Program, packet: dict[str, Any],
+               conntrack: "ConntrackTable",
+               table_data: dict[str, Any]) -> None:
+  """A packet this box's own stack sends out of an interface the
+  bundle's XDP is on, as the bundle's egress tracker meets it.
+
+  An answer of the box's own resolver (FWL_V04_SPEC.md § DNS-observed
+  tables, "This box's own resolver") is learned into every table that
+  says `box_resolver = true`, for the client it is sent to: the
+  frame's destination, as it leaves (nothing translates it). Then,
+  when the unit reads conntrack, the flow is tracked
+  (`ConntrackTable.egress_track`). The tracker passes every packet.
+  """
+  refs = ()
+  for zp in program.programs:
+    if zp.box_dns:
+      refs = zp.box_dns
+      break
+  frame = packet.get("_frame")
+  resp = dns_model.parse(bytes(frame)) if refs and frame else None
+  if resp is not None:
+    family = dns_model.frame_family(frame)
+    value = packet.get("dst_ip" if family == 4 else "dst_ip6")
+    if value is not None:
+      client = ((4, _ipv4_to_int(value)) if family == 4
+                else (6, _ipv6_to_int(value)))
+      ctx = _Ctx(geoip_data={}, table_data=table_data)
+      for ref in refs:
+        found = table_entries.lookup(
+          ast.TABLE_FQDN_KIND, _resolve_table(ref.names, ctx), resp.name)
+        if found is None:
+          continue
+        learned = table_data.get(ref.resolved)
+        if not isinstance(learned, DnsLearned):
+          learned = DnsLearned()
+          table_data[ref.resolved] = learned
+        ttl_min, ttl_max = ref.ttl
+        for ans in resp.answers:
+          learned.learn(ans.family, ans.addr, found.value,
+                        dns_model.clamp_ttl(ans.ttl, ttl_min, ttl_max),
+                        client)
+  if _bundle_reads_conntrack(program):
+    conntrack.egress_track(packet)
 
 
 def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:

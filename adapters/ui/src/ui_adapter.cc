@@ -99,6 +99,7 @@
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/metrics_view.h"
 #include "adapters/fw/names_page.h"
+#include "adapters/fw/policy_verdict.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/terminal_sessions.h"
@@ -4084,7 +4085,94 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       flows.error = r.error;
       flows.body = r.body;
     }
-    return NamesView(status, flows, who.role == "admin", pattern);
+    auto data = NamesView(status, flows, who.role == "admin", pattern);
+    data["ask"] = NamesAsk(req);
+    return data;
+  }
+
+  /// "What decides this connection" on the Names page, as `show
+  /// verdict` answers it on the CLI: the loaded policy's interpreter
+  /// with the tables (and what clients resolved) as fd holds them now,
+  /// the zone found by the route to the source when none is named.
+  /// `{asked: false}` until the form is sent; then the form's values,
+  /// and `answer` (NamesAnswer) or `error`.
+  auto NamesAsk(const crow::request& req) -> json {
+    json form = json::object();
+    for (const char* key : {"from", "to", "proto", "kind", "zone"}) {
+      form[key] = Param(req, key);
+    }
+    // `name` is the connections' filter on this page.
+    form["name"] = Param(req, "ask_name");
+    json out = form;
+    out["asked"] = !form.value("from", std::string()).empty() ||
+                   !form.value("to", std::string()).empty();
+    if (!out["asked"].get<bool>()) return out;
+    auto query = ParseVerdictWords(NamesAskWords(form));
+    if (!query) {
+      out["error"] = query.error();
+      return out;
+    }
+    const auto live = changes_.Live();
+    std::string found_by;
+    if (query->zone.empty()) {
+      const auto r = changes_.RunTool({"ip", "-j", "route", "get",
+                                       query->src});
+      const auto dev = r.rc == 0 ? RouteDevice(r.out) : std::string();
+      if (dev == "local") {
+        out["error"] = query->src + " is this box's own address: what the "
+                       "box sends meets no zone's rules";
+        return out;
+      }
+      query->zone = dev.empty() ? std::string() : ZoneOfInterface(live, dev);
+      if (query->zone.empty()) {
+        out["error"] = dev.empty()
+            ? std::format("this box has no route to {}, so the zone it "
+                          "would arrive in is not known: name the zone",
+                          query->src)
+            : std::format("this box reaches {} by {}, which no zone of "
+                          "the policy lists: name the zone",
+                          query->src, dev);
+        return out;
+      }
+      found_by = std::format("this box reaches {} by {}", query->src, dev);
+    }
+    std::vector<std::string> missed;
+    json answers = json::object();
+    bool fd_up = false;
+    const auto tables = LiveVerdictTables(
+        [this, &fd_up](const std::string& payload) -> std::optional<json> {
+          const auto r = AskDaemon(cfg_.fd_socket, f::Cmd::kTableList,
+                                   payload);
+          if (!r.ok) return std::nullopt;
+          fd_up = true;
+          return r.body;
+        },
+        &missed, &answers);
+    const auto ran = changes_.InterpretLive(
+        VerdictCase(*query, tables, answers), VerdictNameArgs(*query));
+    auto verdict = ParseVerdict(ran.result.out, ran.text, ran.segments);
+    if (ran.result.rc != 0 || !verdict.value("ok", false)) {
+      out["error"] = "the policy's interpreter gave no verdict: " +
+                     (ran.result.out.empty() ? std::string("(no output)")
+                                             : ran.result.out);
+      return out;
+    }
+    verdict["zone"] = query->zone;
+    if (!found_by.empty()) verdict["zone_found_by"] = found_by;
+    verdict["packet"] = std::format(
+        "{} {}{} -> {}{}", query->proto, query->src,
+        query->src_port ? ":" + std::to_string(query->src_port) : "",
+        query->dst,
+        query->dst_port ? ":" + std::to_string(query->dst_port) : "");
+    verdict["tables"] = fd_up ? "live" : "empty";
+    if (!answers.empty()) {
+      std::size_t held = 0;
+      for (const auto& [name, rows] : answers.items()) held += rows.size();
+      verdict["dns_answers"] = held;
+    }
+    if (!verdict.contains("file")) verdict["file"] = "the loaded policy";
+    out["answer"] = NamesAnswer(verdict);
+    return out;
   }
 
   auto RulesData(const crow::request& req) -> json {
@@ -4092,8 +4180,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto text = changes_.Text(who.user);
     auto data = PolicyCommon(req);
     auto view = BuilderView(text);
-    // The proxies "hand to proxy" picks from, before any early return.
+    // The proxies "hand to proxy" picks from, and the panel that
+    // declares them, before any early return.
     data["upstreams"] = view.value("upstreams", json::array());
+    data["upstream_decls"] = view.value("upstream_decls", json::array());
     const auto counters = console_.CounterValues();
     // A policy directory: each row's line in its zone's file.
     std::optional<::f::policy::Assembled> assembled;
@@ -4307,6 +4397,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       // drop_events or stats into the zone's declaration: a change
       // like any other, through the candidate and the pipeline.
       edit = ObserveZone(text, zone, Field(body, "what"));
+    } else if (op == "upstream_set" || op == "upstream_remove") {
+      // A proxy "hand to proxy" names, declared, changed or deleted as
+      // `set upstream` and `no upstream` do it.
+      edit = UpstreamFromForm(text, body);
     }
     if (!edit) return Failed(edit.error());
     const auto saved = changes_.Save(who, edit->document, edit->summary);
@@ -4427,6 +4521,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       const auto inside = ZoneHolding(*cfg, ask->spec.target_ip);
       if (!inside) return Failed(inside.error());
       ask->spec.inside_zone = *inside;
+      // Reached from the target's own segment too: the addresses are
+      // the system configuration's, as for `set forward ... hairpin`.
+      if (ask->hairpin) {
+        const auto both = HairpinAddresses(*cfg, ask->zone, *inside,
+                                           ask->hairpin_public);
+        if (!both) return Failed(both.error());
+        std::tie(ask->spec.hairpin_public, ask->spec.hairpin_source) = *both;
+      }
       edit = SetForward(text, *ask);
     } else if (op == "remove") {
       const auto proto = Field(body, "proto");

@@ -108,6 +108,24 @@ redirect to lan if pkt.dst_ip in [198.51.100.9/32, 10.10.0.0/24]
 
 Put these above the block's `masquerade`. The reply is translated back through both, so the client sees it come from `198.51.100.9:80`; the rig sees `10.10.0.1`. [6. NAT](../fwl/06-nat.md#reaching-a-forward-from-inside-by-the-public-address) explains it.
 
+`set forward` writes that for you with `hairpin`:
+
+```
+$ einheit-f set forward wan tcp 80 10.10.0.20:8080 hairpin 198.51.100.9
+```
+
+adds, beside the forward, at the top of the LAN's block:
+
+```
+# tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 (hairpin)
+dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+redirect to lan if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 80
+redirect to lan if pkt.proto == tcp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == 10.10.0.1
+```
+
+The public address is the box's own on `wan` when that is static, so `hairpin` alone is enough there; with a DHCP uplink name it. The source is the box's own address on the LAN, from the system configuration. The last rule sends the server's answer back into the LAN (a rule reads it as it arrived, from the server to the box) and nothing else, so the box's own services on `10.10.0.1` stay reachable. `no forward wan tcp 80` takes the hairpin with the forward. In the console it is *Also from inside* in the forward's sheet. The hairpin goes into the target zone's block, which has to be in the same file as the forward's; in a policy directory with the two blocks in two files, write it there with `insert rule`.
+
 ## Check it
 
 ```

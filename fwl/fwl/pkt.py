@@ -90,6 +90,12 @@ class PktCase:
   path: Path
   geoip_data: dict[str, list[str]] = None  # type: ignore[assignment]
   table_data: dict[str, list[str]] = None  # type: ignore[assignment]
+  # The answers a `kind = dns` table holds before the first packet
+  # (`state.dns`), by table: (client, family, address, class), the
+  # client (family, address) for a client-keyed table and None for an
+  # endpoint-keyed one. Each lasts through the case. What `show
+  # verdict` hands the interpreter of a live box's learned answers.
+  dns_seed: dict = None  # type: ignore[assignment]
   # v0.4 conntrack. `conntrack_seed` holds pre-existing forward
   # 5-tuple keys (proto str, src u32, dst u32, sport, dport) from the
   # `state.conntrack` block — both oracles start with these entries
@@ -202,6 +208,12 @@ class PktStep:
   # of one, the response into the other, the client's next connection
   # out again. None is the case's zone.
   zone: str | None = None
+  # True for a packet this box's own stack sends out of the step's zone
+  # (`zone`, or the case's): it meets the bundle's egress tracker
+  # (FWL_V04_SPEC.md § 6.9), loaded onto the first object's
+  # bundle-wide maps, not a block of the policy -- an answer of the
+  # box's own resolver to a client, say. Its `bpf_action` is `allow`.
+  from_box: bool = False
   # The addresses `fd` recorded for the endpoint this step's packet
   # meets the program on, which a @tc_ingress source check holds the
   # frame's source to: with `endpoint_ident`, a step can be another
@@ -1875,7 +1887,8 @@ VERDICT_KEYS = frozenset({"pass", "drop", "redirect", "other"})
 FLOW_STAT_KEYS = frozenset({"recorded", "suppressed", "lost", "unsampled"})
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
-_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services"})
+_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services",
+                         "dns"})
 _OUTPUT_PACKET_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port",
   # RFC 5508: an ICMP error is translated in TWO places at once, and
@@ -1911,7 +1924,8 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance", "hook", "zone", "endpoint_addrs", "cpu",
+  "endpoint_ident", "advance", "hook", "zone", "from_box",
+  "endpoint_addrs", "cpu",
   # Layer 7: f-l7's heartbeat as this step's packet meets it, `fresh`
   # (the default) or `stale` (f-l7 gone).
   "l7_heartbeat",
@@ -2330,6 +2344,48 @@ def _parse_table_ops(raw: Any, where: str) -> dict[str, list[str]]:
   return out
 
 
+def _dns_seed_address(text: str, where: str) -> tuple[int, int]:
+  """(family, address as an int) of one address of a DNS seed."""
+  try:
+    a = ipaddress.ip_address(text.strip())
+  except ValueError as exc:
+    raise ValueError(f"{where}: '{text}' is not an address") from exc
+  return (a.version, int(a))
+
+
+def parse_dns_seed(raw: Any) -> dict:
+  """`state.dns`: `{<table>: ["<client> <address>=<class>", ...]}`
+  for a client-keyed table, `"<address>=<class>"` for one keyed by the
+  endpoint, as `einheit-f show table` lists them. {} when absent."""
+  if raw is None:
+    return {}
+  if not isinstance(raw, dict):
+    raise ValueError("state.dns must map a table's name to its answers")
+  out: dict[str, list] = {}
+  for name, entries in raw.items():
+    where = f"state.dns[{name}]"
+    if not isinstance(entries, list):
+      raise ValueError(f"{where} must be a list of answers")
+    rows = []
+    for text in entries:
+      text = str(text)
+      head, eq, cls = text.rpartition("=")
+      if not eq or not cls.strip().isdigit() or int(cls) == 0:
+        raise ValueError(
+          f"{where}: '{text}' is not <client> <address>=<class>, the "
+          f"class a number above 0")
+      words = head.split()
+      if len(words) not in (1, 2):
+        raise ValueError(
+          f"{where}: '{text}' is not <client> <address>=<class>")
+      client = (_dns_seed_address(words[0], where) if len(words) == 2
+                else None)
+      family, addr = _dns_seed_address(words[-1], where)
+      rows.append((client, family, addr, int(cls)))
+    out[str(name)] = rows
+  return out
+
+
 def _parse_table_data(doc: dict) -> dict[str, list[str]]:
   """Parse + validate the `table_data` block (TABLES.md)."""
   raw = doc.get("table_data") or {}
@@ -2428,6 +2484,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
       hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
       zone=_parse_step_zone(doc, raw.get("zone"), f"sequence[{i}].zone"),
+      from_box=_parse_step_from_box(doc, raw, f"sequence[{i}]"),
       endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
                                        f"sequence[{i}].endpoint_addrs"),
       cpu=_parse_step_cpu(raw.get("cpu"), f"sequence[{i}].cpu"),
@@ -2457,6 +2514,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     path=path,
     geoip_data=_parse_geoip_data(doc),
     table_data=_parse_table_data(doc),
+    dns_seed=parse_dns_seed((doc.get("state") or {}).get("dns")),
     conntrack_seed=_parse_conntrack_seed(
       (doc.get("state") or {}).get("conntrack")
     ),
@@ -2597,6 +2655,38 @@ def _check_flow_expectations(doc: dict, expected: dict, where: str) -> None:
     raise ValueError(
       f"{where}.flow_stats is a mapping of recorded, suppressed, lost, "
       f"unsampled")
+
+
+# What a step the box sends may assert: the tracker's verdict, which
+# is always TC_ACT_OK, and conntrack as it leaves it.
+_FROM_BOX_EXPECTED = frozenset({"bpf_action", "conntrack"})
+
+
+def _parse_step_from_box(doc: dict, raw: dict, where: str) -> bool:
+  """A step's `from_box`: a packet this box's own stack sends, in an
+  xdp case that names its own `ingress_zone`; False when absent."""
+  value = raw.get("from_box")
+  if value is None:
+    return False
+  if not isinstance(value, bool):
+    raise ValueError(f"{where}.from_box: true or false, not {value!r}")
+  if not value:
+    return False
+  if _parse_hook(doc) != "xdp" or not doc.get("ingress_zone"):
+    raise ValueError(f"{where}.from_box: a step the box sends is in an "
+                     f"xdp case that names its own ingress_zone")
+  if raw.get("hook") is not None:
+    raise ValueError(f"{where}.from_box: such a step meets the egress "
+                     f"tracker, not a hook")
+  extra = set(raw.get("expected") or {}) - _FROM_BOX_EXPECTED
+  if extra:
+    raise ValueError(f"{where}.expected: a step the box sends asserts "
+                     f"only {sorted(_FROM_BOX_EXPECTED)}, not "
+                     f"{sorted(extra)}")
+  if (raw.get("expected") or {}).get("bpf_action", "allow") != "allow":
+    raise ValueError(f"{where}.expected.bpf_action: the egress tracker "
+                     f"passes every packet (allow)")
+  return True
 
 
 def _parse_step_zone(doc: dict, raw, where: str) -> str | None:
@@ -2913,6 +3003,7 @@ def load(path: Path, source_fw: str | None = None) -> PktCase:
     path=path,
     geoip_data=geoip_data,
     table_data=table_data,
+    dns_seed=parse_dns_seed((doc.get("state") or {}).get("dns")),
     conntrack_seed=conntrack_seed,
     conntrack_seed_states=_parse_conntrack_seed_states(
       (doc.get("state") or {}).get("conntrack")

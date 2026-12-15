@@ -219,6 +219,56 @@ def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
     if ref.kind == ast.TABLE_DNS_KIND and ref.resolved in decls}))
 
 
+# How long a seeded answer lasts (`state.dns`): through any sequence.
+_DNS_SEED_TTL_S = 10 ** 9
+
+
+def _seed_dns_tables(case: pkt.PktCase, tables: dict) -> dict:
+  """`tables` with each `state.dns` table held as the interpreter holds
+  a learned one, its answers live for the whole case."""
+  for name, rows in (case.dns_seed or {}).items():
+    learned = interpreter.DnsLearned()
+    for client, family, addr, cls in rows:
+      learned.learn(family, addr, cls, _DNS_SEED_TTL_S, client)
+    tables[name] = learned
+  return tables
+
+
+def _build_dns_seed_map_init(program: ast.Program,
+                             case: pkt.PktCase) -> dict:
+  """`state.dns` as the learned maps' entries, in the layouts the
+  datapath reads (`fwl_dnc_key`, `fwl_dns_key`), expiring never. An
+  endpoint-keyed answer is under the test run's ifindex."""
+  if not case.dns_seed:
+    return {}
+  decls = {d.name: d for d in getattr(program, "tables", ())}
+  names = emitter.MapNames()
+  out: dict[str, dict[bytes, bytes]] = {}
+  value_of = struct.Struct("=QII")
+  for name, rows in case.dns_seed.items():
+    decl = decls.get(name)
+    if decl is None or decl.kind != ast.TABLE_DNS_KIND:
+      continue
+    entries = {}
+    for client, family, addr, cls in rows:
+      addr16 = (addr.to_bytes(4, "big") if family == 4
+                else addr.to_bytes(16, "big")).ljust(16, b"\0")
+      if decl.dns_key == ast.DNS_KEY_CLIENT:
+        if client is None:
+          continue
+        cfam, caddr = client
+        c16 = (caddr.to_bytes(4, "big") if cfam == 4
+               else caddr.to_bytes(16, "big")).ljust(16, b"\0")
+        key = struct.pack("=I", cfam) + c16 + struct.pack("=I", family) + (
+          addr16)
+      else:
+        key = struct.pack("=II", bpf_runner.TC_TEST_IFINDEX, family) + addr16
+      entries[key] = value_of.pack(1 << 62, cls, 0)
+    if entries:
+      out[names.learned_map(decl)] = entries
+  return out
+
+
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
   """The interpreter's Services maps in the form `_check_services`
   compares."""
@@ -751,12 +801,15 @@ def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
   if nat_state is None and (masq is not None
                             or "nat_mappings" in case.expected):
     nat_state = interpreter.NatState()
+  table_data = case.table_data or None
+  if case.dns_seed:
+    table_data = _seed_dns_tables(case, dict(case.table_data or {}))
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
     conntrack=_seed_table(case),
     nat=nat_state,
-    table_data=(case.table_data or None),
+    table_data=table_data,
     endpoint_ident=case.endpoint_ident,
     endpoint_addrs=case.endpoint_addrs,
     services=svc_state,
@@ -1046,6 +1099,7 @@ def _bpf_oracle(
     case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(program, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   map_init.update(_source_addr_map_init(c_source, program, case))
   map_init.update(_service_lb_init(program, case.table_data or {}))
@@ -1352,6 +1406,7 @@ def _bpf_map_init(program, case, c_source):
     case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(program, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   if case.endpoints:
     map_init.update(_endpoint_addr_map_init(
@@ -1447,7 +1502,36 @@ def _station(case: pkt.PktCase, step) -> tuple:
   own for `step` None or a step that names neither."""
   if step is None:
     return (case.ingress_zone, case.hook)
+  if step.from_box:
+    return (step.zone or case.ingress_zone, BOX_HOOK)
   return (step.zone or case.ingress_zone, step.hook or case.hook)
+
+
+# The station of a step the box itself sends (`PktStep.from_box`): the
+# bundle's egress tracker on the zone's interfaces, not a block.
+BOX_HOOK = "box"
+
+
+def _station_program(full, station: tuple):
+  """The block a station is, for its tables: a step the box sends is
+  read as its zone's @xdp block, whose object declares every map the
+  egress tracker shares."""
+  zone, hook = station
+  return _zone_program(full, zone, ast.HOOK_XDP if hook == BOX_HOOK
+                       else hook)
+
+
+def _station_source(full, station: tuple, force_nat: bool) -> str:
+  """The C of the object a station's packet meets: a block's, or the
+  bundle's egress tracker for a step the box sends, unpinned as the
+  oracles load every object."""
+  if station[1] == BOX_HOOK:
+    return emitter.emit_egress_tracker(
+      l7=emitter.bundle_holds_l7(full),
+      box_dns=analyzer.box_dns_refs(full),
+      decls=emitter.table_decls_by_name(full),
+      ct=emitter.bundle_reads_conntrack(full), pinned=False)
+  return emitter.emit(_zone_program(full, *station), force_nat=force_nat)
 
 
 def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
@@ -1471,6 +1555,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # with every piece of state carried over.
   programs = {_station(case, None): program}
   for step in case.sequence:
+    if step.from_box:
+      continue
     if _station(case, step) not in programs:
       programs[_station(case, step)] = _zone_program(
         full, *_station(case, step))
@@ -1491,7 +1577,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # running box between two packets.
   # Every block's tables: a step may write one only the zone's other
   # block reads.
-  tables = _canonical_tables(full, case.table_data or {})
+  tables = _seed_dns_tables(
+    case, _canonical_tables(full, case.table_data or {}))
   # The endpoint's identity, carried across steps and changed by a
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
@@ -1527,6 +1614,20 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       endpoint_ident = step.endpoint_ident
     if step.endpoint_addrs is not None:
       endpoint_addrs = step.endpoint_addrs
+    if step.from_box:
+      # The egress tracker passes every packet; what it learns and
+      # tracks is what the next steps read.
+      interpreter.box_egress(full, step.packet.fields, ct, tables)
+      if want != interpreter.XdpAction.PASS:
+        return OracleResult(
+          "interpreter", "fail",
+          f"step {i} ({step.name}): expected {_word(want)}, got pass")
+      ct_diff = _check_conntrack(step.expected, ct.entries(),
+                                 "interpreter")
+      if ct_diff:
+        return OracleResult(
+          "interpreter", "fail", f"step {i} ({step.name}): {ct_diff}")
+      continue
     res = interpreter.evaluate_full(
       programs[_station(case, step)], step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
@@ -1687,8 +1788,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   first = _station(case, None)
   hooks = [first] + sorted({_station(case, s) for s in case.sequence}
                            - {first})
-  others = [emitter.emit(_zone_program(full, *h), force_nat=force_nat)
-            for h in hooks[1:]]
+  others = [_station_source(full, h, force_nat) for h in hooks[1:]]
   step_objects = [hooks.index(_station(case, s)) for s in case.sequence]
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
@@ -1700,7 +1800,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # is seeded where it is, as `fd` fills every map of the bundle.
   for h in hooks:
     for name, entries in _build_table_map_init(
-      _zone_program(full, *h), case.table_data or {}
+      _station_program(full, h), case.table_data or {}
     ).items():
       map_init.setdefault(name, {}).update(entries)
   map_init.update(_build_conntrack_map_init(
@@ -1712,6 +1812,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # than the compiler.
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_build_dns_seed_map_init(full, case))
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   endpoints = _case_endpoints(program, case) if case.endpoints else ()
   map_init.update(_endpoint_addr_map_init(c_source, endpoints, case.sender))
@@ -1731,7 +1832,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   }
   emitted_zone = program.hook.interface
   step_ops = [_merged_table_map_ops(
-    [_zone_program(full, *h) for h in hooks], step)
+    [_station_program(full, h) for h in hooks], step)
     for step in case.sequence]
   # A step's endpoint relabel rides with its table writes: both are
   # `fd` changing a map between two packets on the same loaded object.

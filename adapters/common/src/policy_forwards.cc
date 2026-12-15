@@ -156,7 +156,46 @@ auto ReadForwards(std::string_view document) -> std::vector<Forward> {
       out.push_back(std::move(f));
     }
   }
-  return out;
+  // A hairpin (`AddForward`'s) is part of the forward it reaches, not
+  // a forward of its own: its dnat, in the inside zone, carries the
+  // forward's protocol, port and target with the public address.
+  static const std::regex kHairpin(
+      R"(^pkt\.proto == (tcp|udp) and pkt\.dst_ip == (\d+\.\d+\.\d+\.\d+))"
+      R"( and pkt\.dst_port == (\d+)$)");
+  static const std::regex kSnat(R"(^snat to (\S+) if (.*)$)");
+  std::set<std::size_t> folded;
+  for (auto& f : out) {
+    if (!f.whole) continue;
+    for (std::size_t k = 0; k < out.size(); ++k) {
+      auto& h = out[k];
+      if (h.whole || h.zone != f.inside_zone ||
+          h.target_ip != f.target_ip || h.target_port != f.target_port) {
+        continue;
+      }
+      const auto at = h.text.find(" if ");
+      std::smatch m;
+      const auto guard =
+          at == std::string::npos ? std::string() : h.text.substr(at + 4);
+      if (!std::regex_match(guard, m, kHairpin) || m[1] != f.proto ||
+          m[3] != std::to_string(f.port)) {
+        continue;
+      }
+      f.hairpin = m[2];
+      const auto read = policy::ReadPolicy(document);
+      for (const auto* s : read.InZone(h.zone)) {
+        std::smatch sn;
+        if (std::regex_match(s->text, sn, kSnat) && sn[2] == guard) {
+          f.hairpin_source = sn[1];
+        }
+      }
+      folded.insert(k);
+    }
+  }
+  std::vector<Forward> kept;
+  for (std::size_t k = 0; k < out.size(); ++k) {
+    if (!folded.contains(k)) kept.push_back(std::move(out[k]));
+  }
+  return kept;
 }
 
 auto ForwardFromForm(const json& form)
@@ -206,6 +245,19 @@ auto ForwardFromForm(const json& form)
         "'{}' is not an IPv4 address or prefix (203.0.113.0/24)",
         ask.spec.from));
   }
+  const auto hairpin = form.find("hairpin");
+  ask.hairpin = hairpin != form.end() &&
+                ((hairpin->is_boolean() && hairpin->get<bool>()) ||
+                 (hairpin->is_string() &&
+                  (hairpin->get<std::string>() == "on" ||
+                   hairpin->get<std::string>() == "true")));
+  ask.hairpin_public = Field(form, "hairpin_public");
+  if (!ask.hairpin_public.empty() && !IsIpv4(ask.hairpin_public)) {
+    return std::unexpected(std::format(
+        "'{}' is not an IPv4 address: the forward is reached from inside "
+        "by its public IPv4 address",
+        ask.hairpin_public));
+  }
   ask.was_proto = Field(form, "was_proto");
   const auto was_port = Field(form, "was_port");
   if (!ask.was_proto.empty() || !was_port.empty()) {
@@ -245,7 +297,8 @@ auto SetForward(std::string_view document, const ForwardAsk& ask)
           f.port == ask.spec.port && f.target_ip == ask.spec.target_ip &&
           f.target_port == ask.spec.target_port &&
           f.inside_zone == ask.spec.inside_zone &&
-          f.from == ask.spec.from) {
+          f.from == ask.spec.from &&
+          f.hairpin == ask.spec.hairpin_public) {
         return std::unexpected(std::format(
             "nothing to change: {} already forwards {}", ask.zone,
             Describe(ask.spec)));
@@ -292,7 +345,8 @@ auto ForwardsView(std::string_view candidate, std::string_view loaded)
       state = "new";
     } else if (old->second->text != f.text ||
                old->second->inside_zone != f.inside_zone ||
-               old->second->whole != f.whole) {
+               old->second->whole != f.whole ||
+               old->second->hairpin != f.hairpin) {
       state = "changed";
     }
     const json form = {{"zone", f.zone},
@@ -302,7 +356,9 @@ auto ForwardsView(std::string_view candidate, std::string_view loaded)
                        {"target_port", f.target_port},
                        {"from", f.from},
                        {"was_proto", f.proto},
-                       {"was_port", f.port}};
+                       {"was_port", f.port},
+                       {"hairpin", !f.hairpin.empty()},
+                       {"hairpin_public", f.hairpin}};
     by_zone[f.zone].push_back(
         {{"proto", f.proto},
          {"port", f.port},
@@ -313,6 +369,14 @@ auto ForwardsView(std::string_view candidate, std::string_view loaded)
          {"from_text", f.from.empty() ? std::string("anyone") : f.from},
          {"whole", f.whole},
          {"problem", f.problem},
+         {"hairpin", f.hairpin},
+         {"hairpin_text",
+          f.hairpin.empty()
+              ? std::string()
+              : std::format("{} reaches it by {} too (the server sees {})",
+                            f.inside_zone, f.hairpin,
+                            f.hairpin_source.empty() ? std::string("?")
+                                                     : f.hairpin_source)},
          {"state", state},
          {"line", f.line},
          {"text", f.text},

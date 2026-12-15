@@ -101,6 +101,15 @@ struct PolicyTools {
   std::string file_name = "policy.fw";
 };
 
+/// `fwl interpret` on a copy of `files` (one file, or a policy
+/// directory when `directory`) and the `.pkt` case `case_text`, with
+/// `args` after them (`--sni <name>`): its exit status and what it
+/// printed. The copies are gone when it returns.
+auto InterpretPolicy(const PolicyTools& tools,
+                     const ::f::policy::PolicyFiles& files, bool directory,
+                     const std::string& case_text,
+                     const std::vector<std::string>& args) -> ToolResult;
+
 /// `fwl check` on `text`: `{ok, ran, diagnostics: [...], raw}`. Run on
 /// a copy; the live file is never what the compiler reads.
 auto CheckPolicyText(const PolicyTools& tools, const std::string& text)

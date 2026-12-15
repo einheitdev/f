@@ -1,0 +1,47 @@
+name: "the box's own AAAA answer over IPv6 decides its IPv6 client"
+# The egress tracker tracks IPv4 flows only; it learns the box's
+# answers in both families.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1"]
+
+sequence:
+  - name: "the box's AAAA answer to client A, over IPv6"
+    from_box: true
+    builder: udp6(src_ip="fd00:1::1", dst_ip="fd00:1::20", src_port=53, dst_port=40004, dns_name="www.blocked.example", dns_answers="AAAA 2001:db8:10::10 300")
+    expected: { bpf_action: allow }
+  - name: "client A is refused it"
+    builder: tcp6(src_ip="fd00:1::20", dst_ip="2001:db8:10::10", src_port=50005, dst_port=443, syn=true)
+    expected: { bpf_action: drop }
+  - name: "client B is not"
+    builder: tcp6(src_ip="fd00:1::21", dst_ip="2001:db8:10::10", src_port=50006, dst_port=443, syn=true)
+    expected: { bpf_action: allow }

@@ -64,7 +64,7 @@ $ einheit-f set rule lan proxy to web 80
 $ einheit-f set rule lan proxy to tls 443 tls.sni ends_with .corp.example
 ```
 
-The console's rule form has *hand to proxy*, the upstream picked from the ones the policy declares. `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:80 host www.example.com` says which proxy a connection would be handed to, and by which rule.
+In the console, Policy › Rules has *Proxies* under the rules: *Declare a proxy* does what `set upstream` does, and the rule form's *hand to proxy* picks the upstream from the ones the policy declares. `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:80 host www.example.com` says which proxy a connection would be handed to, and by which rule.
 
 `fwl check` says which ports end in f-l7 and which are held as before:
 

@@ -1,0 +1,44 @@
+name: "a unit that reads no conntrack gets a tracker that learns the box's answers and tracks nothing"
+# The tracker exists for a unit that reads conntrack or learns the box's
+# answers; this one does only the second, so it makes no entry.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  drop if ident(pkt.dst_ip, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1"]
+
+sequence:
+  - name: "the box answers client A"
+    from_box: true
+    builder: udp(src_ip="192.168.1.1", dst_ip="192.168.1.20", src_port=53, dst_port=40000, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { src_ip: "192.168.1.1", dst_ip: "192.168.1.20", src_port: 53, dst_port: 40000, proto: udp, state: absent }
+  - name: "client A is refused the address"
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50001, dst_port=443, syn=true)
+    expected: { bpf_action: drop }

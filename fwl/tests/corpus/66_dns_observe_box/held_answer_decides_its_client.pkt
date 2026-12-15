@@ -1,0 +1,42 @@
+name: "an answer the table holds already decides its client (state.dns)"
+# What `show verdict` hands the interpreter of a live box: the answers
+# fd lists for the table, seeded before the packet.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1"]
+state:
+  dns:
+    resolved: ["192.168.1.20 203.0.113.10=1", "fd00:1::20 2001:db8:10::10=1"]
+test_packet:
+  builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50001, dst_port=443, syn=true)
+expected:
+  bpf_action: drop

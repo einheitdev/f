@@ -190,10 +190,23 @@ struct ForwardSpec {
   std::string inside_zone;
   /// Optional source restriction, e.g. `10.1.0.0/16`.
   std::string from;
+  /// Reached from the target's own segment by the public address too
+  /// (a hairpin, FWL_V04_SPEC.md § NAT, "A port forward from its own
+  /// segment"): the address that segment's clients connect to (the
+  /// box's on `zone`), and the box's own address on the segment, which
+  /// the server then answers. Both empty: no hairpin; both or neither.
+  std::string hairpin_public;
+  std::string hairpin_source;
 
   auto Refusal() const -> std::string;
   /// The guard both halves carry.
   auto Condition() const -> std::string;
+  /// The hairpin's guard: the forward's protocol and port, to the
+  /// public address.
+  auto HairpinCondition() const -> std::string;
+  /// The guard of the server's answer to a hairpinned connection, as
+  /// it arrives: from the target to the box's address on the segment.
+  auto HairpinReplyCondition() const -> std::string;
 };
 
 /// Add a forward to `zone`'s block, at the top of its guarded region.
@@ -201,6 +214,14 @@ struct ForwardSpec {
 /// A forward is a deliberate hole through the stateful rule below it,
 /// so it goes where it can be seen, matching the shape in
 /// `docs/howto/forward-a-port.md`.
+///
+/// With `hairpin_public`, the inside zone's block gets the hairpin at
+/// the top of its guarded region, under a comment of its own: a `dnat`
+/// and an `snat` to `hairpin_source` on the hairpin's guard, a
+/// `redirect` back into the inside zone on the same guard, and one for
+/// the server's answer (`HairpinReplyCondition`), which the de-NAT pass
+/// gives the public address and the client back. Both blocks must be
+/// in `document`.
 auto AddForward(std::string_view document, const std::string& zone,
                 const ForwardSpec& spec)
     -> std::expected<EditResult, std::string>;
@@ -218,7 +239,9 @@ auto GuardStartsWith(std::string_view statement, std::string_view guard)
 /// found, it is removed and the result says which half was missing.
 /// The comment `AddForward` wrote above the pair is removed with it
 /// when it still stands there, and no more than one empty line is left
-/// where the pair stood.
+/// where the pair stood. A hairpin of the forward in its inside zone's
+/// block (`AddForward`'s, recognised by its four statements) goes with
+/// it.
 auto RemoveForward(std::string_view document, const std::string& zone,
                    const std::string& proto, int port)
     -> std::expected<EditResult, std::string>;

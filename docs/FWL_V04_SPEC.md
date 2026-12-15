@@ -1469,6 +1469,8 @@ error naming the count whenever it moves, and `fctl status`'s `egress`
 section reports it alongside a **live** count of the interfaces that
 carry the filter right now.
 
+**It also learns the box's own resolver's answers.** A unit with a `dns` table that says `box_resolver = true` gets the tracker whether or not it reads conntrack, and the tracker runs the DNS observe's parse on what passes the socket gate, before step 2 (§ DNS-observed tables, "This box's own resolver"). Without such a table the tracker is the program above, byte for byte.
+
 #### Manifest
 
 ```json
@@ -1804,6 +1806,8 @@ redirect to wan
 ```
 
 Conditions read the packet as it arrived (§ Semantics), so the `snat` repeats the forward's own guard, and the two can be written in either order. `masquerade` serves too where the zone's masquerade address routes back to the box (it is the address of the first zone the block redirects to, usually the uplink's, which a server whose default route is the box sends to the box). The source NAT is written, not implied, for three reasons. Zones name interfaces, not subnets, so the compiler cannot tell that a target is on the segment a packet arrived from, and the datapath could only find out per packet from the FIB. An automatic source NAT would take the client's address from the server for every connection from its own segment, which is a decision about what the server logs and filters on, and the policy's to make. And every NAT action is already explicit, non-terminal and guarded by the packet as it arrived, so two of them compose with no new syntax and no field to match a translated flow by; `einheit-f show nat` lists both mappings.
+
+**What `set forward ... hairpin` writes.** `einheit-f set forward <zone> <proto> <port> <target> hairpin [<public address>]` and the console's *Also from inside* write the same two translations in the target zone's block, with a narrower redirect pair than the example's subnet: one on the forward's guard (the protocol and port to the public address), and one for the server's answer, which a rule reads as it arrived, from the target to the box's own address on the segment (`redirect to dmz if pkt.proto == tcp and pkt.src_ip == 10.0.2.5 and pkt.src_port == 443 and pkt.dst_ip == 10.0.2.1`); the de-NAT pass then gives it the public address and the client back. Nothing else addressed to the box's own address on the segment is redirected, so the box's services there stay the box's (a connection the box itself makes to the target's port is the one exception: its answers are sent into the segment). `no forward` takes the four with the forward. Corpus `63_nat_hairpin/*set_forwards_hairpin*`, `tests/test_policy_edit.cc` for the text, and `tests/system/test_l7_gateway.py` `hairpin` end to end, with the control that without the answer's rule the client hears nothing.
 
 **What the datapath does.** The forward's mapping is installed as for any forward. The source NAT's helper finds, before it claims its own, a mapping keyed by the reverse of the tuple the packet has when it is reached (the forward's, which that translation just installed), and marks its own mapping chained (`FWL_NAT_F_CHAIN`). It looks only when it installs a mapping, on a flow's first packet, not on every packet of it. A mapping under that reverse tuple exists only when another translation rewrote this packet first: any other flow holding it would be this packet's own tuple on the wire, from another connection. The server's reply, to the box's address, meets the chained mapping in the de-NAT pass and is undone through it (the destination back to the client); since the mapping is chained, the tuple it then has is looked up once more and undone through the forward's (the source back to the public address and port). The client gets the reply from the address it connected to. A reply under a mapping that is not chained is looked up once, as before: a client that reached the server by its own address, behind a masquerade, gets the server's address back, whatever other mapping that tuple would name. The second lookup is a function of its own (`fwl_nat_chain`), called only for a chained reply. Through tags and IPv4 options as any translation (§ Parse-through).
 
@@ -2210,11 +2214,11 @@ drop
 | `kind` | Key | Value | Written by | Read by |
 |---|---|---|---|---|
 | `fqdn` | a name, `*.` and a name, or `*` | its name class, a u32 identity, never 0 | a file, like any fed table (`source`, optionally `writable`) | the `observe` of a `dns` table that names it |
-| `dns` | (the endpoint, an address of either family), or (the client's address, an address of either family) when an `@xdp` block observes into it | the class of the name the endpoint (client) asked for, until the answer expires | `observe dns_responses into <it>` alone | `ident(<address field>, <it>)` in a tc block, or an `@xdp` block for a client-keyed table |
+| `dns` | (the endpoint, an address of either family), or (the client's address, an address of either family) when an `@xdp` block observes into it or it says `box_resolver = true` | the class of the name the endpoint (client) asked for, until the answer expires | `observe dns_responses into <it>`, and the box's own resolver's answers with `box_resolver = true` | `ident(<address field>, <it>)` in a tc block, or an `@xdp` block for a client-keyed table |
 
 **`fqdn` entries** are `<pattern>=<class>`: `www.example.com=7` is that name; `*.example.com=8` every name under `example.com`, at any depth, and not `example.com` itself; `*=9` every name. A name is labels of 1 to 63 letters, digits, `-` or `_`, at most 253 characters; case and a trailing dot fold away. A name is classed by its **most specific** entry: itself, then the longest wildcard over it, then `*`. The map is an LPM trie keyed `{__u32 prefixlen; __u8 name[256]}` with the name written backwards (`www.example.com` is `moc.elpmaxe.www` and a NUL; `*.example.com` is `moc.elpmaxe.`; `*` is the empty prefix), so the wildcard is a prefix of every name under it, the NUL keeps `example.com` from being one of `example.company`, the dot keeps `badexample.com` out of `*.example.com`, and one lookup returns the most specific entry. `fd` (`src/tables.cc`, `ParseFqdnKey`) and `fwl/fwl/table_entries.py` (`fqdn_key_bytes`) write the same bytes; `tests/test_tables.cc` (`FqdnKind`) and `fwl/tests/unit/test_dns_observe.py` pin them. `value` and `ttl` are refused on an `fqdn` table: its value is the class.
 
-**A `dns` table** takes `names` (the `fqdn` table, required), `ttl` (the most seconds an answer is believed, required), `ttl_min` (the least, default 1, at most `ttl`) and `max`; `source`, `writable` and `value` are refused. Its map is an LRU hash (`fwl_dnl_<digest of the name>`, `MapLifetime.LEARNED`): keyed `{__u32 ifindex; __u32 family; __u8 addr[16]}` (an IPv4 address in the first four bytes), valued `{__u64 expires; __u32 class; __u32 pad}` with `expires` in `bpf_ktime_get_ns` time. Like a remembered table it has no file, is adopted across a reload or an `fd` restart by its name through the manifest, takes no runtime writes, and `table list` counts what the map holds. A `dns` table no rule observes into is refused (every read of it would be a miss); one observed into and read by no rule is a warning.
+**A `dns` table** takes `names` (the `fqdn` table, required), `ttl` (the most seconds an answer is believed, required), `ttl_min` (the least, default 1, at most `ttl`), `box_resolver` (`true` or `false`, default `false`: § This box's own resolver) and `max`; `source`, `writable` and `value` are refused. Its map is an LRU hash (`fwl_dnl_<digest of the name>`, `MapLifetime.LEARNED`): keyed `{__u32 ifindex; __u32 family; __u8 addr[16]}` (an IPv4 address in the first four bytes), valued `{__u64 expires; __u32 class; __u32 pad}` with `expires` in `bpf_ktime_get_ns` time. Like a remembered table it has no file, is adopted across a reload or an `fd` restart by its name through the manifest, takes no runtime writes, and `table list` counts what the map holds. A `dns` table no rule observes into, and that does not say `box_resolver = true`, is refused (every read of it would be a miss); one observed into and read by no rule is a warning.
 
 **`observe dns_responses into <t> if <condition>`** is a non-terminal action, like `count` and `remember`: it learns and falls through, so the rules below it decide the response. It is allowed in the `@tc_egress` block of an `endpoints` zone (what that hook sees is traffic **toward** the endpoint, so a response is learned for the endpoint it is delivered to; `@tc_ingress` sees what the endpoint sends, and is refused) and in an ordinary zone's `@xdp` block, which learns for the client address a response is delivered to (§ On a gateway), and only with a condition, because one without would believe a response from anyone. The condition is the policy's statement of trust: in the shape f-agent writes, a response from the cluster's DNS servers to a flow the endpoint opened (`conntrack(pkt).state == established`).
 
@@ -2300,7 +2304,7 @@ drop
 
 **The key.** Which block observes into a table decides how it is keyed, and the analyzer records it (`TableDecl.dns_key`, the manifest's `"key"`): a table observed into by an `@xdp` block is keyed by the client, one observed into by a `@tc_egress` block by the endpoint. One table is keyed one way: observing into it from both kinds of block is refused, as is reading a client-keyed table in a tc block and an endpoint-keyed one in an `@xdp` block. A client-keyed table's map is `fwl_dnc_<digest of the name>` (`MapScope.SHARED`, `MapLifetime.LEARNED`, adopted across a reload by its name like `fwl_dnl_`), keyed `{__u32 cfamily; __u8 client[16]; __u32 family; __u8 addr[16]}` (40 bytes, each IPv4 address in the first four of its sixteen), valued as an endpoint-keyed table is.
 
-**Which hooks see the responses.** XDP sees what arrives on a zone's interfaces, so the block that observes is the one of the zone the resolver is behind: the uplink's for a public resolver, an internal zone's for a resolver on the network's own servers. Every `@xdp` program reverses the NAT before its rules (§ NAT, "Return traffic"), and the observe parses the frame as it then is, so behind a `masquerade` the response is learned for the client and not for the box's own address. The condition reads the packet as it arrived, as every condition does: `pkt.src_ip in dns_servers` is the resolver's address even when a `dnat` sent the client's query there. `conntrack(pkt).state == established` there is true only where the query made an entry: a masquerade's does, and otherwise the clients' zone must read conntrack for that family (a zone that reads none tracks nothing, § Conntrack), as an IPv6 query that is not translated needs `allow if pkt.proto == udp and pkt.dst_port == 53 and conntrack(pkt).state in [new, established]` or any other read. **The box's own resolver is not seen**: a response the box's forwarder (`set dns <zone>`, dnsmasq) sends a client leaves through the local stack, which no `@xdp` program is attached to, and teaches nothing. A gateway that decides by its clients' DNS therefore forwards their queries to a resolver it trusts rather than answering them itself; `dnat to <resolver>:53 if pkt.proto == udp and pkt.dst_port == 53` in the clients' zone sends every client's port 53 there, whichever server the client was configured with, and the response comes back through the uplink's `observe`.
+**Which hooks see the responses.** XDP sees what arrives on a zone's interfaces, so the block that observes is the one of the zone the resolver is behind: the uplink's for a public resolver, an internal zone's for a resolver on the network's own servers. Every `@xdp` program reverses the NAT before its rules (§ NAT, "Return traffic"), and the observe parses the frame as it then is, so behind a `masquerade` the response is learned for the client and not for the box's own address. The condition reads the packet as it arrived, as every condition does: `pkt.src_ip in dns_servers` is the resolver's address even when a `dnat` sent the client's query there. `conntrack(pkt).state == established` there is true only where the query made an entry: a masquerade's does, and otherwise the clients' zone must read conntrack for that family (a zone that reads none tracks nothing, § Conntrack), as an IPv6 query that is not translated needs `allow if pkt.proto == udp and pkt.dst_port == 53 and conntrack(pkt).state in [new, established]` or any other read. **The box's own resolver is not seen by an `observe`**: a response the box's forwarder (`set dns <zone>`, dnsmasq) sends a client leaves through the local stack, which no `@xdp` program is attached to. `box_resolver = true` on the table learns those (§ This box's own resolver, below). For a resolver elsewhere, `dnat to <resolver>:53 if pkt.proto == udp and pkt.dst_port == 53` in the clients' zone sends every client's port 53 there, whichever server the client was configured with, and the response comes back through the uplink's `observe`.
 
 **The read.** `ident(<address field>, <t>)` in an `@xdp` block asks with the packet's **other** address as the client, of the same family: `ident(pkt.dst_ip, resolved)` on a client's packet is what that client (its source) was told about the destination; `ident(pkt.src_ip, resolved)` on a server's packet, what its destination was told about it. The emitter parses the other field whenever a read needs it. A client's answer never decides another client's connection, so two clients that resolved two names to one shared address (a CDN's) are each decided by their own answer.
 
@@ -2309,6 +2313,55 @@ drop
 **Capacity and eviction.** The map is an LRU hash of `max` entries, one per (client, address). An entry past its answer reads as a miss and is the first the LRU reclaims; nothing deletes it from userspace, because a delete could race the datapath renewing the same entry. When the answers that still last reach the cap, the LRU evicts the least recently used of them, and a client whose answer was evicted is decided as if it had not asked: a deny by class lets it through until it asks again, an allow by class refuses it. `fd` checks every table's fill every 30 seconds and logs a warning when the live answers first reach 90% of `max`, and a line when they fall under 75% again; `table list <t>` gives the live entries (`<client> <address>=<class>`), the seconds each has left, and how many have expired.
 
 **What it costs.** The parse is the one above, run by `bpf_xdp_load_bytes` into the same per-CPU scratch, on the responses the condition admits; a read is one hash lookup with its 40-byte key in the scratch. Nothing of either is on the stack.
+
+### This box's own resolver: `box_resolver = true`
+
+A gateway that answers its clients' DNS itself (`einheit-f set dns lan`, dnsmasq) sends each answer from its own socket, through the local stack: no `@xdp` program sees it. `box_resolver = true` on a `dns` table learns those answers, for the client each is sent to:
+
+```fwl
+table blocked_names {
+  kind = fqdn
+  max = 10000
+  source = "/var/lib/f/tables/blocked_names.txt"
+  writable = true
+}
+
+table resolved {
+  kind = dns
+  names = blocked_names
+  max = 65536
+  ttl = 86400
+  ttl_min = 60
+  box_resolver = true
+}
+
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if ident(pkt.dst_ip, resolved) == 1
+drop if ident(pkt.dst_ip6, resolved) == 1
+allow if pkt.dst_ip == 192.168.1.1
+masquerade
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip == 198.51.100.7 and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+```
+
+with `192.168.1.1` the box's LAN address, where its resolver answers, and `198.51.100.7` its uplink address, to which its own queries' answers return (a `redirect to lan` would send them on rather than to the box).
+
+**Where it is read.** The answers leave by the egress of the interface the client is on, which is a zone's interface: the bundle's egress tracker (§ 6.9), at the clsact egress of every interface the bundle's XDP is on, runs the observe's parse (§ Semantics, steps 1 to 4, with `bpf_skb_load_bytes`) on every packet a socket of the box's sends, before its conntrack part, and learns each answer into every table that says `box_resolver = true`, keyed by the frame's destination (the client: nothing translates it on the way out), in either family. A unit with such a table has a tracker whether or not it reads conntrack; one that reads none gets a tracker that learns and tracks nothing (no `conntrack` map in it). A unit with no `@xdp` block has no such interface, and the attribute is refused there.
+
+**What it trusts.** The answer is sent by a socket of the box (the tracker's `skb->sk` gate, § 6.9, so a response the box merely forwards is not read) from UDP port 53, a privileged port: the box's own resolver. No condition is written, because the box's resolver is the one the policy's author runs. What that resolver believes upstream is its own configuration (`set dns <zone> <upstream>...`).
+
+**The key and the maps.** The table is keyed by the client, as an `@xdp` observe keys it, and may be observed into by `@xdp` blocks besides (a resolver behind the uplink for some clients, the box for others); one also observed into by a `@tc_egress` block is refused. Its learned map and its names trie are declared in every `@xdp` object (`ZoneProgram.box_dns`), so `fd` fills the trie and lists the table from a zone object as for any table, and the tracker, loaded after them with the same pin root, is given the same maps by their pins. `fwl compile` reports `this box's own resolver (the egress tracker) learns answers into '<t>'`.
+
+**What it does not see**, beyond § What it does not see: an answer the box sends over TCP; one the box sends to a client on an interface no zone names (no tracker there); and a datagram large enough to be fragmented, which loses its socket on the fragments (§ 6.9, "Known residual"). An answer to a client from the box's own address on another interface is learned like any other.
+
+**The oracles.** A `.pkt` sequence step with `from_box: true` is a packet the box's own stack sends out of the step's zone: it meets the egress tracker (`emit_egress_tracker`, run under `BPF_PROG_TEST_RUN` as `sched_cls`, whose test skb carries a socket, so the gate admits it), loaded onto the first object's bundle-wide maps, and in the interpreter `interpreter.box_egress`, which learns the answer and models the tracker's conntrack. Such a step asserts its `bpf_action` (`allow`) and `conntrack` only. `fwl/tests/corpus/66_dns_observe_box`: 7 sequences, all three oracles agreeing as root (an answer deciding its client and not another, over IPv6 too, expiry, a name not in the table, another source port, the box's own query upstream tracked beside it, and a unit that reads no conntrack); `fwl/tests/unit/test_dns_observe_box.py` plants defects in each oracle (learning nothing, keyed by the box, deaf to the port, always or never tracking, a reply left unreplied, the call left out). `tests/system/test_l7_gateway.py` `boxdns` runs a real dnsmasq on the box: what it answers a client decides that client's connections, IPv4 and IPv6, and a forwarded answer teaches nothing.
 
 ### What the oracles prove
 
@@ -2326,6 +2379,10 @@ The `udp` and `udp6` builders take a payload: `payload_hex="..."`, any bytes, or
 ```
 
 A sequence seeds and writes the tables of every block it runs, so a step may write a `names` entry only the zone's `@tc_egress` reads.
+
+`state.dns: {<table>: ["<client> <address>=<class>", ...]}` gives the answers a `dns` table holds before the first packet, written as `einheit-f show table` lists them (`"<address>=<class>"` for an endpoint-keyed table, under the test run's interface), each lasting through the case: both oracles start with them (the interpreter's table, the learned map's entries with no expiry). It is how `show verdict` hands the interpreter what a live box's clients resolved (`fwl/tests/corpus/66_dns_observe_box/held_*`).
+
+A step may say `from_box: true`: its packet is one the box's own stack sends out of the step's zone, and meets the egress tracker (§ This box's own resolver).
 
 A step of an `xdp` case that names its `ingress_zone` may name another zone with `zone: <name>`: its packet meets that zone's `@xdp` block, whose object is loaded onto the first one's bundle-wide maps, as `fd` loads a bundle (every object of a unit that translates anywhere then carries the NAT's reverse translation, as `emit_bundle` gives it). A gateway's sequence follows a client's query out of the LAN zone, the response into the WAN zone and the client's next connection out again:
 

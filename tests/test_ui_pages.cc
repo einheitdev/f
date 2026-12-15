@@ -1299,6 +1299,51 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   }
 }
 
+TEST(RulesPage, ProxiesAreDeclaredChangedAndDeletedThere) {
+  const auto eng = ConsoleEngine();
+  auto data = RulesPage(true, true);
+  const auto doc = std::string(
+      "upstream squid { address = 10.0.2.5 port = 3128 }\n"
+      "upstream local { address = 127.0.0.1 port = 3129 "
+      "mode = transparent }\n") + kCandidate +
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n";
+  const auto view = BuilderView(doc);
+  data["upstreams"] = view["upstreams"];
+  data["upstream_decls"] = view["upstream_decls"];
+  const auto html = RenderWith(eng, "fw/rules", data);
+  for (const char* want :
+       {"id=\"upstreams\"", "id=\"upstream-new\" data-upstream",
+        "<dialog class=\"c-sheet\" id=\"upstream-sheet\"",
+        "name=\"address\" data-w=\"ip\"", "name=\"port\" data-w=\"port\"",
+        "data-body=\"{&quot;op&quot;: &quot;upstream_set&quot;}\"",
+        "data-upstream-row=\"squid\"", ">10.0.2.5<", ">3128<",
+        "aria-label=\"Change proxy squid\"",
+        // Handed connections: it cannot go until its rules do.
+        "aria-label=\"Delete proxy squid\" disabled",
+        // A transparent one is the editor's.
+        "aria-label=\"Open proxy local in the editor\"",
+        "&quot;op&quot;: &quot;upstream_remove&quot;, &quot;zone&quot;: "
+        "&quot;wan&quot;, &quot;name&quot;: &quot;local&quot;"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "aria-label=\"Delete proxy local\" disabled"));
+  // None declared: the way to declare one, and the form says where.
+  data = RulesPage(true, true);
+  data["upstreams"] = json::array();
+  data["upstream_decls"] = json::array();
+  const auto none = RenderWith(eng, "fw/rules", data);
+  EXPECT_TRUE(Has(none, "<strong>No proxy</strong>"));
+  EXPECT_TRUE(Has(none, "hand to proxy (declare a proxy below)"));
+  // A viewer is shown the proxies and offered no change.
+  data = RulesPage(false, false);
+  data["upstreams"] = view["upstreams"];
+  data["upstream_decls"] = view["upstream_decls"];
+  const auto look = RenderWith(eng, "fw/rules", data);
+  EXPECT_TRUE(Has(look, "data-upstream-row=\"squid\""));
+  EXPECT_FALSE(Has(look, "upstream-sheet"));
+  EXPECT_FALSE(Has(look, "data-post="));
+}
+
 TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/rules", RulesPage(false, false));
@@ -1487,7 +1532,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
 // Policy, Forwards as the route assembles it (ForwardsData): a loaded
 // policy with one forward, and a candidate that adds one and holds a
 // dnat the form cannot.
-auto ForwardsPage(bool may_change) -> json {
+auto ForwardsPage(bool may_change, bool hairpin = false) -> json {
   const std::string base =
       "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\n"
       "allow if conntrack(pkt).state in [established, related]\n"
@@ -1505,6 +1550,15 @@ auto ForwardsPage(bool may_change) -> json {
   sip.target_port = 5060;
   sip.from = "203.0.113.0/24";
   auto cand = f::policy::AddForward(loaded, "wan", sip)->document;
+  // Reached from the LAN by the public address too.
+  if (hairpin) {
+    f::policy::ForwardSpec https = web;
+    https.port = 443;
+    https.target_port = 443;
+    https.hairpin_public = "198.51.100.9";
+    https.hairpin_source = "10.10.0.1";
+    cand = f::policy::AddForward(cand, "wan", https)->document;
+  }
   cand.insert(cand.find("allow if conntrack"),
               "dnat to 10.10.0.30:25 if pkt.proto == tcp and "
               "pkt.dst_port in [25, 587]\n");
@@ -1514,6 +1568,21 @@ auto ForwardsPage(bool may_change) -> json {
       {{{"zone", "lan"}, {"address", "10.10.0.1/24"}}});
   data["view"] = "forwards";
   return data;
+}
+
+TEST(ForwardsPage, AHairpinIsSaidOnItsForwardAndAskedInTheSheet) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/forwards", ForwardsPage(true, true));
+  for (const char* want :
+       {"<span class=\"c-sub\" data-hairpin> lan reaches it by "
+        "198.51.100.9 too (the server sees 10.10.0.1)</span>",
+        "id=\"forward-hairpin\"><input type=\"checkbox\" name=\"hairpin\"",
+        "name=\"hairpin_public\" data-w=\"ipv4\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The hairpin's own statements are not listed as forwards.
+  EXPECT_FALSE(Has(html, "pkt.dst_ip == 198.51.100.9"));
 }
 
 TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
@@ -1535,6 +1604,7 @@ TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
         // A row is changed in the sheet and removed with a dialog that
         // says it is the candidate that changes.
         "data-forward data-form=\"{&quot;from&quot;:&quot;&quot;,"
+        "&quot;hairpin&quot;:false,&quot;hairpin_public&quot;:&quot;&quot;,"
         "&quot;port&quot;:80,",
         "data-post=\"/policy/forwards/edit\" data-body=\"{&quot;op&quot;: "
         "&quot;remove&quot;, &quot;zone&quot;: &quot;wan&quot;, "

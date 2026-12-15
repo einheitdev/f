@@ -6,6 +6,7 @@
 #include "adapters/fw/log_command.h"
 #include "adapters/fw/log_view.h"
 #include "adapters/fw/pipeline.h"
+#include "adapters/fw/policy_verdict.h"
 #include "adapters/fw/adapter.h"
 
 #include "f/version.h"
@@ -5461,62 +5462,19 @@ auto RenderSetL7(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
-/// What `show verdict` adds for a connection held for f-l7.
+/// What `show verdict` adds for a connection held for f-l7, in the
+/// words the console uses too (`VerdictL7Lines`).
 auto RenderVerdictL7(const json& l7, Renderer& renderer) -> void {
-  if (!l7.is_object()) return;
+  const auto lines = VerdictL7Lines(l7);
+  if (lines.empty()) return;
   auto& out = Prose(renderer);
-  auto say = [&](const std::string& text) {
-    for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
-  };
-  if (!l7.value("held", false)) {
-    say("No rule on a name applies to this connection: its zone does "
-        "not hold it for f-l7, so the name changes nothing.");
-    return;
-  }
-  const auto& d = l7.value("decision", json());
-  // `proxy to`: a port some proxy takes ends at the box, and f-l7
-  // decides on the bytes it reads there.
-  const bool terminated = l7.value("terminated", false);
-  if (d.is_object() && d.value("verdict", std::string()) == "proxy") {
-    say(std::format(
-        "This connection is terminated at the box for `proxy to`: f-l7 "
-        "reads its first bytes and hands it to the proxy {} by `{}` "
-        "(line {}), a PROXY v2 header first with the client's address, "
-        "the destination it asked for and the name.",
-        d.value("upstream", std::string()),
-        d.value("statement", std::string()), d.value("line", 0)));
-  } else if (d.is_object()) {
-    const bool deny = d.value("verdict", std::string()) == "deny";
-    say(std::format(
-        "This connection is {}, which decides it once on the client's "
-        "first bytes: {} by `{}` (line {}).{}",
-        terminated ? "terminated at the box for `proxy to` and read by "
-                     "f-l7"
-                   : "held for f-l7",
-        deny ? "denied, with a reset to both ends,"
-        : terminated ? "connected onward by fwd to the destination it "
-                       "asked for"
-                     : "allowed",
-        d.value("statement", std::string()), d.value("line", 0),
-        deny ? " A drop on a name is always a reset." : ""));
-  } else {
-    say("This connection is held for f-l7, which decides it once on the "
-        "client's first bytes. The rules its name decides between:");
-    for (const auto& r : l7.value("depends", json::array())) {
-      out << std::format("  line {}: {}\n", r.value("line", 0),
-                         r.value("statement", std::string()));
+  for (const auto& l : lines) {
+    const auto text = l.value("text", std::string());
+    if (l.value("item", false)) {
+      out << "  " << text << "\n";
+      continue;
     }
-    const auto& o = l7.value("otherwise", json::object());
-    out << std::format("  otherwise, line {}: {}\n", o.value("line", 0),
-                       o.value("statement", std::string()));
-    say("Ask with its name to see which one decides: `sni <name>` for "
-        "TLS, `host <name>` for HTTP.");
-  }
-  if (l7.value("ech_public", false)) {
-    say("That name is an Encrypted Client Hello provider's outer name: "
-        "the client hid the real one, and f does not see it. A rule on "
-        "tls.sni cannot tell one site behind this provider from "
-        "another.");
+    for (const auto& w : Wrap(text, renderer.Caps().width)) out << w << "\n";
   }
 }
 
@@ -5533,9 +5491,14 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
                  Semantic sem = Semantic::Default) {
     AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
   };
-  row("packet", std::format("{}, arriving in zone {}",
+  row("packet", std::format("{}, arriving in zone {}{}",
                             j.value("packet", std::string()),
-                            j.value("zone", std::string())));
+                            j.value("zone", std::string()),
+                            j.contains("zone_found_by")
+                                ? std::format(" ({})",
+                                              j.value("zone_found_by",
+                                                      std::string()))
+                                : std::string()));
   if (j.contains("sni")) row("server name", j.value("sni", std::string()));
   if (j.contains("host")) row("host", j.value("host", std::string()));
   row("verdict",
@@ -5585,6 +5548,14 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
                           "that reads one of those was judged as if it "
                           "were empty.",
                           JoinStrings(missed)));
+    if (j.contains("dns_answers")) {
+      say(std::format(
+          "What clients resolved is in the answer too: the {} DNS "
+          "answer{} the box holds now, each for the client it was given "
+          "to.",
+          j.value("dns_answers", 0),
+          j.value("dns_answers", 0) == 1 ? "" : "s"));
+    }
   } else {
     say("fd did not answer, so every table was taken as empty and the "
         "policy is the file, not what is loaded.");
@@ -7469,11 +7440,22 @@ class FwAdapter final : public cli::ProductAdapter {
              "A connection its zone holds for a name is decided by f-l7 "
              "on its first bytes: `sni <name>` (TLS) or `host <name>` "
              "(HTTP) says which rule decides it; without one, the rules "
-             "its name decides between.";
+             "its name decides between.\n\n"
+             "As `explain` asks it, the zone may be left out and the "
+             "protocol given with the port: `show verdict --from "
+             "192.168.1.20 --to 203.0.113.9:443/tcp --sni www.example.org` "
+             "finds the zone the box reaches the source by. What its "
+             "clients resolved (a `kind = dns` table) is read with the "
+             "other tables.";
     c.args = {
-        {.name = "zone", .help = "The zone the packet arrives in",
-         .required = true},
-        {.name = "protocol", .help = "tcp, udp or icmp", .required = true},
+        {.name = "zone",
+         .help = "The zone the packet arrives in; left out, the one this "
+                 "box reaches the source by",
+         .required = false},
+        {.name = "protocol",
+         .help = "tcp, udp or icmp; or with the port, `to <address>:"
+                 "<port>/tcp`",
+         .required = false},
         {.name = "ends",
          .help = "from <address>[:<port>] to <address>[:<port>]; an "
                  "IPv6 address with a port is [2001:db8::1]:443",
@@ -7901,7 +7883,14 @@ class FwAdapter final : public cli::ProductAdapter {
              "and the `redirect` as one pair with one guard — a "
              "redirect wider than its dnat sends untranslated frames "
              "into the inside zone. The inside zone is derived from "
-             "the system configuration, not asked for.";
+             "the system configuration, not asked for.\n\n"
+             "`hairpin` makes it reachable from the target's own segment "
+             "by the public address too (the box's address on the zone, "
+             "unless one is named): the inside zone's block gets the "
+             "forward's dnat on that address with an snat to the box's "
+             "own address there, so the server answers through the box, "
+             "and the redirects back into the segment. `no forward` "
+             "takes the hairpin with it.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the traffic arrives on",
@@ -7912,7 +7901,9 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "target", .help = "<ip>:<port> inside",
          .required = true},
         {.name = "from",
-         .help = "`from <cidr>` to restrict the source",
+         .help = "`from <cidr>` to restrict the source; `hairpin "
+                 "[<public address>]` to reach it from the target's own "
+                 "segment by the public address too",
          .required = false},
     };
     c.variadic = true;
