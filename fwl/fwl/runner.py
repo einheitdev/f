@@ -1447,7 +1447,36 @@ def _station(case: pkt.PktCase, step) -> tuple:
   own for `step` None or a step that names neither."""
   if step is None:
     return (case.ingress_zone, case.hook)
+  if step.from_box:
+    return (step.zone or case.ingress_zone, BOX_HOOK)
   return (step.zone or case.ingress_zone, step.hook or case.hook)
+
+
+# The station of a step the box itself sends (`PktStep.from_box`): the
+# bundle's egress tracker on the zone's interfaces, not a block.
+BOX_HOOK = "box"
+
+
+def _station_program(full, station: tuple):
+  """The block a station is, for its tables: a step the box sends is
+  read as its zone's @xdp block, whose object declares every map the
+  egress tracker shares."""
+  zone, hook = station
+  return _zone_program(full, zone, ast.HOOK_XDP if hook == BOX_HOOK
+                       else hook)
+
+
+def _station_source(full, station: tuple, force_nat: bool) -> str:
+  """The C of the object a station's packet meets: a block's, or the
+  bundle's egress tracker for a step the box sends, unpinned as the
+  oracles load every object."""
+  if station[1] == BOX_HOOK:
+    return emitter.emit_egress_tracker(
+      l7=emitter.bundle_holds_l7(full),
+      box_dns=analyzer.box_dns_refs(full),
+      decls=emitter.table_decls_by_name(full),
+      ct=emitter.bundle_reads_conntrack(full), pinned=False)
+  return emitter.emit(_zone_program(full, *station), force_nat=force_nat)
 
 
 def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
@@ -1471,6 +1500,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # with every piece of state carried over.
   programs = {_station(case, None): program}
   for step in case.sequence:
+    if step.from_box:
+      continue
     if _station(case, step) not in programs:
       programs[_station(case, step)] = _zone_program(
         full, *_station(case, step))
@@ -1527,6 +1558,20 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       endpoint_ident = step.endpoint_ident
     if step.endpoint_addrs is not None:
       endpoint_addrs = step.endpoint_addrs
+    if step.from_box:
+      # The egress tracker passes every packet; what it learns and
+      # tracks is what the next steps read.
+      interpreter.box_egress(full, step.packet.fields, ct, tables)
+      if want != interpreter.XdpAction.PASS:
+        return OracleResult(
+          "interpreter", "fail",
+          f"step {i} ({step.name}): expected {_word(want)}, got pass")
+      ct_diff = _check_conntrack(step.expected, ct.entries(),
+                                 "interpreter")
+      if ct_diff:
+        return OracleResult(
+          "interpreter", "fail", f"step {i} ({step.name}): {ct_diff}")
+      continue
     res = interpreter.evaluate_full(
       programs[_station(case, step)], step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
@@ -1687,8 +1732,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   first = _station(case, None)
   hooks = [first] + sorted({_station(case, s) for s in case.sequence}
                            - {first})
-  others = [emitter.emit(_zone_program(full, *h), force_nat=force_nat)
-            for h in hooks[1:]]
+  others = [_station_source(full, h, force_nat) for h in hooks[1:]]
   step_objects = [hooks.index(_station(case, s)) for s in case.sequence]
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
@@ -1700,7 +1744,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # is seeded where it is, as `fd` fills every map of the bundle.
   for h in hooks:
     for name, entries in _build_table_map_init(
-      _zone_program(full, *h), case.table_data or {}
+      _station_program(full, h), case.table_data or {}
     ).items():
       map_init.setdefault(name, {}).update(entries)
   map_init.update(_build_conntrack_map_init(
@@ -1731,7 +1775,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   }
   emitted_zone = program.hook.interface
   step_ops = [_merged_table_map_ops(
-    [_zone_program(full, *h) for h in hooks], step)
+    [_station_program(full, h) for h in hooks], step)
     for step in case.sequence]
   # A step's endpoint relabel rides with its table writes: both are
   # `fd` changing a map between two packets on the same loaded object.

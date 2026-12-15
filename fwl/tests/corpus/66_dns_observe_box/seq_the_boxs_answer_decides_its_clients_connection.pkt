@@ -1,0 +1,60 @@
+name: "what this box's own resolver answers a client decides that client's connection"
+# The box answers the LAN's DNS itself (dnsmasq, `set dns lan`): its
+# answer leaves through the local stack, which no @xdp block sees, and
+# the bundle's egress tracker learns it for the client it is sent to.
+# Client A resolves a blocked name through the box and is refused its
+# address; client B, which did not, is not.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1"]
+
+sequence:
+  - name: "client A asks the box"
+    builder: udp(src_ip="192.168.1.20", dst_ip="192.168.1.1", src_port=40000, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "the box's answer, leaving on the LAN"
+    from_box: true
+    builder: udp(src_ip="192.168.1.1", dst_ip="192.168.1.20", src_port=53, dst_port=40000, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { src_ip: "192.168.1.20", dst_ip: "192.168.1.1", src_port: 40000, dst_port: 53, proto: udp, state: [tracked] }
+        - { src_ip: "192.168.1.1", dst_ip: "192.168.1.20", src_port: 53, dst_port: 40000, proto: udp, state: absent }
+  - name: "client A is refused the address it resolved from the name"
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50001, dst_port=443, syn=true)
+    expected: { bpf_action: drop }
+  - name: "client B, which resolved nothing, is not"
+    builder: tcp(src_ip="192.168.1.21", dst_ip="203.0.113.10", src_port=50002, dst_port=443, syn=true)
+    expected: { bpf_action: allow }
+  - name: "client A's other addresses are not"
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.11", src_port=50003, dst_port=443, syn=true)
+    expected: { bpf_action: allow }

@@ -107,6 +107,9 @@ def analyze(program: ast.Program) -> ast.Program:
   _check_drop_events(program)
   _check_flow_records(program)
   _bind_services(program)
+  # Before the tables resolve: the references it makes are resolved
+  # with every other one.
+  _attach_box_dns(program)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
   # reference from a shared helper resolve at all. The pass stamps each
@@ -3289,6 +3292,12 @@ def table_refs(program: ast.Program):
       for operand in _walk_operands(rule.condition):
         if isinstance(operand, ast.TableRef):
           yield operand
+    # What this box's own resolver answers, learned by the egress
+    # tracker into maps every @xdp object declares (`_attach_box_dns`).
+    for ref in zp.box_dns:
+      yield ref
+      if ref.names is not None:
+        yield ref.names
     if zp.function is not None:
       for operand in _walk_operands_in_stmts(zp.function.body):
         if isinstance(operand, ast.TableRef):
@@ -3622,7 +3631,69 @@ def _check_observe_targets(program, decls) -> dict[str, str]:
           span=decl.span,
         ))
       out[decl.name] = ndecl.name
+  # A table this box's own resolver's answers are learned into is
+  # observed by the egress tracker, and its names are checked alike.
+  for decl in program.tables:
+    if decl.kind != ast.TABLE_DNS_KIND or not decl.box_resolver:
+      continue
+    ndecl = decls.get(decl.names)
+    if ndecl is None or ndecl.kind != ast.TABLE_FQDN_KIND:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"table '{decl.name}' names '{decl.names}' as its names, "
+          f"which is kind = {ndecl.kind if ndecl else '?'}; the names "
+          f"a DNS-observed table classes answers by are a table of "
+          f"kind = fqdn"
+        ),
+        span=decl.span,
+      ))
+    out[decl.name] = ndecl.name
   return out
+
+
+def _attach_box_dns(program: ast.Program) -> None:
+  """Give every @xdp block the tables `box_resolver = true` learns into.
+
+  This box's own resolver answers its clients through the local stack,
+  which no XDP program sees; the bundle's egress tracker, at the clsact
+  egress of every interface the XDP is on, reads those answers
+  (FWL_V04_SPEC.md § DNS-observed tables, "This box's own resolver").
+  The maps it writes are declared in every @xdp object as well, so
+  `fd` fills the names trie and lists the table from a zone object, as
+  for any other table, and the tracker shares them by their pins. A
+  unit with no @xdp block has no such interface, and is refused.
+  """
+  boxed = [d for d in program.tables
+           if d.kind == ast.TABLE_DNS_KIND and d.box_resolver]
+  if not boxed:
+    return
+  slots = [i for i, zp in enumerate(program.programs)
+           if zp.hook.kind == ast.HOOK_XDP]
+  if not slots:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{boxed[0].name}' learns what this box's own DNS "
+        f"resolver answers (box_resolver = true), which it reads where "
+        f"the answers leave: the interfaces of the @xdp blocks. This "
+        f"unit has none"
+      ),
+      span=boxed[0].span,
+    ))
+  refs = tuple(ast.TableRef(name=d.name, span=d.span) for d in boxed)
+  for i in slots:
+    program.programs[i] = dataclasses.replace(
+      program.programs[i], box_dns=refs)
+
+
+def box_dns_refs(program: ast.Program) -> tuple:
+  """The resolved references of the tables `box_resolver = true` learns
+  into (one per table), or () when there are none."""
+  for zp in program.programs:
+    if zp.box_dns:
+      return zp.box_dns
+  return ()
 
 
 def _key_dns_tables(program: ast.Program) -> None:
@@ -3660,6 +3731,26 @@ def _key_dns_tables(program: ast.Program) -> None:
           span=rule.span,
         ))
       keyed.setdefault(name, (key, rule))
+  # This box's own resolver's answers are learned for the client each
+  # is sent to.
+  for d in program.tables:
+    if d.kind != ast.TABLE_DNS_KIND or not d.box_resolver:
+      continue
+    first = keyed.get(d.name)
+    if first is not None and first[0] != ast.DNS_KEY_CLIENT:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"table '{d.name}' is observed into by an endpoints zone's "
+          f"@tc_egress (line {first[1].span.line}), which keys what it "
+          f"learns by the endpoint, and learns what this box's own "
+          f"resolver answers (box_resolver = true), which it keys by "
+          f"the client's address. One table is keyed one way: declare "
+          f"a second table for the other"
+        ),
+        span=d.span,
+      ))
+    keyed.setdefault(d.name, (ast.DNS_KEY_CLIENT, None))
   program.tables[:] = [
     dataclasses.replace(d, dns_key=keyed[d.name][0])
     if d.kind == ast.TABLE_DNS_KIND and d.name in keyed else d
@@ -3681,6 +3772,8 @@ def dns_report(program: ast.Program) -> list[str]:
                      for zp in program.programs for r in zp.rules
                      if r.action == ast.Action.OBSERVE
                      and r.observe_table.resolved == decl.name})
+    if decl.box_resolver:
+      learns.append("this box's own resolver (the egress tracker)")
     reads = sorted({f"zone '{zp.zone_name}' @{zp.hook.kind}"
                     for zp in program.programs for r in dns_reads(zp)
                     if r.lookup.resolved == decl.name})

@@ -153,7 +153,9 @@ redirect to lan if conntrack(pkt).state in [established, related]
 drop
 ```
 
-A client that resolved a name of class 9 is refused its addresses; another client, which did not, is not, even when both names share an address. The block that observes decides how the table is keyed, so one table is observed into by `@xdp` blocks or by `@tc_egress` blocks, never both. Two differences from an endpoints zone follow from keying by address: an answer is kept for the client's address in the family it asked over, so an AAAA answer asked over IPv4 does not decide the client's IPv6 connections; and the box's own DNS forwarder is not seen, because its answers leave through the box's own stack, which no `@xdp` program is on. [howto/filter-by-name-with-ech.md](../howto/filter-by-name-with-ech.md) is the whole recipe, with the rules that keep clients on the resolver the policy trusts and the limits.
+A client that resolved a name of class 9 is refused its addresses; another client, which did not, is not, even when both names share an address. The block that observes decides how the table is keyed, so one table is observed into by `@xdp` blocks or by `@tc_egress` blocks, never both. Two differences from an endpoints zone follow from keying by address: an answer is kept for the client's address in the family it asked over, so an AAAA answer asked over IPv4 does not decide the client's IPv6 connections; and the box's own DNS forwarder is not seen by an `observe`, because its answers leave through the box's own stack, which no `@xdp` program is on.
+
+For that, a `dns` table says `box_resolver = true`: the answers the box's own resolver (`einheit-f set dns lan`, dnsmasq) sends its clients are learned as they leave, by the egress tracker f puts on every interface of the policy's zones, for the client each is sent to, with no `observe` and no condition (the sender is the box). The table is client-keyed, and may be observed into by `@xdp` blocks as well. [howto/filter-by-name-with-ech.md](../howto/filter-by-name-with-ech.md) is the whole recipe, with the rules that keep clients on the resolver the policy trusts and the limits.
 
 ## What it does not see
 

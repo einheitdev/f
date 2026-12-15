@@ -1390,6 +1390,11 @@ class TableDecl:
   # rules; the datapath reads every such comparison as true and has no
   # map of it (FWL_V04_SPEC.md § Layer 7, "Tables f-l7 alone reads").
   l7_only: bool = False
+  # `box_resolver = true` on a `dns` table: the answers this box's own
+  # DNS resolver sends (UDP from port 53, out of any interface the
+  # bundle's XDP is on) are learned too, for the client each is sent
+  # to, by the bundle's egress tracker. Makes the table client-keyed.
+  box_resolver: bool = False
 
 
 @dataclass(frozen=True)
@@ -1516,6 +1521,12 @@ class ZoneProgram:
   # 1). Never set by the parser yet: the L7 rules that will produce it
   # are milestone 2's.
   l7_park: L7Park | None = None
+  # The `kind = dns` tables with `box_resolver = true`, on every @xdp
+  # block, set by the analyzer: each such object declares their maps
+  # (the learned map and its names trie), so `fd` fills the trie and
+  # lists the table from a zone object, and the egress tracker that
+  # writes them shares them by their pins. Never set by the parser.
+  box_dns: tuple = ()
 
   @property
   def zone_name(self) -> str:

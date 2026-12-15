@@ -202,6 +202,12 @@ class PktStep:
   # of one, the response into the other, the client's next connection
   # out again. None is the case's zone.
   zone: str | None = None
+  # True for a packet this box's own stack sends out of the step's zone
+  # (`zone`, or the case's): it meets the bundle's egress tracker
+  # (FWL_V04_SPEC.md § 6.9), loaded onto the first object's
+  # bundle-wide maps, not a block of the policy -- an answer of the
+  # box's own resolver to a client, say. Its `bpf_action` is `allow`.
+  from_box: bool = False
   # The addresses `fd` recorded for the endpoint this step's packet
   # meets the program on, which a @tc_ingress source check holds the
   # frame's source to: with `endpoint_ident`, a step can be another
@@ -1911,7 +1917,8 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance", "hook", "zone", "endpoint_addrs", "cpu",
+  "endpoint_ident", "advance", "hook", "zone", "from_box",
+  "endpoint_addrs", "cpu",
   # Layer 7: f-l7's heartbeat as this step's packet meets it, `fresh`
   # (the default) or `stale` (f-l7 gone).
   "l7_heartbeat",
@@ -2428,6 +2435,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
       hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
       zone=_parse_step_zone(doc, raw.get("zone"), f"sequence[{i}].zone"),
+      from_box=_parse_step_from_box(doc, raw, f"sequence[{i}]"),
       endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
                                        f"sequence[{i}].endpoint_addrs"),
       cpu=_parse_step_cpu(raw.get("cpu"), f"sequence[{i}].cpu"),
@@ -2597,6 +2605,38 @@ def _check_flow_expectations(doc: dict, expected: dict, where: str) -> None:
     raise ValueError(
       f"{where}.flow_stats is a mapping of recorded, suppressed, lost, "
       f"unsampled")
+
+
+# What a step the box sends may assert: the tracker's verdict, which
+# is always TC_ACT_OK, and conntrack as it leaves it.
+_FROM_BOX_EXPECTED = frozenset({"bpf_action", "conntrack"})
+
+
+def _parse_step_from_box(doc: dict, raw: dict, where: str) -> bool:
+  """A step's `from_box`: a packet this box's own stack sends, in an
+  xdp case that names its own `ingress_zone`; False when absent."""
+  value = raw.get("from_box")
+  if value is None:
+    return False
+  if not isinstance(value, bool):
+    raise ValueError(f"{where}.from_box: true or false, not {value!r}")
+  if not value:
+    return False
+  if _parse_hook(doc) != "xdp" or not doc.get("ingress_zone"):
+    raise ValueError(f"{where}.from_box: a step the box sends is in an "
+                     f"xdp case that names its own ingress_zone")
+  if raw.get("hook") is not None:
+    raise ValueError(f"{where}.from_box: such a step meets the egress "
+                     f"tracker, not a hook")
+  extra = set(raw.get("expected") or {}) - _FROM_BOX_EXPECTED
+  if extra:
+    raise ValueError(f"{where}.expected: a step the box sends asserts "
+                     f"only {sorted(_FROM_BOX_EXPECTED)}, not "
+                     f"{sorted(extra)}")
+  if (raw.get("expected") or {}).get("bpf_action", "allow") != "allow":
+    raise ValueError(f"{where}.expected.bpf_action: the egress tracker "
+                     f"passes every packet (allow)")
+  return True
 
 
 def _parse_step_zone(doc: dict, raw, where: str) -> str | None:

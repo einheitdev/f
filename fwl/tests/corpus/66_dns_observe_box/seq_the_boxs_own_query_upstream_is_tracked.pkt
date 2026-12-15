@@ -1,0 +1,47 @@
+name: "the tracker still tracks the box's own query upstream, and its answer is admitted"
+# Beside the learning: the box's forwarder asks its upstream, the
+# tracker makes the entry, and the uplink reads the answer established.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: wan
+table_data:
+  names: ["*.blocked.example=1"]
+
+sequence:
+  - name: "the box asks its upstream"
+    from_box: true
+    builder: udp(src_ip="198.51.100.2", dst_ip="9.9.9.9", src_port=41000, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "the upstream's answer is established on the uplink"
+    builder: udp(src_ip="9.9.9.9", dst_ip="198.51.100.2", src_port=53, dst_port=41000, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected: { bpf_action: allow }
+  - name: "an answer nobody asked for is not"
+    builder: udp(src_ip="9.9.9.9", dst_ip="198.51.100.2", src_port=53, dst_port=41001)
+    expected: { bpf_action: drop }

@@ -11720,6 +11720,13 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
                    if not r.l7_only)
     if unit.function is not None:
       out.extend(_collect_table_refs_in_stmts(unit.function.body))
+    # The tables this box's own resolver's answers are learned into:
+    # every @xdp object declares their maps, which the egress tracker
+    # writes through the same pins (`analyzer._attach_box_dns`).
+    for ref in getattr(unit, "box_dns", ()):
+      out.append(ref)
+      if ref.names is not None:
+        out.append(ref.names)
   return out
 
 
@@ -12307,9 +12314,24 @@ _DNS_OBSERVE_CLIENT_V6 = """\
 """
 
 
-def _dns_observe_shape(client: bool) -> dict[str, str]:
-  """The observe template's per-hook fields: endpoint (tc) or client
-  (XDP)."""
+# The egress tracker's: an answer this box's own resolver sends, read
+# from the skb, keyed by the client it is sent to (its destination).
+_DNS_OBSERVE_CLIENT_TC_V4 = _DNS_OBSERVE_CLIENT_V4.replace(
+  "bpf_xdp_load_bytes", "bpf_skb_load_bytes")
+_DNS_OBSERVE_CLIENT_TC_V6 = _DNS_OBSERVE_CLIENT_V6.replace(
+  "bpf_xdp_load_bytes", "bpf_skb_load_bytes")
+
+
+def _dns_observe_shape(client: bool, tc: bool = False) -> dict[str, str]:
+  """The observe template's per-hook fields: endpoint (tc), client
+  (XDP), or client at a tc hook (`tc`: the egress tracker)."""
+  if client and tc:
+    return {
+      "ctx_type": "struct __sk_buff", "load": "bpf_skb_load_bytes",
+      "frame_len": "ctx->len", "key": "c",
+      "client_v4": _DNS_OBSERVE_CLIENT_TC_V4,
+      "client_v6": _DNS_OBSERVE_CLIENT_TC_V6, "key_ifindex": "",
+    }
   if client:
     return {
       "ctx_type": "struct xdp_md", "load": "bpf_xdp_load_bytes",
@@ -14121,7 +14143,10 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"'{EGRESS_TRACKER_SOURCE}' (v0.4 § 6.9). Rename the zone."
       )
     files[EGRESS_TRACKER_SOURCE] = emit_egress_tracker(
-      l7=bundle_holds_l7(program))
+      l7=bundle_holds_l7(program),
+      box_dns=analyzer.box_dns_refs(program),
+      decls=table_decls_by_name(program),
+      ct=bundle_reads_conntrack(program))
   # Socket-level Services: one object for the node's sockets, sharing
   # the Services maps with the per-packet translation.
   sock_src = emit_socket_object(program)
@@ -14293,6 +14318,8 @@ int fwl_egress_ct(struct __sk_buff *skb) {
     return FWL_TC_ACT_OK;
   }
 L7_MARK_CHECK
+BOX_DNS
+CT_PART
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
   struct ethhdr *eth = data;
@@ -14443,8 +14470,19 @@ _EGRESS_L7_MARK_CHECK = """\
 """
 
 
-def emit_egress_tracker(l7: bool = False) -> str:
+def emit_egress_tracker(l7: bool = False, box_dns: tuple = (),
+                        decls: dict | None = None, ct: bool = True,
+                        pinned: bool = True) -> str:
   """The bundle's TC clsact egress conntrack tracker (v0.4 § 6.9).
+
+  `box_dns` are the tables `box_resolver = true` learns into
+  (`analyzer.box_dns_refs`, `decls` their declarations): an answer
+  this box's own resolver sends a client, UDP from port 53 out of a
+  socket of the box's, is learned into each for the client it is sent
+  to, before the conntrack part. `ct` False (a unit that reads no
+  conntrack and has such a table) leaves the conntrack part and its
+  map out: the tracker learns the answers and nothing else. `pinned`
+  False is the oracles' single object, its maps unpinned.
 
   One object per bundle, attached by `fd` to every interface the
   bundle's XDP programs are attached to. It creates a conntrack entry
@@ -14459,15 +14497,28 @@ def emit_egress_tracker(l7: bool = False) -> str:
   """
   body = _EGRESS_TRACKER_BODY.replace(
     "L7_MARK_CHECK\n", _EGRESS_L7_MARK_CHECK if l7 else "")
+  box_decl, box_call = _egress_box_dns(box_dns, decls or {}, pinned)
+  body = body.replace("BOX_DNS\n", box_call)
+  if ct:
+    body = body.replace("CT_PART\n", "")
+  else:
+    head, _, rest = body.partition("CT_PART\n")
+    _, _, tail = rest.partition("\n}\n\nchar _license")
+    body = (head + "  return FWL_TC_ACT_OK;\n}\n\nchar _license"
+            + tail)
   l7_decl = ""
   if l7:
     l7_decl = (f"#define FWL_L7_CFG_MARK {l7_abi.CFG_MARK}\n"
-               f"{_maybe_pin(l7park.CFG_DECL, True)}\n")
+               f"{_maybe_pin(l7park.CFG_DECL, pinned)}\n")
+  ct_decl = f"{_maybe_pin(_CONNTRACK_DECL, pinned)}\n" if ct else ""
+  stats = _EGRESS_STATS_DECL if pinned else _EGRESS_STATS_DECL.replace(
+    "  __uint(pinning, LIBBPF_PIN_BY_NAME);\n", "")
   src = (
     f"{_HEADER}\n"
-    f"{_maybe_pin(_CONNTRACK_DECL, True)}\n"
-    f"{_EGRESS_STATS_DECL}\n"
+    f"{ct_decl}"
+    f"{stats}\n"
     f"{l7_decl}"
+    f"{box_decl}"
     f"{body}"
   )
   # The same invariant every zone source runs, on the one object that is
@@ -14475,8 +14526,52 @@ def emit_egress_tracker(l7: bool = False) -> str:
   # carry the pinning its scope demands. A tracker that quietly got its
   # OWN copy of `conntrack` would write entries no XDP program can read
   # — the feature failing in exactly the silent way it exists to close.
-  _check_map_scopes(src, MapNames(zone="fwl_egress"))
+  _check_map_scopes(src, MapNames(zone="fwl_egress" if pinned else None))
   return src
+
+
+# The call the tracker makes for each table this box's own resolver's
+# answers are learned into: only for a datagram from port 53 (the
+# parse checks the rest), and before anything else, so an answer over
+# IPv6, which the conntrack part leaves alone, is learned too.
+_EGRESS_BOX_CALL = """\
+  // What this box's own resolver answers a client (FWL_V04_SPEC.md §
+  // DNS-observed tables, "This box's own resolver"): learned for the
+  // client it is sent to, as an @xdp observe learns an answer arriving
+  // from a resolver elsewhere. A socket of the box's sends it; a port
+  // below 1024 is a privileged process's.
+  fwl_tbl_{tid}_observe(skb);
+"""
+
+
+def _egress_box_dns(refs, decls: dict, pinned: bool) -> tuple[str, str]:
+  """(the maps and parse, the calls) of the tables `box_resolver =
+  true` learns into, for the egress tracker; two empty strings for
+  none. The maps are the zone objects' own declarations, pinned alike,
+  so libbpf gives the tracker the bundle's maps."""
+  if not refs:
+    return "", ""
+  names = MapNames()
+  blocks = [_DNS_DECL]
+  calls = []
+  for ref in refs:
+    decl = decls[ref.resolved]
+    blocks.append(_maybe_pin(_FQDN_MAP_TEMPLATE.format(
+      trie=names.table(ref.names.table_id),
+      max=decls[ref.names.resolved].max_entries), pinned))
+    blocks.append(_emit_dns_table(names.learned_map(decl), ref, decl,
+                                  pinned))
+    blocks.append(_DNS_OBSERVE_TEMPLATE.format(
+      **_dns_observe_shape(True, tc=True),
+      tid=ref.table_id, trie=names.table(ref.names.table_id),
+      learned=names.learned_map(decl), port=ast.DNS_PORT,
+      wire_max=ast.DNS_NAME_WIRE_MAX,
+      answers_max=ast.DNS_ANSWERS_MAX,
+      owner_max=ast.DNS_OWNER_LABELS_MAX,
+      ttl_min=decl.ttl_min_s, ttl_max=decl.ttl_s,
+    ))
+    calls.append(_EGRESS_BOX_CALL.format(tid=ref.table_id))
+  return "\n".join(blocks) + "\n", "".join(calls)
 
 
 def emit_l7_companion(zone: str, pinned: bool = True) -> str:
@@ -14566,6 +14661,14 @@ def tc_holding_zones(program: ast.Program) -> frozenset:
 
 
 def bundle_needs_egress_tracker(program: ast.Program) -> bool:
+  """True when this bundle's policy reads conntrack anywhere, or learns
+  what this box's own resolver answers (`box_resolver = true`), which
+  the tracker reads as it leaves."""
+  return (bundle_reads_conntrack(program)
+          or bool(analyzer.box_dns_refs(program)))
+
+
+def bundle_reads_conntrack(program: ast.Program) -> bool:
   """True when this bundle's policy reads conntrack anywhere.
 
   The tracker exists to make `conntrack(pkt).state` answer correctly for

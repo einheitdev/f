@@ -732,7 +732,8 @@ def _warn(program: ast.Program, zp: ast.ZoneProgram,
       span=l7_rules[0].span))
   allow = _sni_allow_list(l7_rules)
   observes = any(r.action == ast.Action.OBSERVE
-                 for p in program.programs for r in p.rules)
+                 for p in program.programs for r in p.rules) or any(
+                   t.box_resolver for t in program.tables)
   if allow is not None and not observes:
     program.warnings.append(FwlWarning(
       message=(
@@ -740,7 +741,9 @@ def _warn(program: ast.Program, zp: ast.ZoneProgram,
         f"a client using Encrypted Client Hello shows f its provider's "
         f"name (cloudflare-ech.com) instead of the real one, so this "
         f"rule cannot tell one site on that provider from another. Pair "
-        f"name rules with `observe dns_responses` on the clients' DNS"),
+        f"name rules with `observe dns_responses` on the clients' DNS, "
+        f"or a dns table with `box_resolver = true` where the clients "
+        f"ask this box"),
       span=allow.span))
 
 

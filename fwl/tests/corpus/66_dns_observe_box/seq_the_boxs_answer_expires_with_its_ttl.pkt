@@ -1,0 +1,47 @@
+name: "the box's answer is held for its own TTL, at least ttl_min"
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+    box_resolver = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1"]
+
+sequence:
+  - name: "the box answers with a TTL of 2, held for ttl_min (5)"
+    from_box: true
+    builder: udp(src_ip="192.168.1.1", dst_ip="192.168.1.20", src_port=53, dst_port=40000, dns_name="short.blocked.example", dns_answers="A 203.0.113.10 2")
+    expected: { bpf_action: allow }
+  - name: "three seconds on, it still decides"
+    advance: 3
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50001, dst_port=443, syn=true)
+    expected: { bpf_action: drop }
+  - name: "three more, it has run out"
+    advance: 3
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50002, dst_port=443, syn=true)
+    expected: { bpf_action: allow }
