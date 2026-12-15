@@ -45,6 +45,15 @@ Scenarios (`--only` picks):
             decides is reset, by the tail's drop, as f-l7 decides by the
             entry the park picked, while the name the allow by name
             names gets its answer; put back, the first does too.
+  boxegress the node's own connections, held at the uplink's @tc_egress
+            (the park for the box's own sockets): a name the uplink's
+            rule denies is reset at once from the node, both families,
+            and the server never reads it; another name gets its answer,
+            its bytes sent as frames out of the uplink (link_sent, none
+            refused) with the TTL the node's socket gave them; the pod's
+            connection to the same name, which leaves the uplink
+            forwarded and masqueraded, is not held there; f-l7 gone, the
+            node's held connection is reset at once both ways.
 
 Run as root; it puts itself in network, mount and pid namespaces of its
 own with a private /run, /sys and bpffs (nothing of the host's is
@@ -118,6 +127,7 @@ allow
 
 @tc_egress(uplink)
 drop if pkt.proto == tcp and pkt.dst_port == 9
+drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".node-bad.example"
 allow
 """
 # The deny rules' index in the pods block, as drop events name them.
@@ -125,6 +135,8 @@ SNI_RULE = 0
 HOST_RULE = 1
 # The datapath tail's drop (after `allow if pkt.endpoint in senders`).
 TAIL_DROP_RULE = 4
+# The uplink's @tc_egress rule by name, the node's own connections.
+NODE_SNI_RULE = 1
 
 check = gw.check
 
@@ -268,10 +280,11 @@ class Bench(gw.Bench):
          "entries": [str(POD_IDENT)]}]}).encode())
     return pod, up, tables
 
-  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts=""):
-    """curl from the pod: (exit code, body, seconds)."""
+  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts="",
+           ns=None):
+    """curl from the pod (or `ns`): (exit code, body, seconds)."""
     return super().curl(url, name, port, addr=addr, timeout=timeout,
-                        opts=opts)
+                        opts=opts, ns=ns)
 
   def server_peers(self, svc):
     """The addresses the server saw connections of `svc` from."""
@@ -569,6 +582,133 @@ def scenario_tail(b):
         rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
 
 
+class Here:
+  """The node: this process's namespace, as a bench namespace runs."""
+
+  @staticmethod
+  def run(cmd, check_rc=False):
+    """Runs a command line here."""
+    return sh(cmd, check_rc=check_rc)
+
+
+def _ttls(pcap, src, dport):
+  """The TTL or hop limit of every TCP segment with data from `src` to
+  `dport` in an Ethernet pcap file."""
+  import ipaddress
+  import struct
+  out = []
+  with open(pcap, "rb") as f:
+    data = f.read()
+  at = 24
+  while at + 16 <= len(data):
+    caplen = struct.unpack_from("<I", data, at + 8)[0]
+    frame = data[at + 16:at + 16 + caplen]
+    at += 16 + caplen
+    if len(frame) < 34:
+      continue
+    etype = struct.unpack_from(">H", frame, 12)[0]
+    if etype == 0x0800:
+      ip = frame[14:]
+      ihl = (ip[0] & 0x0F) * 4
+      if ip[9] != 6 or str(ipaddress.ip_address(ip[12:16])) != src:
+        continue
+      tcp, ttl, total = ip[ihl:], ip[8], struct.unpack_from(">H", ip, 2)[0]
+      paylen = total - ihl - (tcp[12] >> 4) * 4
+    elif etype == 0x86DD:
+      ip = frame[14:]
+      if ip[6] != 6 or str(ipaddress.ip_address(ip[8:24])) != src:
+        continue
+      tcp, ttl = ip[40:], ip[7]
+      paylen = struct.unpack_from(">H", ip, 4)[0] - (tcp[12] >> 4) * 4
+    else:
+      continue
+    if struct.unpack_from(">H", tcp, 2)[0] == dport and paylen > 0:
+      out.append(ttl)
+  return out
+
+
+def scenario_boxegress(b):
+  """The node's own connections, held at the uplink's @tc_egress."""
+  print("boxegress: the node's own connections, decided by name at the "
+        "uplink's @tc_egress")
+  here = Here()
+  cap = os.path.join(b.work, "server-box.pcap")
+  ps = b.server.popen([sys.executable, PKTCMP, "capture", "eth0", cap],
+                      stdout=subprocess.PIPE, text=True)
+  ps.stdout.readline()
+  before = b.counters()
+  stats = b.park_stats()
+  for addr, fam in ((SERVER4, "IPv4"), (SERVER6, "IPv6")):
+    rc, body, took = b.curl("https://www.node-ok.example/",
+                            "www.node-ok.example", 443, addr=addr, ns=here)
+    # At once: the socket counts a held segment sent (the park consumes
+    # it), and takes the server's answer to f-l7's copy of it; were it
+    # told NET_XMIT_DROP it would wait for its probe timer.
+    check(f"{fam}: from the node, an allowed name gets its answer at once",
+          rc == 0 and "sni=www.node-ok.example" in body and took < 0.5,
+          f"curl {rc} {body!r} in {took:.3f}s")
+    rc, _, took = b.curl("https://x.node-bad.example/",
+                         "x.node-bad.example", 443, addr=addr, ns=here)
+    check(f"{fam}: from the node, a denied name fails at once (curl 35, "
+          "a RST)", rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  time.sleep(0.5)
+  ps.send_signal(signal.SIGTERM)
+  ps.wait(timeout=5)
+  recs = [r for r in b.server_records() if r.get("svc") == "tls"]
+  check("the server never read a denied hello of the node's",
+        not any(r.get("sni") == "x.node-bad.example" for r in recs), recs)
+  check("no server socket is left established",
+        not b.established_on_server(443), b.established_on_server(443))
+  after_stats = b.park_stats()
+  check("the park held them (copies, no refusal by the link guard)",
+        after_stats.get("copy", 0) - stats.get("copy", 0) >= 4 and
+        after_stats.get("link_refused", 0) == 0, (stats, after_stats))
+  after = b.counters()
+  sent = after.get("packets_sent", 0) - before.get("packets_sent", 0)
+  linked = after.get("link_sent", 0) - before.get("link_sent", 0)
+  fell = after.get("link_fallback", 0) - before.get("link_fallback", 0)
+  check("f-l7 sent the allowed bytes as frames out of the uplink "
+        "(link_sent, the denied ones' RSTs to the server as well), none "
+        "by the raw socket for want of a record (link_fallback)",
+        sent >= 2 and linked >= sent and fell == 0, (sent, linked, fell))
+  for src, fam in ((NODE4, "IPv4"), (NODE6, "IPv6")):
+    ttls = _ttls(cap, src, 443)
+    check(f"{fam}: the server got the node's bytes with the TTL its "
+          "socket gave them (64), not one less",
+          ttls and set(ttls) == {64}, ttls)
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("a drop event names the uplink, its rule and the name", any(
+      e.get("name") == "x.node-bad.example" and e.get("zone") == "uplink"
+      and e.get("rule_index") == NODE_SNI_RULE for e in evs), evs)
+  stats = b.park_stats()
+  rc, body, _ = b.curl("https://x.node-bad.example/", "x.node-bad.example",
+                       443)
+  check("the pod's connection to that name gets its answer: forwarded, "
+        "it is not the node's own", rc == 0 and
+        "sni=x.node-bad.example" in body, f"curl {rc} {body!r}")
+  after_stats = b.park_stats()
+  check("held once, at the pod's veth", after_stats.get("syn", 0) -
+        stats.get("syn", 0) == 1, (stats, after_stats))
+  b.stop_l7()
+  time.sleep(1.3)
+  stats = b.park_stats()
+  try:
+    rc, _, took = b.curl("https://www.node-ok.example/",
+                         "www.node-ok.example", 443, ns=here)
+    check("f-l7 gone: the node's held connection fails at once",
+          rc in (35, 56) and took < 1.0, f"curl {rc} in {took:.3f}s")
+    time.sleep(0.3)
+    check("and leaves no server socket established",
+          not b.established_on_server(443), b.established_on_server(443))
+    after_stats = b.park_stats()
+    check("the park sent a RST to each side",
+          after_stats.get("tc_rst_server", 0) > stats.get("tc_rst_server", 0)
+          and after_stats.get("tc_rst_client", 0) >
+          stats.get("tc_rst_client", 0), (stats, after_stats))
+  finally:
+    check("f-l7 restarted and handed off", b.start_l7())
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -580,6 +720,7 @@ SCENARIOS = {
     "failmode": scenario_failmode,
     "tonode": scenario_tonode,
     "tail": scenario_tail,
+    "boxegress": scenario_boxegress,
 }
 
 
@@ -621,8 +762,10 @@ def main():
     bundle = b.compile(POLICY)
     with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as f:
       l7 = json.load(f)["l7"]
-    check("the bundle holds at the pods' @tc_ingress, with no companion",
+    check("the bundle holds at the pods' @tc_ingress and the uplink's "
+          "@tc_egress, with no companion",
           l7["zones"]["pods"].get("hook") == "tc_ingress" and
+          l7["zones"]["uplink"].get("hook") == "tc_egress" and
           not l7["companions"], l7)
     check("fwd loads a policy with L7 rules in an endpoints zone",
           b.start_fwd(bundle), b.fwd_text()[-2000:])

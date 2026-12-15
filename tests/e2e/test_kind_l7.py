@@ -61,10 +61,24 @@ def test_a_dropped_quic_datagram_reads_as_a_timeout():
 def test_the_workloads_pin_a_client_of_each_kind_to_each_node():
   items = kind_l7.workloads(["a", "b"], "f-compiler:x")["items"]
   pods = {i["metadata"]["name"]: i for i in items if i["kind"] == "Pod"}
-  assert set(pods) == {"tls-0", "plain-0", "tls-1", "plain-1", "srv"}
+  assert set(pods) == {"tls-0", "plain-0", "host-0", "tls-1", "plain-1",
+                       "host-1", "srv"}
   assert pods["tls-1"]["spec"]["nodeName"] == "b"
   assert pods["srv"]["spec"]["nodeName"] == "b"
   assert pods["tls-0"]["metadata"]["labels"] == {"role": "tls"}
+  # The node's own connections (L18, L19): a hostNetwork pod a node.
+  assert pods["host-1"]["spec"]["hostNetwork"] is True
+  assert pods["host-1"]["spec"]["nodeName"] == "b"
+  assert "hostNetwork" not in pods["tls-0"]["spec"]
+
+def test_the_nodes_policy_drops_by_name_at_the_uplink_alone():
+  spec = kind_l7.NODES_NO_EVIL["spec"]
+  assert "podSelector" not in spec and "nodeSelector" not in spec
+  assert "@tc_egress(uplink)" in spec["policy"]
+  assert "tls.sni in evil" in spec["policy"]
+  host = kind_l7.HOST_PODS["spec"]
+  assert host["podSelector"] == {"matchLabels": {"role": "host"}}
+  assert "@tc_ingress(pods)" in host["policy"]
 
 def test_a_reset_must_come_within_a_second():
   results = {}
