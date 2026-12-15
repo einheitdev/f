@@ -10320,7 +10320,8 @@ def main():
                        "updates, ssh, account, access, paste, policydir, "
                        "rules, backups, "
                        "history, "
-                       "settings-look, names, as --user, who is an admin")
+                       "settings-look, names, proxies, verdict, hairpin, "
+                       "as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -10437,6 +10438,11 @@ def main():
     if "names" in only:
       import e2e_names  # pylint: disable=import-outside-toplevel
       e2e_names.run(c, args, url, password, sys.modules[__name__])
+    # The gateway's Layer 7 operator surface (tests/ui/e2e_gateway_l7.py).
+    if only & {"proxies", "verdict", "hairpin"}:
+      import e2e_gateway_l7  # pylint: disable=import-outside-toplevel
+      e2e_gateway_l7.run(c, args, url, password, sys.modules[__name__],
+                         only)
     # The time range picker (tests/ui/e2e_timerange.py).
     if "timerange" in only:
       import e2e_timerange  # pylint: disable=import-outside-toplevel

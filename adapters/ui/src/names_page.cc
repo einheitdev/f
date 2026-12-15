@@ -327,7 +327,10 @@ auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,
                                       CountOf(r, "guard"),
                                       CountOf(r, "released"))
                         : std::string("-"));
-    if (j.value("bypassed", int64_t{0}) > 0) {
+    // fd says null for what it has not counted yet (f-l7 between a
+    // policy and its first report).
+    const auto bypassed = j.value("bypassed", json());
+    if (bypassed.is_number() && bypassed.get<int64_t>() > 0) {
       fact("Let through uninspected", Count(j.value("bypassed", json())),
            "warn");
     }

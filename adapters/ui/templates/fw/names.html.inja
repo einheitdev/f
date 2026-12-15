@@ -101,8 +101,8 @@
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg><span>What decides a connection</span>
         <button type="button" class="c-info" popovertarget="names-ask-about" aria-label="About this question" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="names-ask-about" popover>The loaded policy's own interpreter is run on a connection's first packet, with the tables, and what each client resolved, as fd holds them now; nothing is sent. Give the name the client would send (the server name of a TLS connection, the Host of an HTTP request) to see which rule f-l7 decides it by; without one, the rules its name decides between. Leave the zone out and the box finds the one it reaches the source by. The same from the CLI: <span class="c-inline-code">einheit-f show verdict --from 192.168.1.20 --to 203.0.113.9:443/tcp --sni www.example.org</span></span>
       </div>
-      <div class="c-panel-body c-stack">
-        <form class="c-form" id="names-ask-form" method="get" action="/policy/names" autocomplete="off">
+      <div class="c-panel-body c-pad">
+        <form class="c-form" id="names-ask-form" method="get" action="/policy/names#names-ask" autocomplete="off">
           <div class="c-fields">
             <label class="c-fld"><span>From</span>
               <input name="from" data-w="ip" value="{{ ask.from }}" placeholder="192.168.1.20" spellcheck="false"></label>

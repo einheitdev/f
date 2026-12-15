@@ -89,7 +89,7 @@
               <input name="from" data-w="ip4-or-cidr4" data-w-msg="'{}' is not an IPv4 address or prefix (203.0.113.0/24)" placeholder="anyone"></label>
             <label class="c-fld"><span>Target address</span>
               <input name="target" spellcheck="false" placeholder="10.10.0.20"></label>
-            <label class="c-tick" id="forward-hairpin"><input type="checkbox" name="hairpin" value="on"><span>Also from inside: the target's own zone reaches it by the public address</span></label>
+            <label class="c-tick" id="forward-hairpin"><input type="checkbox" name="hairpin" value="on" style="width: 20px; height: 20px"><span>Also from inside: the target's own zone reaches it by the public address</span></label>
             <label class="c-fld"><span>Public address<small class="c-fld-q">optional</small></span>
               <input name="hairpin_public" data-w="ipv4" placeholder="this box's address on the zone" spellcheck="false"></label>
             <label class="c-fld"><span>Target port</span>

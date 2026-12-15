@@ -188,6 +188,21 @@ TEST(NamesView, FdDownIsNotOff) {
   EXPECT_FALSE(Has(page, "Filtering by name is off")) << page;
 }
 
+TEST(NamesView, CountsFdHasNotYetMadeAreNotAFault) {
+  // As fd answers between a policy load and f-l7's first report: the
+  // counts it has not made are null (seen on a dev box, where the page
+  // answered 500).
+  auto st = Status("up");
+  for (const char* k : {"bypassed", "drops", "held", "fail_mode_resets",
+                        "fast_open_stripped", "to_the_box",
+                        "heartbeat_age_ms"}) {
+    st[k] = nullptr;
+  }
+  json v;
+  EXPECT_NO_THROW(v = NamesView(Ok(st), Ok(Flows()), true, ""));
+  EXPECT_NO_THROW(Render(v));
+}
+
 TEST(NamesAsk, TheFormIsTheWordsShowVerdictTakes) {
   EXPECT_EQ(NamesAskWords({{"from", "192.168.1.20"},
                            {"to", "203.0.113.9:443"},
@@ -260,7 +275,8 @@ TEST(NamesAsk, TheAnswerSaysWhoDecidesAndHow) {
                  {"zone", ""}, {"answer", a}};
   auto html = Render(page);
   for (const char* want :
-       {"id=\"names-ask-form\" method=\"get\" action=\"/policy/names\"",
+       {"id=\"names-ask-form\" method=\"get\" "
+        "action=\"/policy/names#names-ask\"",
         "name=\"ask_name\" value=\"www.example.com\"",
         "<option value=\"host\" selected>HTTP host</option>",
         "id=\"names-ask-answer\" data-state=\"info\"",
