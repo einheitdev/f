@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -167,8 +168,36 @@ auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
   return out.first(kEtherHeader + packet.size());
 }
 
+auto HopGivenBack(std::span<const uint8_t> packet, std::span<uint8_t> out)
+    -> std::span<const uint8_t> {
+  if (packet.empty() || packet.size() > out.size()) {
+    return {};
+  }
+  uint8_t version = packet[0] >> kVersionShift;
+  if ((version != kVersion4 || packet.size() < kIpv4Min) &&
+      (version != kVersion6 || packet.size() < kIpv6Len)) {
+    return {};
+  }
+  std::ranges::copy(packet, out.begin());
+  auto own = out.first(packet.size());
+  if (!OneHopBack(own)) {
+    return {};
+  }
+  return own;
+}
+
 auto RawSender::Send(std::span<const uint8_t> packet, const Hop& hop)
     -> SendResult {
+  if (hop.local) {
+    // The box's own flow: built one hop down, as forwarding would have
+    // taken it, and nothing forwards it. One buffer a thread, as for a
+    // frame.
+    thread_local std::vector<uint8_t> back(kFrameMax);
+    packet = HopGivenBack(packet, back);
+    if (packet.empty()) {
+      return SendResult::kFailed;
+    }
+  }
   if (hop.link && link_ >= 0 && SendLink(packet, *hop.link)) {
     return SendResult::kLink;
   }

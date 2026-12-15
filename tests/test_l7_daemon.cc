@@ -70,6 +70,7 @@ struct Sent {
   Bytes packet;
   uint32_t ifindex = 0;
   std::optional<LinkHop> link;
+  bool local = false;
 };
 
 class FakeSender : public Sender {
@@ -77,7 +78,7 @@ class FakeSender : public Sender {
   auto Send(std::span<const uint8_t> packet, const Hop& hop)
       -> SendResult override {
     sent.push_back({Bytes(packet.begin(), packet.end()), hop.ifindex,
-                    hop.link});
+                    hop.link, hop.local});
     if (hop.link && !refuse_link) {
       return SendResult::kLink;
     }
@@ -200,6 +201,7 @@ struct CopySpec {
   uint32_t egress = kWanIf;
   uint16_t id = 0x100;
   uint16_t tail = 0;
+  uint8_t flags = 0;
 };
 
 /// A ring record: the event header, then the packet from its IP header.
@@ -223,6 +225,7 @@ auto Record(const CopySpec& c) -> Bytes {
   ev.base_seq = c.base;
   ev.ifindex = kLanIf;
   ev.egress_ifindex = c.egress;
+  ev.flags = c.flags;
   ev.l4_off = 20;
   ev.len = static_cast<uint16_t>(pkt.size());
   ev.tail = c.tail;
@@ -463,6 +466,38 @@ TEST_F(LinkTest, ADenysServerRstsGoOnTheLinkAndTheClientsByTheRoute) {
   EXPECT_FALSE(rsts[1].link.has_value());
   EXPECT_EQ(rsts[1].ifindex, kLanIf);
   EXPECT_EQ(shared->counters.rsts.load(), 2U);
+}
+
+TEST_F(LinkTest, TheBoxsOwnFlowsBytesGoWithTheHopGivenBack) {
+  // A copy of a park at an endpoints zone's @tc_egress: the frame was
+  // the one leaving, so the link is the uplink with the stack's own
+  // MACs, and nothing forwards it.
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .flags = kFlagLocal});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  ASSERT_TRUE(sender.sent[0].link.has_value());
+  EXPECT_TRUE(sender.sent[0].local);
+}
+
+TEST_F(LinkTest, AForwardedFlowsBytesAreOneHopDown) {
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_FALSE(sender.sent[0].local);
+}
+
+TEST_F(LinkTest, TheBoxsOwnFlowsRstsKeepTheirOwnTtl) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  Feed({.ack = 777,
+        .payload = Str(testing::TypicalHello("x.bad.example")),
+        .flags = kFlagLocal});
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 2U);
+  EXPECT_FALSE(rsts[0].local);
+  EXPECT_FALSE(rsts[1].local);
 }
 
 TEST_F(LinkTest, AGuardsResendGoesOnTheLinkRecordedNow) {

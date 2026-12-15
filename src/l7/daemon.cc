@@ -322,7 +322,7 @@ auto Worker::Retained() const -> size_t {
 }
 
 auto Worker::ServerHop(const Flow& flow) const -> Hop {
-  Hop hop{.ifindex = flow.egress_ifindex};
+  Hop hop{.ifindex = flow.egress_ifindex, .local = flow.local};
   if (maps_.hops != nullptr) {
     hop.link = maps_.hops->Lookup(flow.key);
   }
@@ -330,7 +330,7 @@ auto Worker::ServerHop(const Flow& flow) const -> Hop {
 }
 
 auto Worker::ServerHop(const QuicFlow& flow) const -> Hop {
-  Hop hop{.ifindex = flow.egress_ifindex};
+  Hop hop{.ifindex = flow.egress_ifindex, .local = flow.local};
   if (maps_.hops != nullptr) {
     hop.link = maps_.hops->Lookup(flow.key);
   }
@@ -455,6 +455,7 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
     Flow late(ev.base_seq);
     late.key = ev.key;
     late.egress_ifindex = ev.egress_ifindex;
+    late.local = (ev.flags & kFlagLocal) != 0;
     Resend(late, 0, copy, &c.late_reinjected);
     return;
   }
@@ -472,6 +473,7 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
   flow.zone_id = ev.zone_id;
   flow.ingress_ifindex = ev.ifindex;
   flow.egress_ifindex = ev.egress_ifindex;
+  flow.local = (ev.flags & kFlagLocal) != 0;
   flow.tail = ev.tail;
   flow.created_ns = now_ns;
   flow.progress_ns = now_ns;
@@ -678,9 +680,12 @@ void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
   // or what an earlier one did.
   rsts.frozen = std::max(flow.re.Frozen(), flow.lost);
   rsts.client_ack = flow.client_ack;
+  // A RST is built with its own TTL, not one hop down.
+  Hop server = ServerHop(flow);
+  server.local = false;
   RstSink sink(sender_, flow.wire,
                {.client = Hop{.ifindex = flow.ingress_ifindex},
-                .server = ServerHop(flow)},
+                .server = server},
                &c);
   BuildDenyRsts(rsts, sink);
   Bump(c.denied);

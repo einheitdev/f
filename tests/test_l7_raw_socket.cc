@@ -72,6 +72,48 @@ TEST(BuildFrame, NeitherFamilyOrShortIsNoFrame) {
   EXPECT_TRUE(BuildFrame({}, Hop9(), buf).empty());
 }
 
+TEST(HopGivenBack, TheTtlIsOneMoreAndTheChecksumRight) {
+  // An IPv4 header at TTL 63, as f-l7 builds a held segment of the
+  // box's own flow from one its socket sent at 64.
+  std::vector<uint8_t> packet = {0x45, 0, 0, 20, 0, 1, 0x40, 0, 63, 6,
+                                 0,    0, 10, 0, 0, 1, 10,   0, 0, 2};
+  std::vector<uint8_t> buf(64);
+  auto back = HopGivenBack(packet, buf);
+  ASSERT_EQ(back.size(), 20U);
+  EXPECT_EQ(back[8], 64);
+  // The header sums to all ones with its checksum in place.
+  uint32_t sum = 0;
+  for (size_t i = 0; i < 20; i += 2) {
+    sum += (static_cast<uint32_t>(back[i]) << 8) | back[i + 1];
+  }
+  while ((sum >> 16) != 0) {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+  }
+  EXPECT_EQ(sum, 0xFFFFU);
+  // The packet it was given is not touched.
+  EXPECT_EQ(packet[8], 63);
+}
+
+TEST(HopGivenBack, AnIpv6HopLimitIsOneMore) {
+  auto packet = Packet(6, 60);
+  packet[7] = 63;
+  std::vector<uint8_t> buf(64);
+  auto back = HopGivenBack(packet, buf);
+  ASSERT_EQ(back.size(), 60U);
+  EXPECT_EQ(back[7], 64);
+}
+
+TEST(HopGivenBack, NoneForTheLargestTtlAShortBufferOrNoIp) {
+  std::vector<uint8_t> buf(64);
+  auto at255 = Packet(6, 60);
+  at255[7] = 255;
+  EXPECT_TRUE(HopGivenBack(at255, buf).empty());
+  std::vector<uint8_t> small(59);
+  EXPECT_TRUE(HopGivenBack(Packet(6, 60), small).empty());
+  EXPECT_TRUE(HopGivenBack(Packet(5, 60), buf).empty());
+  EXPECT_TRUE(HopGivenBack({}, buf).empty());
+}
+
 TEST(BuildFrame, APacketLongerThanTheBufferIsNoFrame) {
   std::vector<uint8_t> buf(14 + 59);
   EXPECT_TRUE(BuildFrame(Packet(4, 60), Hop9(), buf).empty());

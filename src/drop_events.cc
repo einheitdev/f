@@ -228,11 +228,12 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
     if (l7 && rec.rule_index == kDropRuleL7Refused) break;
     if (p.zone == ev.zone) name_rule(p.rules);
   }
-  // An f-l7 record of an endpoints zone names a rule of its @tc_ingress
-  // block, where the park is (as flow_events.cc names a flow's).
+  // An f-l7 record of an endpoints zone names a rule of the block its
+  // park is in: its @tc_ingress, or its @tc_egress where the park holds
+  // the box's own flows (as flow_events.cc names a flow's).
   for (const auto& p : bundle.endpoint_programs) {
     if (other || !l7 || rec.rule_index == kDropRuleL7Refused) break;
-    if (p.zone == ev.zone && p.hook == TcHook::kIngress) {
+    if (p.zone == ev.zone && p.hook == L7ParkHook(bundle, p.zone)) {
       name_rule(p.rules);
     }
   }

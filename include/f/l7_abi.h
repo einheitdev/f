@@ -62,6 +62,10 @@ inline constexpr uint8_t kFamilyIpv6 = 6;
 
 /// An event's `flags`: the copy holds less of the packet than it has.
 inline constexpr uint8_t kFlagTruncated = 0x01;
+/// ... and the packet is one the box's own socket sent (a park at an
+/// endpoints zone's @tc_egress, `l7_abi.FLAG_LOCAL`): nothing forwards
+/// it, so its flow's bytes go out with the TTL or hop limit they have.
+inline constexpr uint8_t kFlagLocal = 0x02;
 
 /// Bounds (LAYER7_REDESIGN.md § 2.3, § 2.7, § 10).
 inline constexpr size_t kCopyMax = 8192;

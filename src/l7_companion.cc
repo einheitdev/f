@@ -97,10 +97,11 @@ auto ParseL7Companions(const nlohmann::json& manifest)
   }
   for (const auto& [zone, held] :
        l7.value("zones", nlohmann::json::object()).items()) {
-    // A park at an endpoints zone's @tc_ingress strips and resets
-    // itself: no companion goes beside it.
+    // A park at an endpoints zone's @tc_ingress or @tc_egress strips
+    // and resets itself: no companion goes beside it.
     if (held.is_object() &&
-        held.value("hook", std::string{}) == kParkAtTcIngress) {
+        (held.value("hook", std::string{}) == kParkAtTcIngress ||
+         held.value("hook", std::string{}) == kParkAtTcEgress)) {
       continue;
     }
     if (!comps.contains(zone) || !comps[zone].is_object()) {

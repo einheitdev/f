@@ -616,6 +616,13 @@ struct ZoneBundleHandles {
   bool xdp_features_known = false;
 };
 
+/// The hook of endpoints zone `zone`'s park, by the manifest's
+/// `l7.zones`: @tc_egress where it says so (the box's own flows, fwl's
+/// `out_park`), else @tc_ingress. What an f-l7 drop or flow record of
+/// the zone names a rule of.
+auto L7ParkHook(const ZoneBundleHandles& bundle, std::string_view zone)
+    -> TcHook;
+
 /// Every interface a loaded bundle is attached to, zone by zone, in
 /// manifest order. What IfaceMgr records after a load or a reload.
 auto AttachedIfindexes(const ZoneBundleHandles& handles)

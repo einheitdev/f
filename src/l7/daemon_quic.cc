@@ -116,6 +116,7 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
     QuicFlow& flow = quic_flows_.try_emplace(id).first->second;
     flow.base = ev.base_seq;
     flow.key = ev.key;
+    flow.local = (ev.flags & kFlagLocal) != 0;
     flow.wire = ev.wire.family != 0 ? ev.wire : ev.key;
     flow.zone_id = ev.zone_id;
     flow.created_ns = now_ns;

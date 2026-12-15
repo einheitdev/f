@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "f/bpf_loader.h"
 #include "f/l7_companion.h"
 
 namespace f {
@@ -148,6 +149,28 @@ TEST(L7CompanionSpecTest, AParkAtTcIngressHasNone) {
   EXPECT_EQ(c->size(), 1U);
   EXPECT_TRUE(c->contains("lan"));
   EXPECT_FALSE(c->contains("pods"));
+}
+
+TEST(L7CompanionSpecTest, AParkAtTcEgressHasNone) {
+  // An uplink's park for the box's own connections: the same.
+  auto c = ParseL7Companions(Manifest(R"({"l7":{
+      "zones":{"uplink":{"zone_id":1,"hook":"tc_egress"}},
+      "companions":{}}})"));
+  ASSERT_TRUE(c.has_value()) << c.error();
+  EXPECT_TRUE(c->empty());
+}
+
+TEST(L7ParkHookTest, TheManifestSaysWhichBlockHolds) {
+  ZoneBundleHandles b;
+  EXPECT_EQ(L7ParkHook(b, "pods"), TcHook::kIngress);
+  b.l7_manifest = nlohmann::json::parse(R"({
+      "zones":{"pods":{"zone_id":1,"hook":"tc_ingress"},
+               "uplink":{"zone_id":2,"hook":"tc_egress"},
+               "lan":{"zone_id":3}}})");
+  EXPECT_EQ(L7ParkHook(b, "pods"), TcHook::kIngress);
+  EXPECT_EQ(L7ParkHook(b, "uplink"), TcHook::kEgress);
+  EXPECT_EQ(L7ParkHook(b, "lan"), TcHook::kIngress);
+  EXPECT_EQ(L7ParkHook(b, "nowhere"), TcHook::kIngress);
 }
 
 TEST(L7CompanionSpecTest, AnXdpParkStillNeedsOne) {

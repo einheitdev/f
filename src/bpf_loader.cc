@@ -196,6 +196,21 @@ auto TcHookName(TcHook hook) -> std::string_view {
   return hook == TcHook::kIngress ? "tc_ingress" : "tc_egress";
 }
 
+auto L7ParkHook(const ZoneBundleHandles& bundle, std::string_view zone)
+    -> TcHook {
+  const auto& l7 = bundle.l7_manifest;
+  if (!l7.is_object() || !l7.contains("zones") || !l7["zones"].is_object()) {
+    return TcHook::kIngress;
+  }
+  auto it = l7["zones"].find(std::string(zone));
+  if (it == l7["zones"].end() || !it->is_object()) {
+    return TcHook::kIngress;
+  }
+  return it->value("hook", std::string{}) == TcHookName(TcHook::kEgress)
+             ? TcHook::kEgress
+             : TcHook::kIngress;
+}
+
 auto IsSockHook6(SockHook hook) -> bool {
   return hook == SockHook::kConnect6 || hook == SockHook::kSendmsg6 ||
          hook == SockHook::kRecvmsg6 || hook == SockHook::kGetpeername6;

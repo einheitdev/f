@@ -339,7 +339,9 @@ auto GetL7(const Engine& e, const std::string& payload) -> std::string {
   std::map<std::string, const ZoneRules*> rules;
   for (const auto& p : e.zone_bundle.programs) rules[p.zone] = &p.rules;
   for (const auto& p : e.zone_bundle.endpoint_programs) {
-    if (p.hook == TcHook::kIngress) rules[p.zone] = &p.rules;
+    if (p.hook == L7ParkHook(e.zone_bundle, p.zone)) {
+      rules[p.zone] = &p.rules;
+    }
   }
   const auto& src = e.zone_bundle.policy_source;
   PlaceL7FlowRules(&j, e.l7.Zones(), rules,

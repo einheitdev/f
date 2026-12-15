@@ -53,6 +53,9 @@ struct L7CompanionSpec {
 /// Such a park strips a Fast Open SYN and sends the fail-closed RSTs
 /// itself, so it has no companion.
 inline constexpr std::string_view kParkAtTcIngress = "tc_ingress";
+/// ... and of one whose park is in its @tc_egress object, which holds
+/// the box's own flows and needs no companion either.
+inline constexpr std::string_view kParkAtTcEgress = "tc_egress";
 
 /// The holding zones' companions from a manifest's `l7` section, by
 /// zone, but for a zone whose park is at @tc_ingress. Empty for a bundle

@@ -96,10 +96,14 @@ class NameBudget {
 /// sends it out of (0: where the route says), by the raw socket. With
 /// `link`, it goes as a whole frame on that link instead, as the
 /// datapath forwarded the flow's own segments (`fwl_l7_hop`), and by
-/// the raw socket only if that send fails.
+/// the raw socket only if that send fails. `local`: the flow is one the
+/// box's own socket opened (the copies' `kFlagLocal`), which nothing
+/// forwards: its packets, built one hop down as forwarding would take
+/// them, go out with that hop given back.
 struct Hop {
   uint32_t ifindex = 0;
   std::optional<LinkHop> link;
+  bool local = false;
 };
 
 /// How a packet left, or that it did not.
@@ -352,6 +356,8 @@ class Worker {
     uint32_t zone_id = 0;
     uint32_t ingress_ifindex = 0;
     uint32_t egress_ifindex = 0;
+    /// The box's own socket opened it (`kFlagLocal`).
+    bool local = false;
     uint32_t client_ack = 0;
     /// The `tail` of the flow's latest copy event (eval.h, FlowView).
     uint16_t tail = 0;
@@ -399,6 +405,8 @@ class Worker {
     uint32_t zone_id = 0;
     uint32_t ingress_ifindex = 0;
     uint32_t egress_ifindex = 0;
+    /// The box's own socket opened it (`kFlagLocal`).
+    bool local = false;
     uint16_t tail = 0;
     uint64_t created_ns = 0;
     /// This f-l7 wrote the flow's ALLOW, and when.

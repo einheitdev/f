@@ -69,6 +69,14 @@ auto MakeLinkSocket(uint32_t mark) -> std::expected<int, std::string>;
 auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
                 std::span<uint8_t> out) -> std::span<const uint8_t>;
 
+/// `packet` with its TTL or hop limit one more than f-l7 built it (the
+/// IPv4 header's checksum made again), copied into `out`: a packet of
+/// the box's own flow (`Hop::local`), which nothing forwards, leaves
+/// with the TTL its socket gave it. Empty for a packet that is neither
+/// IPv4 nor IPv6, longer than `out`, or at a TTL of 255.
+auto HopGivenBack(std::span<const uint8_t> packet, std::span<uint8_t> out)
+    -> std::span<const uint8_t>;
+
 /// A `Sender` over the sockets, which it does not own. `link` is the
 /// packet socket, -1 for none: every packet then goes by the raw ones.
 class RawSender : public Sender {

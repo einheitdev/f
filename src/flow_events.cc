@@ -159,7 +159,7 @@ auto NameFlowRecord(const FlowRecord& rec, const ZoneBundleHandles& bundle,
   }
   for (const auto& p : bundle.endpoint_programs) {
     if (other || !l7) break;
-    if (p.zone == ev.zone && TcHookName(p.hook) == "tc_ingress") {
+    if (p.zone == ev.zone && p.hook == L7ParkHook(bundle, p.zone)) {
       name_l7(p.rules);
     }
   }
