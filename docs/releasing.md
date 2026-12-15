@@ -32,10 +32,11 @@ Put it back to 128 when done. Check the disk (`df -h /var /tmp`): every cluster 
 tests/e2e/release_check.py --kind KIND --kubectl KUBECTL --helm HELM \
   --image docker.io/library/f:XYZrc \
   --compiler-image docker.io/library/f-compiler:XYZrc \
-  --cache ~/.cache/f-conformance --prefix relXYZ --work WORK -j 2
+  --cache ~/.cache/f-conformance --prefix relXYZ --work WORK -j 2 \
+  --proxy-image docker.io/library/f-e2e-haproxy:XYZrc
 ```
 
-Run `tests/e2e`'s unit tests after committing the version: one reads the committed tree (`git archive HEAD`) and fails on a `VERSION` that differs from it. Give `--helm`, or the `ops-helm*` jobs are left out. `--prefix` names the clusters (`relXYZ-<job>`); every job keeps its kubeconfig in `WORK/<job>`, so `~/.kube/config` is never touched. The quickstart's page usually changes with the release (below), so run the `quickstart` job alone first, fix the page until it passes, then the rest.
+Run `tests/e2e`'s unit tests after committing the version: one reads the committed tree (`git archive HEAD`) and fails on a `VERSION` that differs from it. Give `--helm`, or the `ops-helm*` jobs are left out, and `--proxy-image`, or the `l7-proxy*` jobs are: an image in docker with Debian's `haproxy` at `/usr/sbin` (a root file system with it, `docker import`ed), which the job loads into its cluster. `--prefix` names the clusters (`relXYZ-<job>`); every job keeps its kubeconfig in `WORK/<job>`, so `~/.kube/config` is never touched. The quickstart's page usually changes with the release (below), so run the `quickstart` job alone first, fix the page until it passes, then the rest.
 
 It runs every job below, two clusters at a time (`-j`). Do not run four: with four clusters at once on one workstation, etcd timed out (`etcdserver: request timed out`) and failed specs that passed alone. Each conformance cluster takes about 3.5 GB of disk under Docker's root: with less than about 8 GB free there, run `-j 1` (0.15.0's check took just under two hours that way). Each job logs to `<work>/<job>.log` and prints a `RESULT` line; `--list` prints every job's commands without running anything, and naming jobs runs only those, which is how a failed job is run again alone.
 
@@ -44,6 +45,7 @@ It runs every job below, two clusters at a time (`-j`). Do not run four: with fo
 | `conf-ds`, `conf-tun`, `conf-v6`, `conf-wg` | the upstream sig-network suites ([conformance.md](conformance.md)) on a dual-stack cluster, with `routing: tunnel`, IPv6-only, and with WireGuard; on `conf-ds` and `conf-wg` every agent also compares each incremental pass with a full translation (`F_VERIFY_INCREMENTAL=1`) and none may differ |
 | `conf-dsr` | the suites with `nodeport-mode=dsr`, then `kind_dsr.py` |
 | `cni`, `dualstack`, `encap`, `flows`, `fqdn`, `lb`, `masq`, `masq-ds`, `observe`, `services`, `socklb`, `socklb-tun` | each `tests/e2e/kind_*.py` script |
+| `l7`, `l7-tun`, `l7-wg`, and with `--proxy-image` `l7-proxy`, `l7-proxy-tunwg` | `kind_l7.py`: f-l7 in the DaemonSet, FQDNPolicy's `tls` and FirewallPolicy's rules by name, natively, through the tunnel and with WireGuard; `kind_l7_proxy.py`: FirewallPolicy's `proxy to` to HAProxy by port, by name and by destination, beside FQDNPolicy's `tls`, natively and through the tunnel with WireGuard ([kubernetes.md § Handing connections to a proxy](kubernetes.md#handing-connections-to-a-proxy)) |
 | `ops`, `ops-ds`, `ops-wg`, and with `--helm` `ops-helm`, `ops-helm-ds`, `ops-helm-kp` | `kubectl f install`, `status` and `connectivity test`, and the Helm chart with default values, plus on a cluster without kube-proxy the documented `api-host`, `api-port` and `nodeports=1` (kubernetes.md § With Helm, quickstart-kind.md); `ops-helm-kp` keeps kube-proxy |
 | `upgrade`, `upgrade-wg` | `kind_upgrade.py`: the rolling upgrade from the previous release, natively and with WireGuard |
 | `firewall` | `kind_firewall.py`: the FirewallPolicy regressions fixed in 0.12.0 |
