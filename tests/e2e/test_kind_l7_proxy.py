@@ -64,3 +64,35 @@ def test_the_network_policy_admits_dns_and_the_first_web_server():
   cidrs = [b["ipBlock"]["cidr"] for b in to]
   assert cidrs == ["172.18.0.9/32", "fc00::9/128"]
   assert {p["port"] for p in np["spec"]["egress"][0]["ports"]} == {53}
+
+def _checked(text):
+  doc = kp.with_policy(text)
+  c = firewall.check(firewall.FirewallPolicy(doc["metadata"]["name"],
+                                             doc["spec"]))
+  assert c.ok, firewall.format_check(c)
+  return c.embedded
+
+def test_the_policies_by_name_and_by_destination_pass_the_agents_check():
+  by_name = _checked(kp.POLICY_BY_NAME)
+  assert "tls.sni ends_with" in by_name.proxies()[0].emitted
+  by_dst = _checked(kp.policy_by_destination("172.18.0.10", "fc00::a"))
+  assert "pkt.dst_ip6 in [ fc00::a ]" in by_dst.proxies()[0].emitted
+  v4 = kp.policy_by_destination("172.18.0.10", "")
+  assert "dst_ip6" not in v4 and "pkt.dst_ip in [172.18.0.10]" in v4
+  # The original stays as it was.
+  assert kp.FIREWALL["spec"]["policy"] == kp.POLICY_TEXT
+
+def test_the_fqdn_policy_and_the_network_policy_of_p11():
+  assert kp.FQDN_TLS["spec"]["tls"] == {"requireSNIMatch": True}
+  assert kp.FQDN_TLS["spec"]["podSelector"]["matchLabels"] == {
+    "role": "plain"}
+  to = kp.TO_SRV["spec"]["egress"][1]["to"][0]["podSelector"]
+  assert to == {"matchLabels": {"role": "server"}}
+
+def test_the_onward_count_is_read_per_node(monkeypatch):
+  pods = {"n1": {"metadata": {"name": "f-a"}},
+          "n2": {"metadata": {"name": "f-b"}}}
+  monkeypatch.setattr(kp.l7, "f_pods", lambda run: pods)
+  out = {"f-a": {"terminated": {"onward": 3}}, "f-b": {}}
+  monkeypatch.setattr(kp.l7, "fd_l7", lambda run, pod: out[pod])
+  assert kp.onward(None) == {"n1": 3, "n2": 0}
