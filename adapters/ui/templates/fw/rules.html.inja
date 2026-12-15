@@ -126,7 +126,7 @@
           </div>
           <div class="c-fields" id="rule-fields">
             <label class="c-fld"><span>Action</span>
-              <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option><option value="proxy"{% if exists("upstreams") %}{% if length(upstreams) == 0 %} disabled{% endif %}{% else %} disabled{% endif %}>hand to proxy</option></select></label>
+              <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option><option value="proxy"{% if exists("upstreams") %}{% if length(upstreams) == 0 %} disabled{% endif %}{% else %} disabled{% endif %}>hand to proxy{% if exists("upstreams") %}{% if length(upstreams) == 0 %} (declare a proxy below){% endif %}{% endif %}</option></select></label>
             <label class="c-fld" id="f-counter" hidden><span>Counter</span>
               <input name="counter" data-w="ident" placeholder="wan_ssh"></label>
             <label class="c-fld" id="f-upstream" hidden><span>Proxy<small class="c-fld-q">an upstream the policy declares</small></span>
@@ -196,4 +196,72 @@
   </dialog>
 {% endif %}
 {% endfor %}
+{% if exists("upstream_decls") %}{% if length(zones) > 0 %}{% if may_change or length(upstream_decls) > 0 %}
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" id="upstreams" aria-label="Proxies" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><span>Proxies</span>
+        <span class="c-zone-facts"><span>{{ length(upstream_decls) }} declared</span></span>
+        <button type="button" class="c-info" popovertarget="upstreams-about" aria-label="About proxies" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="upstreams-about" popover><p>A proxy of your own (Envoy, HAProxy, Squid) that a rule's <em>hand to proxy</em> gives connections to. f ends the client's connection on the box, reads its first bytes, and connects to the proxy at this address and port, sending a PROXY protocol v2 header first: the client's address, the address it asked for, and the name. The proxy has to accept that header.</p><p>A proxy that rules still hand connections to cannot be deleted: change or remove those rules first. The same from the CLI: <span class="c-inline-code">einheit-f set upstream squid address 10.0.2.5 port 3128</span>, <span class="c-inline-code">einheit-f no upstream squid</span>.</p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_change %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="upstream-new" data-upstream data-form="{&quot;new&quot;: true}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Declare a proxy</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="upstreams-list">
+{% if length(upstream_decls) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><strong>No proxy</strong><p>Declare one to hand connections to it from a rule (<em>hand to proxy</em>).</p></div>
+{% else %}
+        <table class="c-table c-table-wrap">
+          <thead><tr><th>Name</th><th>Address</th><th>Port</th><th>Handed connections by</th>{% if may_change %}<th><span class="c-visually-hidden">Change or delete</span></th>{% endif %}</tr></thead>
+          <tbody>
+{% for u in upstream_decls %}
+            <tr data-upstream-row="{{ u.name }}">
+              <td class="c-nowrap">{{ u.name }}</td>
+              <td class="c-nowrap">{% if u.address != "" %}{{ u.address }}{% else %}<span class="c-muted">see the editor</span>{% endif %}</td>
+              <td class="c-nowrap">{% if u.port != 0 %}{{ u.port }}{% endif %}</td>
+              <td>{% if u.in_use %}{{ u.used }}{% else %}<span class="c-muted">no rule</span>{% endif %}</td>
+{% if may_change %}
+              <td class="c-right c-nowrap">{% if u.editable %}<button type="button" class="c-ibtn" data-tip data-upstream data-form="{{ u.form }}" aria-label="Change proxy {{ u.name }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<a class="c-ibtn" data-tip href="/policy/editor?line={{ u.line }}" aria-label="Open proxy {{ u.name }} in the editor"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></a>{% endif %}<button type="button" class="c-ibtn" data-tip data-post="/policy/rules/edit" data-body="{&quot;op&quot;: &quot;upstream_remove&quot;, &quot;zone&quot;: &quot;{{ zone }}&quot;, &quot;name&quot;: &quot;{{ u.name }}&quot;}" data-confirm="Delete proxy {{ u.name }}?" data-confirm-effect="Its declaration leaves your candidate. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Delete" data-confirm-kind="danger" aria-label="Delete proxy {{ u.name }}"{% if u.in_use %} disabled title="Rules hand it connections ({{ u.used }}): change or remove them first"{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>
+{% endif %}
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% if may_change %}
+  <dialog class="c-sheet" id="upstream-sheet" aria-labelledby="upstream-title" data-post-scope>
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="upstream-title">Declare a proxy</h2>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" id="upstream-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <input type="hidden" name="zone" value="{{ zone }}">
+          <input type="hidden" name="was" value="">
+          <div class="c-fields">
+            <label class="c-fld"><span>Name<small class="c-fld-q">letters, digits and _</small></span>
+              <input name="name" data-w="ident" placeholder="squid" spellcheck="false" data-sheet-focus></label>
+            <label class="c-fld"><span>Address</span>
+              <input name="address" data-w="ip" placeholder="10.0.2.5" spellcheck="false"></label>
+            <label class="c-fld"><span>Port</span>
+              <input name="port" data-w="port" placeholder="3128"></label>
+          </div>
+          <p class="c-hint">f connects to it with a PROXY protocol v2 header first (the client's address, the address it asked for, the name). Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</p>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" id="upstream-save" data-post="/policy/rules/edit" data-body="{&quot;op&quot;: &quot;upstream_set&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+{% endif %}
+{% endif %}{% endif %}{% endif %}
 </div>

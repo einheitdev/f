@@ -1299,6 +1299,51 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   }
 }
 
+TEST(RulesPage, ProxiesAreDeclaredChangedAndDeletedThere) {
+  const auto eng = ConsoleEngine();
+  auto data = RulesPage(true, true);
+  const auto doc = std::string(
+      "upstream squid { address = 10.0.2.5 port = 3128 }\n"
+      "upstream local { address = 127.0.0.1 port = 3129 "
+      "mode = transparent }\n") + kCandidate +
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n";
+  const auto view = BuilderView(doc);
+  data["upstreams"] = view["upstreams"];
+  data["upstream_decls"] = view["upstream_decls"];
+  const auto html = RenderWith(eng, "fw/rules", data);
+  for (const char* want :
+       {"id=\"upstreams\"", "id=\"upstream-new\" data-upstream",
+        "<dialog class=\"c-sheet\" id=\"upstream-sheet\"",
+        "name=\"address\" data-w=\"ip\"", "name=\"port\" data-w=\"port\"",
+        "data-body=\"{&quot;op&quot;: &quot;upstream_set&quot;}\"",
+        "data-upstream-row=\"squid\"", ">10.0.2.5<", ">3128<",
+        "aria-label=\"Change proxy squid\"",
+        // Handed connections: it cannot go until its rules do.
+        "aria-label=\"Delete proxy squid\" disabled",
+        // A transparent one is the editor's.
+        "aria-label=\"Open proxy local in the editor\"",
+        "&quot;op&quot;: &quot;upstream_remove&quot;, &quot;zone&quot;: "
+        "&quot;wan&quot;, &quot;name&quot;: &quot;local&quot;"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "aria-label=\"Delete proxy local\" disabled"));
+  // None declared: the way to declare one, and the form says where.
+  data = RulesPage(true, true);
+  data["upstreams"] = json::array();
+  data["upstream_decls"] = json::array();
+  const auto none = RenderWith(eng, "fw/rules", data);
+  EXPECT_TRUE(Has(none, "<strong>No proxy</strong>"));
+  EXPECT_TRUE(Has(none, "hand to proxy (declare a proxy below)"));
+  // A viewer is shown the proxies and offered no change.
+  data = RulesPage(false, false);
+  data["upstreams"] = view["upstreams"];
+  data["upstream_decls"] = view["upstream_decls"];
+  const auto look = RenderWith(eng, "fw/rules", data);
+  EXPECT_TRUE(Has(look, "data-upstream-row=\"squid\""));
+  EXPECT_FALSE(Has(look, "upstream-sheet"));
+  EXPECT_FALSE(Has(look, "data-post="));
+}
+
 TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/rules", RulesPage(false, false));

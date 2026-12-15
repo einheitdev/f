@@ -301,6 +301,86 @@ TEST(L7Builder, AnUpstreamIsDeclaredChangedAndDeleted) {
   EXPECT_FALSE(fw::RemoveUpstream(doc, "squid").has_value());
 }
 
+TEST(L7Builder, TheConsoleListsTheProxiesWithWhatUsesThem) {
+  const std::string doc =
+      "upstream squid { address = 10.0.2.5 port = 3128 }\n"
+      "upstream envoy {\n  address = 2001:db8::7  # v6\n  port = 10000\n}\n"
+      "upstream local { address = 127.0.0.1 port = 3129 "
+      "mode = transparent }\n"
+      "zone lan = [lan0]\n@xdp(lan)\n"
+      "# proxy to envoy in a comment is not a use\n"
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n"
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 8080\n"
+      "redirect to wan\n";
+  const auto view = fw::UpstreamsView(doc);
+  ASSERT_EQ(view.size(), 3u) << view.dump();
+  EXPECT_EQ(view[0]["name"], "squid");
+  EXPECT_EQ(view[0]["address"], "10.0.2.5");
+  EXPECT_EQ(view[0]["port"], 3128);
+  EXPECT_EQ(view[0]["line"], 1);
+  EXPECT_EQ(view[0]["uses"], json({10, 11}));
+  EXPECT_EQ(view[0]["used"], "line 10, 11");
+  EXPECT_TRUE(view[0]["in_use"].get<bool>());
+  EXPECT_TRUE(view[0]["editable"].get<bool>());
+  EXPECT_EQ(json::parse(view[0]["form"].get<std::string>()),
+            json({{"name", "squid"}, {"address", "10.0.2.5"},
+                  {"port", 3128}}));
+  // Over several lines, a comment beside it: read whole.
+  EXPECT_EQ(view[1]["address"], "2001:db8::7");
+  EXPECT_EQ(view[1]["port"], 10000);
+  EXPECT_FALSE(view[1]["in_use"].get<bool>());
+  EXPECT_EQ(view[1]["used"], "no rule");
+  // A mode the form would drop is the editor's.
+  EXPECT_EQ(view[2]["mode"], "transparent");
+  EXPECT_FALSE(view[2]["editable"].get<bool>());
+  EXPECT_EQ(fw::BuilderView(doc)["upstream_decls"], view);
+}
+
+TEST(L7Builder, TheProxySheetDeclaresChangesAndDeletes) {
+  const std::string doc = "zone lan = [lan0]\n@xdp(lan)\nredirect to wan\n";
+  auto add = fw::UpstreamFromForm(
+      doc, {{"op", "upstream_set"}, {"name", "squid"},
+            {"address", "10.0.2.5"}, {"port", "3128"}});
+  ASSERT_TRUE(add.has_value()) << add.error();
+  EXPECT_EQ(add->document,
+            "upstream squid { address = 10.0.2.5 port = 3128 }\n\n" + doc);
+  // A second one of the same name is a change, said as one.
+  auto twice = fw::UpstreamFromForm(
+      add->document, {{"op", "upstream_set"}, {"name", "squid"},
+                      {"address", "10.0.2.6"}, {"port", 3128}});
+  ASSERT_FALSE(twice.has_value());
+  EXPECT_TRUE(Has(twice.error(), "declares upstream squid already (line 1)"))
+      << twice.error();
+  auto change = fw::UpstreamFromForm(
+      add->document, {{"op", "upstream_set"}, {"name", "squid"},
+                      {"was", "squid"}, {"address", "10.0.2.6"},
+                      {"port", 3129}});
+  ASSERT_TRUE(change.has_value()) << change.error();
+  EXPECT_TRUE(Has(change->document,
+                  "upstream squid { address = 10.0.2.6 port = 3129 }"));
+  auto renamed = fw::UpstreamFromForm(
+      add->document, {{"op", "upstream_set"}, {"name", "envoy"},
+                      {"was", "squid"}, {"address", "10.0.2.6"},
+                      {"port", 3129}});
+  ASSERT_FALSE(renamed.has_value());
+  EXPECT_TRUE(Has(renamed.error(), "a proxy keeps its name"));
+  for (const char* port : {"", "0", "65536", "80a", "-1"}) {
+    auto bad = fw::UpstreamFromForm(
+        doc, {{"op", "upstream_set"}, {"name", "squid"},
+              {"address", "10.0.2.5"}, {"port", port}});
+    ASSERT_FALSE(bad.has_value()) << port;
+    EXPECT_TRUE(Has(bad.error(), "is not a port number")) << bad.error();
+  }
+  EXPECT_FALSE(fw::UpstreamFromForm(
+      doc, {{"op", "upstream_set"}, {"name", "squid"},
+            {"address", "proxy.example"}, {"port", 3128}}));
+  auto gone = fw::UpstreamFromForm(
+      change->document, {{"op", "upstream_remove"}, {"name", "squid"}});
+  ASSERT_TRUE(gone.has_value()) << gone.error();
+  EXPECT_EQ(gone->document, doc);
+  EXPECT_FALSE(fw::UpstreamFromForm(doc, {{"op", "what"}}));
+}
+
 TEST(L7RuleWords, ProxyToAnUpstream) {
   const auto r = fw::ParseRuleWords({"proxy", "to", "squid", "80"});
   ASSERT_TRUE(r.has_value()) << r.error();

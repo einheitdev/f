@@ -4092,8 +4092,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto text = changes_.Text(who.user);
     auto data = PolicyCommon(req);
     auto view = BuilderView(text);
-    // The proxies "hand to proxy" picks from, before any early return.
+    // The proxies "hand to proxy" picks from, and the panel that
+    // declares them, before any early return.
     data["upstreams"] = view.value("upstreams", json::array());
+    data["upstream_decls"] = view.value("upstream_decls", json::array());
     const auto counters = console_.CounterValues();
     // A policy directory: each row's line in its zone's file.
     std::optional<::f::policy::Assembled> assembled;
@@ -4307,6 +4309,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       // drop_events or stats into the zone's declaration: a change
       // like any other, through the candidate and the pipeline.
       edit = ObserveZone(text, zone, Field(body, "what"));
+    } else if (op == "upstream_set" || op == "upstream_remove") {
+      // A proxy "hand to proxy" names, declared, changed or deleted as
+      // `set upstream` and `no upstream` do it.
+      edit = UpstreamFromForm(text, body);
     }
     if (!edit) return Failed(edit.error());
     const auto saved = changes_.Save(who, edit->document, edit->summary);

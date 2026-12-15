@@ -299,6 +299,26 @@ auto SetUpstream(std::string_view document, const std::string& name,
 auto RemoveUpstream(std::string_view document, const std::string& name)
     -> std::expected<BuilderEdit, std::string>;
 
+/// The proxies `document` declares, as the console lists them, in
+/// policy order: `[{name, address, port, mode, line, uses: [line, ...],
+/// used, in_use, editable, form}]`. `port` is 0 and `address` empty
+/// when the declaration does not say them in a form `SetUpstream`
+/// writes; `editable` is false then, and for a mode other than
+/// `proxy_v2`, which a change through `SetUpstream` would drop. `uses`
+/// are the lines of the `proxy to <name>` rules that hand it
+/// connections, `used` them in words (`line 7, 9`), and `form` the
+/// sheet's values as JSON text.
+auto UpstreamsView(std::string_view document) -> nlohmann::json;
+
+/// The console's proxy sheet: `{"op": "upstream_set", "name",
+/// "address", "port", "was"}` declares or changes one (`was` names the
+/// one a change is to, and a proxy keeps its name), `{"op":
+/// "upstream_remove", "name"}` deletes one. A new name the policy
+/// declares already is refused, as are what `SetUpstream` and
+/// `RemoveUpstream` refuse.
+auto UpstreamFromForm(std::string_view document, const nlohmann::json& form)
+    -> std::expected<BuilderEdit, std::string>;
+
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.
@@ -308,8 +328,9 @@ auto RemoveUpstream(std::string_view document, const std::string& name)
 ///   `StatementSource`'s text, `form_why` what `ReadForForm` says of it
 ///   (empty: the form can take it), `by_name` whether f-l7 decides it
 ///   once per connection, and `held` the zone's ports held for f-l7 by
-///   its name rules (`HeldPortsText`, each once); and `upstreams`, the
-///   proxies the policy declares, which "hand to proxy" picks from.
+///   its name rules (`HeldPortsText`, each once); `upstreams`, the
+///   proxies the policy declares, which "hand to proxy" picks from;
+///   and `upstream_decls`, the same as `UpstreamsView` gives them.
 auto BuilderView(std::string_view document) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
