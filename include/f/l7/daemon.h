@@ -214,9 +214,16 @@ struct Counters {
   /// the rate (`Limits::names_per_s`).
   std::atomic<uint64_t> names_recorded{0};
   std::atomic<uint64_t> names_suppressed{0};
-  /// Table updates fwd sent after a runtime write, taken and refused.
+  /// Table updates fwd sent after a runtime write, taken and refused
+  /// (whole tables and deltas, f/l7/table_delta.h, together).
   std::atomic<uint64_t> table_updates{0};
   std::atomic<uint64_t> table_update_errors{0};
+  /// Of those taken, deltas; deltas refused for a generation f-l7 did
+  /// not hold; and the times the standby policy was copied whole
+  /// (f/l7/policy_store.h).
+  std::atomic<uint64_t> table_deltas{0};
+  std::atomic<uint64_t> table_delta_gaps{0};
+  std::atomic<uint64_t> table_standby_copies{0};
   /// QUIC (LAYER7_REDESIGN.md § 4): flows that became pending here,
   /// held datagrams sent on after an allow, guarded datagrams sent on
   /// (they agree with the decided connection, or are of another one

@@ -33,6 +33,7 @@
 #include "f/flow_events.h"
 #include "f/l7_guard.h"
 #include "f/l7_status.h"
+#include "f/l7_tables.h"
 #include "f/l7_term.h"
 #include "f/link_watch.h"
 
@@ -80,14 +81,16 @@ auto L7OfferDocument(const ZoneBundleHandles& bundle,
 /// one that is not a ruleset.
 auto L7TableNamesOf(const nlohmann::json& ruleset) -> std::set<std::string>;
 
-/// The table update a runtime write calls for (f/l7/handoff.h): every
-/// table of `offer`'s ruleset read again with `read`, and those whose
-/// text differs from what `offer` holds put into `offer` (so the next
-/// f-l7 to connect is handed them too) and into the update. Null when
-/// none differs, or there is no offer. A table that cannot be read is
-/// left as the offer has it: a runtime write always writes the file.
-auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read)
-    -> nlohmann::json;
+/// A whole table update (f/l7/handoff.h): every table of `offer`'s
+/// ruleset read again with `read`, and those whose text differs from
+/// what `offer` holds put into `offer` (so the next f-l7 to connect is
+/// handed them too) and into the update; with `all`, every table read
+/// goes into the update, changed or not (what f-l7 asks for when it
+/// refused a delta). Null when none goes in, or there is no offer. A
+/// table that cannot be read is left as the offer has it: a runtime
+/// write always writes the file.
+auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read,
+                   bool all = false) -> nlohmann::json;
 
 /// The flow record of an allowed name notice (f/l7/report.h: verdict
 /// `allow`), as the datapath's flow records are kept: the zone, the
@@ -146,11 +149,21 @@ class L7Host {
   /// For status: connected or not, handoffs sent, the last error.
   [[nodiscard]] auto Status() const -> nlohmann::json;
 
-  /// A table may have been written at runtime: the tables the offered
-  /// ruleset reads are read again, and those that changed are sent to
-  /// a connected f-l7 at once (`L7TableUpdate`) and kept for the next.
-  /// Returns how many tables changed.
-  auto TablesChanged() -> size_t;
+  /// Runtime writes changed table `name` (one the offered ruleset
+  /// reads), which now holds `size` entries: the changes are kept for
+  /// the next `FlushTables` (f/l7_tables.h).
+  void NoteTables(const std::string& name, size_t size,
+                  std::vector<L7Change> changes);
+  /// Sends a connected f-l7 what the tables' changes call for, if one
+  /// is due at `now_ns` (CLOCK_MONOTONIC): a delta, or the tables
+  /// whole. True when something was sent.
+  auto FlushTables(uint64_t now_ns) -> bool;
+  /// Nanoseconds until `FlushTables` has something to send; nothing
+  /// when nothing is pending.
+  [[nodiscard]] auto TablesDueIn(uint64_t now_ns) const
+      -> std::optional<uint64_t> {
+    return tables_.DueIn(now_ns);
+  }
   /// The tables the offered ruleset reads, by name.
   [[nodiscard]] auto TableNames() const -> const std::set<std::string>& {
     return table_names_;
@@ -248,6 +261,7 @@ class L7Host {
   nlohmann::json zones_ = nlohmann::json::array();
   uint64_t unreadable_ = 0;
   std::set<std::string> table_names_;
+  L7TableSender tables_;
   uint64_t table_updates_ = 0;
   std::vector<FlowRecord> flows_;
   uint64_t flows_dropped_ = 0;

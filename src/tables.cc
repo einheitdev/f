@@ -244,9 +244,7 @@ auto Lines(const TableSpec& spec, const EntrySet& set)
   std::vector<std::string> out;
   out.reserve(set.size());
   for (const auto& [k, v] : set) {
-    auto line = FormatTableKey(spec, k);
-    if (spec.valued) line += " " + FormatTableValue(spec, v);
-    out.push_back(std::move(line));
+    out.push_back(FormatTableLine(spec, k, v));
   }
   return out;
 }
@@ -385,6 +383,12 @@ auto ApplyDiff(LiveTable& t, const Diff& d) -> std::optional<std::string> {
   for (const auto& k : d.dels) t.entries.erase(k);
   for (const auto& r : d.adds) t.entries.emplace(r.key, r.value);
   for (const auto& [r, _] : d.updates) t.entries[r.key] = r.value;
+  if (t.l7) {
+    // f-l7 is told these keys as they then stand (f/l7_tables.h).
+    t.l7_touched.insert(d.dels.begin(), d.dels.end());
+    for (const auto& r : d.adds) t.l7_touched.insert(r.key);
+    for (const auto& [r, _] : d.updates) t.l7_touched.insert(r.key);
+  }
   if (!t.on_change.empty()) {
     // Services: the numbers whose backends this changed, so each
     // selection map derived from this table is rebuilt for them alone.
@@ -1496,6 +1500,13 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
       return FormatDnsKey(key, spec.dns_client);
   }
   return "?";
+}
+
+auto FormatTableLine(const TableSpec& spec, const TableKey& key,
+                     uint32_t value) -> std::string {
+  auto line = FormatTableKey(spec, key);
+  if (spec.valued) line += " " + FormatTableValue(spec, value);
+  return line;
 }
 
 auto FormatTableRow(const TableSpec& spec, const TableRow& row)

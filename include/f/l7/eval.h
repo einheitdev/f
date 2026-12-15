@@ -16,6 +16,7 @@
 #ifndef INCLUDE_F_L7_EVAL_H_
 #define INCLUDE_F_L7_EVAL_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -252,8 +253,22 @@ class Tables {
 /// gives the most specific entry's class.
 class FqdnTable {
  public:
+  /// An entry's pattern, read: an exact name, `*.` and a name (kept as
+  /// the suffix with its leading dot), or `*`.
+  struct Pattern {
+    enum class Kind : uint8_t { kExact, kWild, kAny };
+    Kind kind = Kind::kExact;
+    std::string name;
+  };
+  /// `pattern` read, or nothing if it is not a name, `*.` and a name,
+  /// or `*`.
+  static auto Parse(std::string_view pattern) -> std::optional<Pattern>;
   /// False if `pattern` is not a name, `*.` and a name, or `*`.
   auto Add(std::string_view pattern, uint32_t cls) -> bool;
+  /// The entry `p` with class `cls`, replacing one of the same pattern.
+  void Add(const Pattern& p, uint32_t cls);
+  /// The entry `p` gone, if it was there.
+  void Remove(const Pattern& p);
   [[nodiscard]] auto Lookup(std::string_view name) const
       -> std::optional<uint32_t>;
 
@@ -273,6 +288,9 @@ class PrefixTable {
  public:
   /// Adds `p` (its bits past `len` ignored).
   void Add(const Prefix& p);
+  /// Removes `p` (its bits past `len` ignored), if it was there: the
+  /// change a table delta makes in place (f/l7/table_delta.h).
+  void Remove(const Prefix& p);
   /// Some prefix covers the address of `family`.
   [[nodiscard]] auto Covers(uint8_t family,
                             const decltype(Tuple::saddr)& addr) const -> bool;
@@ -295,6 +313,23 @@ class PrefixTable {
   /// The lengths present, IPv4's and IPv6's.
   std::set<uint8_t> lens4_;
   std::set<uint8_t> lens6_;
+  /// How many prefixes of each length, by family, so a removal knows
+  /// when a length is no longer present.
+  std::array<uint32_t, 33> count4_{};
+  std::array<uint32_t, 129> count6_{};
+};
+
+/// One entry of a table, read from a line of its file or of a table
+/// delta: the field its table's kind uses.
+struct TableEntry {
+  TableKind kind = TableKind::kFqdn;
+  /// The address kinds'.
+  Prefix prefix;
+  /// An `fqdn` table's pattern and class (the class only when added).
+  FqdnTable::Pattern name;
+  uint32_t cls = 0;
+  /// A `port` table's.
+  uint16_t port = 0;
 };
 
 /// Every table of a ruleset, in memory.
@@ -313,6 +348,11 @@ class MemoryTables : public Tables {
     ports_.erase(id);
     prefixes_.erase(id);
   }
+
+  /// `e` into table `id`, replacing an entry of the same key.
+  void Insert(uint32_t id, const TableEntry& e);
+  /// The entry of `e`'s key gone from table `id`, if it was there.
+  void Erase(uint32_t id, const TableEntry& e);
 
   [[nodiscard]] auto NameIn(uint32_t id, std::string_view name) const
       -> bool override;

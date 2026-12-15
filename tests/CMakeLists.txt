@@ -30,13 +30,13 @@ foreach(test_source ${test_sources})
       einheit_ui_adapter_fw_views
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(eval|facts|http|proxy_v2|quic|reassembly|segments|tls)$")
+  elseif(test_name MATCHES "^test_l7_(eval|facts|http|proxy_v2|quic|reassembly|segments|table_delta|tls)$")
     # f-l7's core library alone: no engine, no BPF.
     target_link_libraries(${test_name} PRIVATE
       libf-l7
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(broker|daemon|handoff|health|raw_socket|report|seccomp|terminate)$")
+  elseif(test_name MATCHES "^test_l7_(broker|daemon|handoff|health|policy_store|raw_socket|report|seccomp|terminate)$")
     # f-l7 the daemon: its state machine and the handoff, with fakes.
     target_link_libraries(${test_name} PRIVATE
       libf-l7d
@@ -325,7 +325,7 @@ endif()
 # corpus (tests/fuzz/corpus/<target>), so every build replays every
 # seed and every crash ever found and kept there. The libFuzzer build
 # itself is F_FUZZ (tests/fuzz/CMakeLists.txt).
-foreach(target tls http reassembly packets ruleset quic)
+foreach(target tls http reassembly packets ruleset quic table_delta)
   add_executable(l7_fuzz_replay_${target}
     ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_l7_${target}.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/replay_main.cc)

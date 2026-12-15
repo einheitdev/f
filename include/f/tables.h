@@ -203,6 +203,10 @@ struct LiveTable {
   /// f-l7 reads it (the running bundle's `l7.json` names it): fwd
   /// tells f-l7 of every runtime write to it (f/l7_host.h).
   bool l7 = false;
+  /// For a table f-l7 reads: the keys runtime writes have changed
+  /// since fwd last told f-l7 (`TakeL7Changes`, f/l7_tables.h), what
+  /// it sends as a table delta rather than the whole file.
+  std::set<TableKey> l7_touched;
   /// Runtime writes since this bundle was loaded. Non-zero is the
   /// state TABLES.md says `show policy` must be able to name: the
   /// policy text matches and the box enforces something else, because
@@ -251,6 +255,11 @@ struct DnsFill {
 
 auto CountDnsFill(const std::vector<DnsEntry>& entries, uint64_t now_ns)
     -> DnsFill;
+
+/// One entry as its table's file has it: the key, and the value after
+/// a space where the table has values.
+auto FormatTableLine(const TableSpec& spec, const TableKey& key,
+                     uint32_t value) -> std::string;
 
 /// The tables of the running bundle, by full name.
 struct TableStore {

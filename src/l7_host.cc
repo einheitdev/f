@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -27,6 +28,7 @@
 #include "f/l7/handoff.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
+#include "f/l7/table_delta.h"
 #include "f/l7_abi.h"
 
 namespace f {
@@ -47,6 +49,13 @@ auto ReadWhole(const std::string& path) -> std::optional<std::string> {
   std::ostringstream out;
   out << in.rdbuf();
   return out.str();
+}
+
+auto MonoNs() -> uint64_t {
+  timespec ts{};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL) +
+         static_cast<uint64_t>(ts.tv_nsec);
 }
 
 void CloseFd(int* fd) {
@@ -73,8 +82,8 @@ auto L7TableNamesOf(const nlohmann::json& ruleset) -> std::set<std::string> {
   return out;
 }
 
-auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read)
-    -> nlohmann::json {
+auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read,
+                   bool all) -> nlohmann::json {
   if (offer == nullptr || offer->is_null()) {
     return nullptr;
   }
@@ -101,6 +110,9 @@ auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read)
     }
     if (held.contains(source) && held[source].is_string() &&
         held[source].get<std::string>() == *text) {
+      if (all) {
+        changed[source] = *text;
+      }
       continue;
     }
     held[source] = *text;
@@ -343,6 +355,7 @@ void L7Host::Disable() {
 }
 
 void L7Host::DropPeer() {
+  tables_.Disconnected();
   CloseFd(&peer_fd_);
   CloseFd(&drops_fd_);
   CloseFd(&peer_drops_fd_);
@@ -478,12 +491,14 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   zones_ = nlohmann::json::array();
   table_names_.clear();
   if (offer_.is_null()) {
+    tables_.Offered(nullptr);
     return;
   }
   auto ruleset = nlohmann::json::parse(offer_.value("ruleset", std::string{}),
                                        nullptr, false);
   zones_ = L7ZonesOf(ruleset);
   table_names_ = L7TableNamesOf(ruleset);
+  tables_.Offered(ruleset);
   // `proxy to`: the proxies f-l7 may ask fwd to connect to.
   broker_.SetUpstreams(UpstreamsOf(ruleset));
   // The mark the egress programs skip, beside the heartbeat; and the
@@ -611,6 +626,11 @@ void L7Host::SendOffer() {
   if (peer_broker_fd_ >= 0 && terminating_) {
     fds.push_back({std::string(l7::kFdBroker), peer_broker_fd_});
   }
+  // The tables as their files hold them now, runtime writes since the
+  // load included, at a generation of their own: changes from here on
+  // go as deltas from it (f/l7_tables.h).
+  L7TableUpdate(&offer_, ReadWhole);
+  offer_["table_generation"] = tables_.Handoff(MonoNs());
   // Blocking for the send alone: a handoff is a few descriptors and
   // the ruleset, and f-l7 reads it at once.
   // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
@@ -678,12 +698,17 @@ void L7Host::OnPeer() {
 auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
     -> bool {
   auto kind = l7::DatagramOf(bytes);
-  if (kind != l7::Datagram::kReport && kind != l7::Datagram::kName) {
+  if (kind != l7::Datagram::kReport && kind != l7::Datagram::kName &&
+      kind != l7::Datagram::kTables) {
     return false;
   }
   auto doc = l7::DecodeTagged(bytes);
   if (!doc) {
     return false;
+  }
+  if (kind == l7::Datagram::kTables) {
+    tables_.Told(*doc);
+    return true;
   }
   if (kind == l7::Datagram::kReport) {
     before_ = std::move(last_);
@@ -750,15 +775,22 @@ auto L7Host::DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns)
   return refused;
 }
 
-auto L7Host::TablesChanged() -> size_t {
-  auto update = L7TableUpdate(&offer_, ReadWhole);
+void L7Host::NoteTables(const std::string& name, size_t size,
+                        std::vector<L7Change> changes) {
+  tables_.Note(name, size, std::move(changes));
+}
+
+auto L7Host::FlushTables(uint64_t now_ns) -> bool {
+  auto update = tables_.Next(
+      now_ns, [this] { return L7TableUpdate(&offer_, ReadWhole, true); });
   if (update.is_null()) {
-    return 0;
+    return false;
   }
-  size_t n = update["tables"].size();
   if (peer_fd_ < 0) {
-    return n;
+    return false;
   }
+  const bool delta = l7::IsTableDelta(update);
+  const size_t n = update["tables"].size();
   // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
   int flags = ::fcntl(peer_fd_, F_GETFL);
   ::fcntl(peer_fd_, F_SETFL, flags & ~O_NONBLOCK);
@@ -771,11 +803,18 @@ auto L7Host::TablesChanged() -> size_t {
                  "reconnect, which hands it the tables",
                  sent.error());
     DropPeer();
-    return n;
+    return false;
   }
   ++table_updates_;
-  spdlog::info("f-l7: told of {} table(s) written at runtime", n);
-  return n;
+  if (delta) {
+    spdlog::debug("f-l7: told of runtime writes to {} table(s) as a delta, "
+                  "generation {}",
+                  n, tables_.Generation());
+  } else {
+    spdlog::info("f-l7: sent {} table(s) whole, generation {}", n,
+                 tables_.Generation());
+  }
+  return true;
 }
 
 auto L7Host::RecordsNames() const -> bool {
@@ -795,6 +834,7 @@ auto L7Host::Status() const -> nlohmann::json {
           {"connections", connections_},
           {"handoffs", handoffs_},
           {"table_updates", table_updates_},
+          {"table_sends", tables_.Status()},
           {"tables", table_names_},
           {"flow_records_dropped", flows_dropped_},
           {"mark", settings_.mark},

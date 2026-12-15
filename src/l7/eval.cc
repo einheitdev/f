@@ -294,25 +294,59 @@ auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
   return d;
 }
 
-auto FqdnTable::Add(std::string_view pattern, uint32_t cls) -> bool {
+auto FqdnTable::Parse(std::string_view pattern) -> std::optional<Pattern> {
   if (pattern == "*") {
-    any_ = cls;
-    return true;
+    return Pattern{.kind = Pattern::Kind::kAny, .name = {}};
   }
   if (pattern.starts_with("*.")) {
     auto name = NormaliseName(pattern.substr(2));
     if (!name) {
-      return false;
+      return std::nullopt;
     }
-    wild_["." + *name] = cls;
-    return true;
+    return Pattern{.kind = Pattern::Kind::kWild, .name = "." + *name};
   }
   auto name = NormaliseName(pattern);
   if (!name) {
+    return std::nullopt;
+  }
+  return Pattern{.kind = Pattern::Kind::kExact, .name = std::move(*name)};
+}
+
+auto FqdnTable::Add(std::string_view pattern, uint32_t cls) -> bool {
+  auto p = Parse(pattern);
+  if (!p) {
     return false;
   }
-  exact_[*name] = cls;
+  Add(*p, cls);
   return true;
+}
+
+void FqdnTable::Add(const Pattern& p, uint32_t cls) {
+  switch (p.kind) {
+    case Pattern::Kind::kAny:
+      any_ = cls;
+      break;
+    case Pattern::Kind::kWild:
+      wild_[p.name] = cls;
+      break;
+    case Pattern::Kind::kExact:
+      exact_[p.name] = cls;
+      break;
+  }
+}
+
+void FqdnTable::Remove(const Pattern& p) {
+  switch (p.kind) {
+    case Pattern::Kind::kAny:
+      any_.reset();
+      break;
+    case Pattern::Kind::kWild:
+      wild_.erase(p.name);
+      break;
+    case Pattern::Kind::kExact:
+      exact_.erase(p.name);
+      break;
+  }
 }
 
 auto FqdnTable::Lookup(std::string_view name) const -> std::optional<uint32_t> {
@@ -383,8 +417,66 @@ auto PrefixTable::KeyHash::operator()(const Key& k) const -> size_t {
 
 void PrefixTable::Add(const Prefix& p) {
   Key k = Masked(p.family, p.addr, p.len);
-  keys_.insert(k);
-  (p.family == kFamilyIpv4 ? lens4_ : lens6_).insert(k.len);
+  if (!keys_.insert(k).second) {
+    return;
+  }
+  bool v4 = p.family == kFamilyIpv4;
+  uint32_t& n = v4 ? count4_.at(k.len) : count6_.at(k.len);
+  if (n++ == 0) {
+    (v4 ? lens4_ : lens6_).insert(k.len);
+  }
+}
+
+void PrefixTable::Remove(const Prefix& p) {
+  Key k = Masked(p.family, p.addr, p.len);
+  if (keys_.erase(k) == 0) {
+    return;
+  }
+  bool v4 = p.family == kFamilyIpv4;
+  uint32_t& n = v4 ? count4_.at(k.len) : count6_.at(k.len);
+  if (--n == 0) {
+    (v4 ? lens4_ : lens6_).erase(k.len);
+  }
+}
+
+void MemoryTables::Insert(uint32_t id, const TableEntry& e) {
+  switch (e.kind) {
+    case TableKind::kFqdn:
+      fqdn_[id].Add(e.name, e.cls);
+      break;
+    case TableKind::kPort:
+      ports_[id].insert(e.port);
+      break;
+    case TableKind::kCidr4:
+    case TableKind::kCidr6:
+    case TableKind::kIpv4:
+    case TableKind::kIpv6:
+      prefixes_[id].Add(e.prefix);
+      break;
+  }
+}
+
+void MemoryTables::Erase(uint32_t id, const TableEntry& e) {
+  switch (e.kind) {
+    case TableKind::kFqdn:
+      if (auto it = fqdn_.find(id); it != fqdn_.end()) {
+        it->second.Remove(e.name);
+      }
+      break;
+    case TableKind::kPort:
+      if (auto it = ports_.find(id); it != ports_.end()) {
+        it->second.erase(e.port);
+      }
+      break;
+    case TableKind::kCidr4:
+    case TableKind::kCidr6:
+    case TableKind::kIpv4:
+    case TableKind::kIpv6:
+      if (auto it = prefixes_.find(id); it != prefixes_.end()) {
+        it->second.Remove(e.prefix);
+      }
+      break;
+  }
 }
 
 auto PrefixTable::Covers(uint8_t family,
