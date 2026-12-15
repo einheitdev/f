@@ -335,6 +335,30 @@ class CompanionBench:
       if self._lib.bpf_tc_attach(ctypes.byref(hook), ctypes.byref(opts)):
         raise OSError(ctypes.get_errno(), "tc attach")
 
+  def attach_egress(self, source: str, program: str) -> int:
+    """Another object (C source) on the park's maps, its `program` on
+    `lan`'s clsact egress, as fwd puts the link guard on every port;
+    returns the program's descriptor."""
+    fd = self.park.load_onto(source, program)
+    hook = _TcHook(sz=ctypes.sizeof(_TcHook), ifindex=self.lan,
+                   attach_point=_BPF_TC_EGRESS)
+    self._lib.bpf_tc_hook_create(ctypes.byref(hook))
+    opts = _TcOpts(sz=ctypes.sizeof(_TcOpts), prog_fd=fd, handle=1,
+                   priority=1)
+    if self._lib.bpf_tc_attach(ctypes.byref(hook), ctypes.byref(opts)):
+      raise OSError(ctypes.get_errno(), "tc attach (egress)")
+    return fd
+
+  def send_from_box(self, frame: bytes, mark: int) -> None:
+    """`frame` sent on `lan` by a packet socket of the box with `mark`,
+    as f-l7 sends on the one fwd hands it."""
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+    try:
+      s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+      s.sendto(frame, ("lan", 0))
+    finally:
+      s.close()
+
   def close(self) -> None:
     """Everything down, and the thread back in its own namespace."""
     for s in self._socks.values():

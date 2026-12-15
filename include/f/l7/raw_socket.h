@@ -27,11 +27,12 @@
 /// send the kernel refuses on the link goes by the raw socket.
 ///
 /// Where the datapath handed the flow to the kernel's forwarding on a
-/// port running native XDP, the record is that port's ingress
-/// (`LinkHop::ingress`): f-l7 sends the frame the client sent on that
-/// port, and the link guard turns it into the port's ingress, so the
-/// kernel forwards it as it forwarded the flow's own segments (its
-/// input interface, netfilter's conntrack and NAT).
+/// zone port, the record is that port's ingress (`LinkHop::ingress`):
+/// f-l7 sends the frame the client sent on that port, and the link
+/// guard turns it into the port's ingress (sealed where the port runs
+/// generic XDP, f/l7_local.h), so the kernel forwards it as it
+/// forwarded the flow's own segments (its input interface, netfilter's
+/// conntrack and NAT).
 
 #ifndef INCLUDE_F_L7_RAW_SOCKET_H_
 #define INCLUDE_F_L7_RAW_SOCKET_H_

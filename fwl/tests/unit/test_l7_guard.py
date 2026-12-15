@@ -11,8 +11,8 @@ dropped (TC_ACT_SHOT), counted (`link_refused`) and kept as the last
 refusal. A held QUIC flow's datagram goes on as a TCP segment does, by
 its UDP entry. A frame of a flow the kernel forwards (a record flagged
 `HOP_INGRESS`) is turned into the port's ingress (TC_ACT_REDIRECT, the
-link bit off its mark) where the port runs native XDP, and refused
-elsewhere (root: CAP_BPF; skipped without).
+link bit off its mark) where fwd wrote the port, sealed where it runs
+generic XDP, and refused elsewhere (root: CAP_BPF; skipped without).
 """
 import struct
 
@@ -35,6 +35,7 @@ DMAC = b"\x02\0\0\0\0\x02"
 SMAC = b"\x02\0\0\0\0\x01"
 # BPF_PROG_TEST_RUN runs a tc program on loopback.
 LO = 1
+SEAL = bytes(range(0xA0, 0xB0))
 
 
 class TestTheBundle:
@@ -44,7 +45,7 @@ class TestTheBundle:
     src = files[l7_guard.SOURCE]
     assert 'SEC("tcx/egress")' in src
     for decl in (l7park.CFG_DECL, l7park.STATS_DECL, l7park.HOP_DECL,
-                 l7park.INJECT_DECL):
+                 l7park.INJECT_DECL, l7park.SEAL_DECL):
       assert emitter._maybe_pin(decl, True) in src
     assert emitter._maybe_pin(emitter._CONNTRACK_DECL, True) in src
     assert l7park.manifest(prog)["link_guard"] == {
@@ -225,13 +226,31 @@ class TestIntoThePort:
     assert _run(guard, _seg(flags="PA")) == SHOT
     assert _last(guard).reason == "not_held"
 
-  def test_on_a_generic_port_it_is_refused(self, guard):
-    """Generic XDP runs on a frame that enters by a redirect: the park
-    would hold f-l7's bytes again."""
+  def test_on_a_port_fwd_did_not_write_it_is_refused(self, guard):
     _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS)
     assert _run(guard, _seg()) == SHOT
-    assert _last(guard).reason == "generic_xdp"
+    assert _last(guard).reason == "no_inject"
     assert _refused(guard) == 1
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_on_a_generic_port_it_enters_sealed(self, guard, c, s):
+    """Generic XDP runs on a frame that enters by a redirect: the seal
+    after its IP packet is what the zone's program lets it by for
+    (test_l7_seal.py)."""
+    guard.generic(LO)
+    guard.seal(SEAL)
+    _hold(guard, c, s, ifindex=LO | l7_abi.HOP_INGRESS)
+    seg = _seg(c, s)
+    rc, out, mark = l7_bench._test_run_skb(guard.guard_fd, seg,
+                                           mark=MARK | LINK)
+    assert (rc, mark) == (INTO, MARK) and out == seg + SEAL
+    assert _refused(guard) == 0
+
+  def test_on_a_generic_port_without_a_seal_it_is_refused(self, guard):
+    guard.generic(LO)
+    _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(guard, _seg()) == SHOT
+    assert _last(guard).reason == "no_inject"
 
   def test_the_record_still_names_the_port_and_the_macs(self, guard):
     guard.native(LO)

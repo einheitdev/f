@@ -229,6 +229,10 @@ STATS = (
   # ... refused a SYN to an address not the box's that it did not
   # recognise (no TERMINATE entry), or found no listener.
   "lookup_drop",
+  # A frame the link guard turned into a generic-XDP port's ingress,
+  # met there by the zone's program with the seal (`SEAL_MAP`): passed
+  # up untouched, the seal cut off, as native XDP never meets it.
+  "sealed",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -294,7 +298,7 @@ LOCAL_MAX = 1024
 # included); with no entry, by the raw socket.
 #
 # A segment the rules hand to the kernel's forwarding (XDP_PASS) is
-# recorded too, where the port it came in by runs native XDP (fwd's
+# recorded too, where the port it came in by runs XDP of fwd's (its
 # `INJECT_MAP`): its ifindex with `HOP_INGRESS` set, and the MACs it
 # arrived with (the port's own as destination, the client's as
 # source). f-l7 sends such a flow's segments as frames on that port,
@@ -314,14 +318,30 @@ HOP_OFFSETS = {"ifindex": 0, "dmac": 4, "smac": 10}
 # never one of its own, and the value keeps its 16 bytes: the pinned
 # map, kept across a reload, keeps its shape.
 HOP_INGRESS = 0x80000000
-# The ports a frame may be turned into the ingress of: those running
-# native XDP, keyed by ifindex (u32), a u8 value of 1, which fwd writes
-# at every load. Native XDP does not run on a frame that enters by a
-# redirect, so the park does not hold f-l7's bytes again; generic XDP
-# does, so a port running it is not here, and a flow through it is
-# sent by the raw socket.
+# The ports a frame may be turned into the ingress of: the zone ports,
+# keyed by ifindex (u32), the value (u8) the mode their XDP runs in,
+# which fwd writes at every load. Native XDP does not run on a frame
+# that enters by a redirect, so the park does not hold f-l7's bytes
+# again. Generic XDP does: into such a port the link guard sends the
+# frame sealed (`SEAL_MAP`), and the zone's program lets a sealed frame
+# by before anything else, the seal cut off.
 INJECT_MAP = "fwl_l7_inject"
 INJECT_MAX = 1024
+INJECT_NATIVE = 1
+INJECT_GENERIC = 2
+# The seal (LAYER7_REDESIGN.md § 2.6): 16 random bytes fwd writes once
+# (one slot, an array), which neither f-l7 nor anything off the box can
+# read. The link guard appends them after the IP packet of a frame it
+# turns into a generic-XDP port's ingress, where the Ethernet trailer
+# is (IPv4 and IPv6 cut a frame to the length their header says, so
+# the stack never reads them), and the zone's XDP program, finding a
+# frame exactly that much longer than its IP packet ending in the
+# seal, cuts it off and passes the frame up untouched, as native XDP
+# never sees such a frame at all. A host sending the same frame cannot
+# know the seal, so its copy is held as any other. All zero: no seal,
+# nothing passes by it.
+SEAL_MAP = "fwl_l7_seal"
+SEAL_SIZE = 16
 # The last frame the link guard refused (one slot), for fwd to name in
 # its log and as a drop event; how many it refused is the
 # `link_refused` slot of the tally.
@@ -339,7 +359,7 @@ REFUSAL_REASONS = {
   4: "no_link",
   5: "other_macs",
   6: "not_held",
-  7: "generic_xdp",
+  7: "no_inject",
   8: "not_terminated",
 }
 REASON = {name: value for value, name in REFUSAL_REASONS.items()}
@@ -613,6 +633,9 @@ def c_defines() -> str:
     f"#define FWL_L7_HOP_MAX {HOP_MAX}",
     f"#define FWL_L7_HOP_INGRESS 0x{HOP_INGRESS:08X}u",
     f"#define FWL_L7_INJECT_MAX {INJECT_MAX}",
+    f"#define FWL_L7_INJECT_NATIVE {INJECT_NATIVE}",
+    f"#define FWL_L7_INJECT_GENERIC {INJECT_GENERIC}",
+    f"#define FWL_L7_SEAL_SIZE {SEAL_SIZE}",
     f"#define FWL_L7_CFG_LINK_MARK {CFG_LINK_MARK}",
     f"#define FWL_L7_CFG_TERMINATE_MARK {CFG_TERMINATE_MARK}",
   ]
@@ -685,6 +708,11 @@ struct fwl_l7_hop {
   __u32 ifindex;
   __u8  dmac[6];
   __u8  smac[6];
+};
+
+// The `fwl_l7_seal` value (l7_abi.SEAL_*): 16 random bytes.
+struct fwl_l7_seal {
+  __u64 w[2];
 };
 
 // The tag in front of a segment passed up to the zone's tc companion

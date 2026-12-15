@@ -1145,15 +1145,28 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
   ),
   _MapKind(
     l7_abi.INJECT_MAP, MapScope.SHARED,
-    "the ports running native XDP, which fwd writes at every load: where "
-    "a held flow the kernel forwards may have f-l7's frames enter as its "
-    "own segments did, and the link guard may turn them into the "
-    "port's ingress",
+    "the zone ports, each with the mode its XDP runs in, which fwd "
+    "writes at every load: where a held flow the kernel forwards may "
+    "have f-l7's frames enter as its own segments did, and the link "
+    "guard may turn them into the port's ingress",
     lifetime=MapLifetime.FLOW,
     lifetime_why=(
       "written by fwd, from no policy. A map discarded at a reload would "
       "send a held flow the kernel forwards by the raw socket until fwd "
       "wrote it again"
+    ),
+  ),
+  _MapKind(
+    l7_abi.SEAL_MAP, MapScope.SHARED,
+    "the seal, 16 random bytes fwd writes once, which the link guard "
+    "appends to a frame it turns into a generic-XDP port's ingress and "
+    "the zone's program knows that frame by",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "written by fwd, from no policy. A seal discarded at a reload "
+      "would leave a frame the guard sealed just before it held again, "
+      "and a guard still attached from the previous load sealing with "
+      "bytes no program knows"
     ),
   ),
   _MapKind(
@@ -1208,7 +1221,7 @@ _LITERAL_NAME_RE = re.compile(r"\w+")
 
 # The Layer 7 maps a unit declares only where it holds flows.
 _L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS + (
-  l7_abi.HOP_MAP, l7_abi.INJECT_MAP)
+  l7_abi.HOP_MAP, l7_abi.INJECT_MAP, l7_abi.SEAL_MAP)
 
 
 def persistent_map_names(
@@ -1296,7 +1309,7 @@ def persistent_map_names(
       names.append(l7_abi.HOP_MAP)
       # Declared by the @xdp objects alone (`l7park.shared_decls`).
       if any(not zp.hook.is_tc for zp in program.programs):
-        names.append(l7_abi.INJECT_MAP)
+        names.extend((l7_abi.INJECT_MAP, l7_abi.SEAL_MAP))
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
@@ -13704,7 +13717,7 @@ int fwl_prog(struct xdp_md *ctx) {{
   if park is not None:
     # Last: a Fast Open SYN the rules forwarded goes up to the tc
     # companion, after the counter and a reject have seen it.
-    program_text = l7park.wrap(program_text)
+    program_text = l7park.wrap(program_text, sealed=not target.is_tc)
   pt_helpers = pt.helpers_for(
     nat_helpers + route_helpers + helper_defs + program_text)
   src = f"""{_HEADER}{tc_decl}

@@ -19,9 +19,13 @@
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "f/l7_abi.h"
 
 namespace f {
 
@@ -88,20 +92,23 @@ auto SyncLocalAddresses(int fd4, int fd6, std::set<LocalAddress>* written,
                         const LocalAddressOps& ops) -> LocalAddressSync;
 
 /// The ports into whose ingress a held flow's frame may be turned
-/// (`f::l7::kInjectMap`): those running native XDP. f-l7 sends the
+/// (`f::l7::kInjectMap`): the zone ports, each with the mode its XDP
+/// runs in (`l7::kInjectNative`, `l7::kInjectGeneric`). f-l7 sends the
 /// bytes of a flow the datapath handed to the kernel's forwarding as a
 /// frame on the port the flow came in by, and the link guard turns it
 /// into that port's ingress, so the kernel forwards it as it forwarded
 /// the flow's own segments (by its input interface, `ip rule iif`).
-/// Native XDP does not run on such a frame; generic XDP does, and the
-/// park would hold it again, so a port running generic XDP is left
-/// out, and a flow through it is sent by the raw socket. fwd writes the
-/// map at every load, after the XDP modes are settled.
+/// Native XDP does not run on such a frame. Generic XDP does, and its
+/// park would hold it again, so into a generic port the guard sends it
+/// with the seal (`EnsureInjectSeal`) after its IP packet, and the
+/// zone's program lets a sealed frame by. fwd writes the map at every
+/// load, after the XDP modes are settled.
 struct InjectPortOps {
-  /// The ports the map holds now.
-  std::function<std::set<uint32_t>(int fd)> read_map;
-  /// Write or delete one key; 0 or a negative errno.
-  std::function<int(int fd, uint32_t ifindex)> put;
+  /// The ports the map holds now, with their values.
+  std::function<std::map<uint32_t, uint8_t>(int fd)> read_map;
+  /// Write one key with its value, or delete one; 0 or a negative
+  /// errno.
+  std::function<int(int fd, uint32_t ifindex, uint8_t mode)> put;
   std::function<int(int fd, uint32_t ifindex)> erase;
 };
 
@@ -109,10 +116,39 @@ struct InjectPortOps {
 auto KernelInjectPortOps() -> InjectPortOps;
 
 /// Bring the map `fd` (-1: the bundle has none) to `want` and nothing
-/// else: additions first, then what an earlier load left that is not
-/// wanted. "" on success, or the first write that failed.
-auto SyncInjectPorts(int fd, const std::set<uint32_t>& want,
+/// else: additions and changed modes first, then what an earlier load
+/// left that is not wanted. "" on success, or the first write that
+/// failed.
+auto SyncInjectPorts(int fd, const std::map<uint32_t, uint8_t>& want,
                      const InjectPortOps& ops) -> std::string;
+
+/// The seal (`f::l7::kSealMap`): 16 random bytes in one slot, which
+/// the link guard appends to a frame it turns into a generic-XDP
+/// port's ingress, and by which the zone's program knows that frame
+/// from any a host could send. Only fwd and the datapath read it: the
+/// map is not among what f-l7 is handed, and its pin is root's.
+using Seal = std::array<uint8_t, l7::kSealSize>;
+
+/// The map calls, and where the random bytes come from.
+struct InjectSealOps {
+  /// The slot's bytes, or nullopt where it cannot be read.
+  std::function<std::optional<Seal>(int fd)> read;
+  /// Write the slot; 0 or a negative errno.
+  std::function<int(int fd, const Seal& seal)> write;
+  /// Fill `out` with random bytes (getrandom); false on failure.
+  std::function<bool(Seal* out)> random;
+};
+
+/// The kernel's own: the bpf map calls and getrandom(2).
+auto KernelInjectSealOps() -> InjectSealOps;
+
+/// Write a seal into the map `fd` (-1: the bundle has none) where it
+/// holds none (all zero), and keep the one it holds otherwise: the map
+/// is pinned and kept across reloads, and a frame the guard sealed with
+/// it may be on its way. "" on success, or what failed; nothing is
+/// written then, and the guard refuses every frame into a generic port
+/// (`no_inject`), which f-l7 sends by the raw socket.
+auto EnsureInjectSeal(int fd, const InjectSealOps& ops) -> std::string;
 
 }  // namespace f
 

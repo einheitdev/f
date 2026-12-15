@@ -9,11 +9,13 @@ it lets through and the rules redirect to one port, that port and the
 MACs the segment left with (`fwl_l7_hop`), and f-l7 sends the flow's
 bytes as frames on that link. A segment the rules pass to the kernel's
 forwarding records the port it came in by, flagged `HOP_INGRESS`, with
-the MACs it arrived with, where that port runs native XDP (fwd's
-`fwl_l7_inject`): the link guard turns f-l7's frame into that port's
-ingress, and the kernel forwards it as it forwarded the flow's own.
-Anything else (a pass on a port running generic XDP, a flood, a tagged
-frame) takes the record out, and f-l7 sends by the raw socket.
+the MACs it arrived with, where fwd wrote that port (`fwl_l7_inject`,
+native or generic XDP): the link guard turns f-l7's frame into that
+port's ingress (sealed where generic XDP would meet it again,
+test_l7_seal.py), and the kernel forwards it as it forwarded the
+flow's own. Anything else (a pass on a port fwd did not write, a
+flood, a tagged frame) takes the record out, and f-l7 sends by the raw
+socket.
 
 Text first: the map, its sharing and lifetime, where the park marks a
 segment and where the wrapper records it, and nothing of it in an
@@ -91,7 +93,7 @@ class TestTheMap:
     assert (f"#define FWL_L7_HOP_INGRESS 0x{l7_abi.HOP_INGRESS:08X}u"
             in l7_abi.c_defines())
 
-  def test_the_native_ports_shared_pinned_and_kept(self):
+  def test_the_zone_ports_shared_pinned_and_kept(self):
     kind = emitter._map_kind(l7_abi.INJECT_MAP)
     assert kind.scope is emitter.MapScope.SHARED
     assert kind.lifetime is emitter.MapLifetime.FLOW
@@ -139,8 +141,7 @@ class TestWhereItIsWritten:
     assert "eth->h_proto == bpf_htons(ETH_P_IP)" in hop_of
     assert "bpf_map_update_elem(&fwl_l7_hop" in hop_of
     assert "bpf_map_delete_elem(&fwl_l7_hop" in hop_of
-    # A pass to the stack: the port it came in by, where it runs native
-    # XDP alone.
+    # A pass to the stack: the port it came in by, where fwd wrote it.
     passed = hop_of[hop_of.index("act == XDP_PASS"):]
     assert "bpf_map_lookup_elem(&fwl_l7_inject, &in)" in passed
     assert "in | FWL_L7_HOP_INGRESS" in passed
@@ -292,11 +293,11 @@ class TestRecorded:
     assert first is not None
     assert act == XdpAction.DROP and after == first
 
-  def test_a_flow_handed_to_the_stack_on_a_generic_port_has_none(self):
+  def test_a_flow_handed_to_the_stack_on_a_port_not_written_has_none(
+      self):
     """The rules pass the segments up and the port is not one fwd
-    wrote as native: a frame turned into its ingress would meet the
-    park again (generic XDP runs on it), so f-l7 sends through the
-    output path, as before."""
+    wrote: nothing says what a frame turned into its ingress would
+    meet, so f-l7 sends through the output path, as before."""
     def run():
       with l7_bench.L7Bench(_src(ROUTED)) as b:
         b.heartbeat(l7_bench.now_ns())
@@ -306,17 +307,19 @@ class TestRecorded:
         return act, _hop(b, C4, S4, 40000)
     assert _in_netns(run) == (XdpAction.PASS, None)
 
+  @pytest.mark.parametrize("mode", ["native", "generic"])
   @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
   def test_a_flow_handed_to_the_stack_records_its_way_in(self, client,
-                                                         server):
-    """The port it came in by runs native XDP: the record is that port,
-    flagged, with the MACs the segment arrived with (the box's as
-    destination, the client's as source), for f-l7's frame to enter
-    it as the segment did. The SYN records nothing; a redirect of a
-    later segment replaces it, and a pass after that brings it back."""
+                                                         server, mode):
+    """The port it came in by runs XDP of fwd's, native or generic: the
+    record is that port, flagged, with the MACs the segment arrived
+    with (the box's as destination, the client's as source), for
+    f-l7's frame to enter it as the segment did. The SYN records
+    nothing; a redirect of a later segment replaces it, and a pass
+    after that brings it back."""
     def run():
       with l7_bench.L7Bench(_src(ROUTED)) as b:
-        b.native(1)
+        getattr(b, mode)(1)
         b.heartbeat(l7_bench.now_ns())
         b.run(l7_bench.frame(client, server, 40000, 443, seq=1, flags="S"))
         after_syn = _hop(b, client, server, 40000)

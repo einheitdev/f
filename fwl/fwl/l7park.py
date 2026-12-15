@@ -194,7 +194,8 @@ struct {{
 
 
 # The ports whose ingress a held flow's frame may enter
-# (`l7_abi.INJECT_MAP`): those running native XDP, which fwd writes.
+# (`l7_abi.INJECT_MAP`): the zone ports, each with the mode its XDP
+# runs in, which fwd writes.
 INJECT_DECL = f"""\
 struct {{
   __uint(type, BPF_MAP_TYPE_HASH);
@@ -204,16 +205,27 @@ struct {{
 }} {l7_abi.INJECT_MAP} SEC(".maps");
 """
 
+# The seal (`l7_abi.SEAL_MAP`), which fwd writes once.
+SEAL_DECL = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct fwl_l7_seal);
+}} {l7_abi.SEAL_MAP} SEC(".maps");
+"""
+
 
 def shared_decls(tc: bool = False) -> str:
   """The pinnable maps, each its own block for `_maybe_pin`. A tc
-  object has no use for the native ports (`INJECT_DECL`), which only
-  an `@xdp` park reads, and an endpoints zone's @tc_ingress program is
-  at the verifier's 64 maps without it."""
+  object has no use for the zone ports (`INJECT_DECL`) or the seal
+  (`SEAL_DECL`), which only an `@xdp` park and the link guard read,
+  and an endpoints zone's @tc_ingress program is at the verifier's 64
+  maps without them."""
   blocks = [ring_decl(i) for i in range(l7_abi.RINGS)]
   blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL]
   if not tc:
-    blocks.append(INJECT_DECL)
+    blocks += [INJECT_DECL, SEAL_DECL]
   return "\n".join(blocks)
 
 
@@ -1244,11 +1256,12 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
 // left it (the next hop's MACs `fwl_route_l2` wrote, or the frame's
 // own where it bridged). A pass to the kernel's forwarding is recorded
 // as the port it came in by, flagged FWL_L7_HOP_INGRESS, with the MACs
-// it arrived with, where that port runs native XDP (fwl_l7_inject,
-// which fwd writes): f-l7's frame then enters that port as the
-// segment did, and the kernel routes it by its input interface, as it
-// routed the flow's own. Anything else (a pass on a port running
-// generic XDP, which would hold the frame again; a flood, a tagged
+// it arrived with, where fwd wrote that port into fwl_l7_inject (the
+// zone ports, native or generic XDP: into a generic one the guard
+// sends the frame sealed, and `fwl_l7_sealed` lets it by): f-l7's
+// frame then enters that port as the segment did, and the kernel
+// routes it by its input interface, as it routed the flow's own.
+// Anything else (a pass on a port fwd did not write; a flood, a tagged
 // frame, a drop) takes the record out, and f-l7 sends by the raw
 // socket, through the output path, as before there was one.
 static __always_inline void fwl_l7_hop_of(struct xdp_md *ctx,
@@ -1964,9 +1977,50 @@ def early(tc: bool = False, udp: bool = False) -> str:
           + l7_abi.C_STRUCTS + "\n" + SCRATCH_DECL + "\n" + NOTE_HELPER)
 
 
+# Whether a frame is one the link guard sealed (`l7_abi.SEAL_MAP`): f-l7's
+# frame of a flow the kernel forwards, turned into this port's ingress
+# where the port runs generic XDP, which (unlike native XDP) runs on such
+# a frame. It is exactly the seal's length longer than its IP packet
+# says and ends in the seal; it is let by as native XDP would never have
+# seen it, the seal cut off, before the rules, their rewrites and the
+# park, which held the flow's bytes once already. A host's frame cannot
+# carry the seal, which only fwd and the datapath read, so it goes on to
+# the rules as every frame does. Any other frame costs a few loads and a
+# compare of two lengths; one of the seal's length a lookup and a copy.
+SEALED_HELPER = """\
+static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  __u8 *f = data;
+  if ((void *)(f + 20) > data_end) return 0;
+  __u32 ip;
+  if (f[12] == 0x08 && f[13] == 0x00)
+    ip = ((__u32)f[16] << 8) | f[17];
+  else if (f[12] == 0x86 && f[13] == 0xDD)
+    ip = 40 + (((__u32)f[18] << 8) | f[19]);
+  else
+    return 0;
+  __u32 len = (__u32)(data_end - data);
+  if (len != 14 + ip + FWL_L7_SEAL_SIZE) return 0;
+  __u32 z = 0;
+  struct fwl_l7_seal *s = bpf_map_lookup_elem(&fwl_l7_seal, &z);
+  if (!s || !(s->w[0] | s->w[1])) return 0;
+  struct fwl_l7_seal t;
+  if (bpf_xdp_load_bytes(ctx, len - FWL_L7_SEAL_SIZE, &t, sizeof(t)))
+    return 0;
+  if ((t.w[0] ^ s->w[0]) | (t.w[1] ^ s->w[1])) return 0;
+  // Should the seal not come off, the frame is held as any other: it
+  // must not go up with the seal on it.
+  if (bpf_xdp_adjust_tail(ctx, -FWL_L7_SEAL_SIZE)) return 0;
+  fwl_l7_bump(FWL_L7_ST_SEALED);
+  return 1;
+}
+"""
+
+
 def late(tc: bool = False) -> str:
   """The park's helpers, after the IPv6 chain walk they read through."""
-  return TC_HELPERS if tc else HELPERS
+  return TC_HELPERS if tc else HELPERS + "\n" + SEALED_HELPER
 
 
 def helpers(tc: bool = False, udp: bool = False) -> str:
@@ -2000,23 +2054,29 @@ BODY_SUFFIX = "_l7"
 _WRAPPER_TEMPLATE = """\
 SEC("xdp")
 int {entry}(struct xdp_md *ctx) {{
-  return fwl_l7_after(ctx, {entry}{suffix}(ctx));
+{sealed}  return fwl_l7_after(ctx, {entry}{suffix}(ctx));
 }}
 """
+SEALED_CALL = "  if (fwl_l7_sealed(ctx)) return XDP_PASS;\n"
 
 
-def wrap(programs: str) -> str:
+def wrap(programs: str, sealed: bool = True) -> str:
   """`programs` (an object's entry program) with every program handing
   what its body returned to `fwl_l7_after`: a Fast Open SYN the rules
   forwarded goes up to the companion. Applied last, after the verdict
   counter and the answer to a `reject`, which see the SYN as it
-  arrived."""
+  arrived. Before the body, in an `@xdp` object (`sealed`), a frame
+  the link guard sealed goes up untouched (`SEALED_HELPER`); a tc park
+  is never where the guard turns a frame (no port of it is in
+  `l7_abi.INJECT_MAP`)."""
   entries = _PROGRAM_HEAD_RE.findall(programs)
   bodies = _PROGRAM_HEAD_RE.sub(
     rf"static __always_inline int \1{BODY_SUFFIX}(struct xdp_md *ctx) {{",
     programs)
   return bodies + "\n" + "\n".join(
-    _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX) for e in entries)
+    _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX,
+                             sealed=SEALED_CALL if sealed else "")
+    for e in entries)
 
 
 # Every @tc_egress object of a bundle that holds flows (milestone 5).

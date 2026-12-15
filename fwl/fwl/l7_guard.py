@@ -27,9 +27,15 @@ that port's ingress (`bpf_redirect` with BPF_F_INGRESS), the link bit
 taken off its mark, so the kernel receives it as it received the
 flow's own segments and forwards it the same way, by its input
 interface (`ip rule iif`), through netfilter's conntrack and NAT. Only
-on a port in `l7_abi.INJECT_MAP` (native XDP, which does not run on a
-redirected frame); elsewhere it is refused (`generic_xdp`), and f-l7
-sends it by the raw socket.
+on a port in `l7_abi.INJECT_MAP` (a zone port, which fwd writes with
+the mode its XDP runs in); elsewhere it is refused (`no_inject`), and
+f-l7 sends it by the raw socket. Native XDP does not run on a
+redirected frame. Generic XDP does, and its park would hold the bytes
+again: into such a port the frame goes sealed, the 16 bytes of
+`l7_abi.SEAL_MAP` appended after its IP packet (where an Ethernet
+trailer is, which IP never reads), and the zone's program lets a frame
+ending in the seal by, the seal cut off (`l7park.SEALED_HELPER`). No
+seal written: refused (`no_inject`) too.
 
 Anything else is dropped, counted in the park's tally (`link_refused`)
 and kept as the last refusal (`fwl_l7_refusal`), which fwd logs and
@@ -234,7 +240,9 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_IP);
   if (s.eth[0] & 1)
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_GROUP_DESTINATION);
-  __u32 l4;
+  // l4: where the TCP or UDP header starts; end: where the IP packet
+  // ends, as its header says.
+  __u32 l4, end;
   if (proto == FWL_ETH_P_IP) {
     struct iphdr ip;
     s.family = 4;
@@ -248,6 +256,7 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
     s.proto = ip.protocol;
     l4 = 14 + ((__u32)ip.ihl << 2);
+    end = 14 + bpf_ntohs(ip.tot_len);
   } else {
     struct ipv6hdr ip6;
     s.family = 6;
@@ -262,6 +271,7 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
     s.proto = ip6.nexthdr;
     l4 = 14 + sizeof(ip6);
+    end = l4 + bpf_ntohs(ip6.payload_len);
   }
   // A TCP header to its flags; a UDP header whole. A datagram has no
   // flags, so nothing of a denied UDP flow goes on.
@@ -301,14 +311,31 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   if (!ingress) return FWL_TCX_NEXT;
   // A flow the kernel forwards: the frame enters the port the flow's
   // segments came in by, as they did, and is routed as they were (its
-  // input interface, netfilter's conntrack and NAT). Only on a port
-  // running native XDP, which does not run on a redirected frame:
-  // generic XDP would hold it again. It goes on with the link bit
-  // taken off, so that where forwarding sends it, this program lets
-  // it pass as it does a raw socket's packet.
+  // input interface, netfilter's conntrack and NAT). Only on a zone
+  // port fwd wrote. Native XDP does not run on a redirected frame;
+  // generic XDP does, and would hold it again, so into such a port it
+  // goes with the seal after its IP packet, which the zone's program
+  // knows it by and cuts off (`fwl_l7_sealed`). It goes on with the
+  // link bit taken off, so that where forwarding sends it, this
+  // program lets it pass as it does a raw socket's packet.
   __u32 port = skb->ifindex;
-  if (!bpf_map_lookup_elem(&fwl_l7_inject, &port))
-    return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_GENERIC_XDP);
+  __u8 *mode = bpf_map_lookup_elem(&fwl_l7_inject, &port);
+  if (!mode) return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
+  if (*mode == FWL_L7_INJECT_GENERIC) {
+    __u32 z = 0;
+    struct fwl_l7_seal *seal = bpf_map_lookup_elem(&fwl_l7_seal, &z);
+    if (!seal || !(seal->w[0] | seal->w[1]))
+      return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
+    // After the IP packet, in place of any padding the frame had; a
+    // frame shorter than its IP header says is not grown.
+    struct fwl_l7_seal copy = *seal;
+    if (end > skb->len ||
+        bpf_skb_change_tail(skb, end + FWL_L7_SEAL_SIZE, 0) ||
+        bpf_skb_store_bytes(skb, end, &copy, sizeof(copy), 0))
+      return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
+  } else if (*mode != FWL_L7_INJECT_NATIVE) {
+    return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
+  }
   skb->mark &= ~(__u32)*link;
   return bpf_redirect(port, BPF_F_INGRESS);
 }
@@ -320,7 +347,7 @@ def decls(pin) -> str:
   emitter's `_maybe_pin`)."""
   return "\n".join([
     pin(l7park.CFG_DECL), pin(l7park.STATS_DECL), pin(l7park.HOP_DECL),
-    pin(l7park.INJECT_DECL), pin(REFUSAL_DECL)])
+    pin(l7park.INJECT_DECL), pin(l7park.SEAL_DECL), pin(REFUSAL_DECL)])
 
 
 def manifest() -> dict:
