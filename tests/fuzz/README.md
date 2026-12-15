@@ -9,6 +9,7 @@ libFuzzer targets for f-l7's core library (`src/l7/`, f.planning LAYER7_PHASE1.m
 | `fuzz_l7_reassembly` | `Reassembler` under a program of copies (out of order, overlapping, duplicated, around the sequence wrap), freezes and guard resends | agrees byte for byte with a plain model; frozen bytes never change; re-injecting the prefix gives back exactly its bytes, in order, with right checksums |
 | `fuzz_l7_packets` | `BuildResend`, `BuildRst`, `ReadHeader`, `ChecksumsOk` over arbitrary held headers | every packet sent is well formed with right checksums, or nothing is sent |
 | `fuzz_l7_ruleset` | `LoadRuleset`, `ParseTable`, `LoadTables`, `Evaluate` | a refusal says why; the default always decides; `l7_rule` is the deciding entry |
+| `fuzz_l7_table_delta` | `ParseTableDelta`, `ApplyTableDelta`, `PrefixTable::Remove` | a refusal says why; an accepted delta is within its bounds and its generation follows its base; applied to empty tables, every add is found and every removal no add puts back is not; an address table holds as many entries as distinct masked adds, and removing them all leaves it empty and covering nothing |
 
 Build and run one:
 
@@ -27,6 +28,7 @@ build-fuzz/tests/fuzz/fuzz_l7_tls -max_total_time=600 -max_len=40000 \
 
 - `corpus/tls`, `corpus/http`: first flights captured from real clients by `capture_hellos.py`, inside a network namespace of its own (`unshare -rn`), with no external network; then the same hellos split across 2, 3 and many records, and request heads of the shapes servers disagree on, by `make_corpus.py`.
 - `corpus/reassembly`, `corpus/packets`, `corpus/ruleset`: programs and seeds `make_corpus.py` writes from the captured hellos and from `tests/data/l7/l7.json`, the compiler's ruleset for `tests/data/l7/policy.fw`.
+- `corpus/table_delta`: table deltas written by hand, one of each kind of table, a key removed and added again, and the refusals (another version, an entry not of its table, a source the ruleset does not read, a generation that does not follow its base).
 
 ## The differential test
 

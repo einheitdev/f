@@ -42,10 +42,12 @@
 #include "f/l7/daemon.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
+#include "f/l7/policy_store.h"
 #include "f/l7/quic.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
 #include "f/l7/seccomp.h"
+#include "f/l7/table_delta.h"
 #include "f/l7/terminate.h"
 #include "f/l7_abi.h"
 
@@ -188,8 +190,8 @@ class Service {
       return false;
     }
     auto zones = policy->ruleset.zones.size();
-    shared_.SetPolicy(std::make_shared<const f::l7::Policy>(
-        std::move(*policy)));
+    const uint64_t generation = f::l7::TableGenerationOf(handoff.doc);
+    store_.SetWhole(std::move(*policy), generation);
     StopWorkers();
     auto next = std::make_unique<Held>();
     next->handoff = std::move(handoff);
@@ -244,6 +246,8 @@ class Service {
     StartTerms();
     Fail("");
     taken_.store(true);
+    resync_asked_ = UINT64_MAX;
+    SayTables(false);
     spdlog::info(
         "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
         "{} proxy listener(s), mark 0x{:x}, {}",
@@ -255,27 +259,60 @@ class Service {
   }
 
   /// A table update (f/l7/handoff.h): the tables a runtime write
-  /// changed, read again, the flows and the workers left as they are.
+  /// changed, whole or as a delta (f/l7/table_delta.h), the flows and
+  /// the workers left as they are. A delta f-l7 cannot take (another
+  /// generation than it holds, or one that does not read) changes
+  /// nothing, and fwd is asked for the tables whole.
   void Update(const nlohmann::json& doc) {
-    auto policy = shared_.GetPolicy();
     auto& c = shared_.counters;
-    if (!policy) {
-      spdlog::warn("a table update before any handoff; ignored");
+    if (f::l7::IsTableDelta(doc)) {
+      auto r = store_.ApplyDelta(doc);
+      c.table_standby_copies.store(store_.StandbyCopies(),
+                                   std::memory_order_relaxed);
+      if (r.outcome == f::l7::PolicyStore::Outcome::kApplied) {
+        c.table_updates.fetch_add(1, std::memory_order_relaxed);
+        c.table_deltas.fetch_add(1, std::memory_order_relaxed);
+        spdlog::info("table update taken: a delta of {} entries, "
+                     "generation {}",
+                     r.entries, store_.Generation());
+        return;
+      }
       c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
+      if (r.outcome == f::l7::PolicyStore::Outcome::kGap) {
+        c.table_delta_gaps.fetch_add(1, std::memory_order_relaxed);
+      }
+      // Asked once per generation held: the deltas already on their
+      // way are refused the same, and one whole update answers all.
+      if (resync_asked_ != store_.Generation()) {
+        spdlog::warn("table delta refused: {}; the tables stay at "
+                     "generation {}, asking fwd for them whole",
+                     r.error, store_.Generation());
+        resync_asked_ = store_.Generation();
+        SayTables(true);
+      }
       return;
     }
-    auto next = f::l7::ApplyTableUpdate(*policy, doc);
-    if (!next) {
+    if (auto r = store_.ApplyWhole(doc); !r) {
       spdlog::error("table update refused: {}; the tables stay as they were",
-                    next.error());
+                    r.error());
       c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    shared_.SetPolicy(
-        std::make_shared<const f::l7::Policy>(std::move(*next)));
+    resync_asked_ = UINT64_MAX;
     c.table_updates.fetch_add(1, std::memory_order_relaxed);
-    spdlog::info("table update taken: {} table(s)",
-                 doc.value("tables", nlohmann::json::object()).size());
+    spdlog::info("table update taken: {} table(s), generation {}",
+                 doc.value("tables", nlohmann::json::object()).size(),
+                 store_.Generation());
+  }
+
+  /// Tells fwd the table delta format f-l7 reads and the generation it
+  /// holds, asking for every table whole with `resync` (f/l7/report.h).
+  void SayTables(bool resync) {
+    drops_.Send(f::l7::EncodeTagged(
+        f::l7::kTablesTag, {{"v", f::l7::kReportVersion},
+                            {"delta", f::l7::kTableDeltaVersion},
+                            {"generation", store_.Generation()},
+                            {"resync", resync}}));
   }
 
   /// Writes the heartbeat while every worker turns; and the stats.
@@ -511,6 +548,12 @@ class Service {
   }
 
   f::l7::Shared shared_;
+  /// The policy in force, whole or by deltas; published into `shared_`.
+  f::l7::PolicyStore store_{[this](std::shared_ptr<const f::l7::Policy> p) {
+    shared_.SetPolicy(std::move(p));
+  }};
+  /// The generation a whole update was last asked for at.
+  uint64_t resync_asked_ = UINT64_MAX;
   f::l7::TermLimits term_limits_;
   std::vector<std::unique_ptr<TermSlot>> terms_;
   std::atomic<bool> terms_stopping_{false};
@@ -709,7 +752,7 @@ auto main(int argc, char** argv) -> int {
         spdlog::warn("handoff connection: {}; reconnecting", h.error());
         break;
       }
-      if (f::l7::IsTableUpdate(h->doc)) {
+      if (f::l7::IsTableUpdate(h->doc) || f::l7::IsTableDelta(h->doc)) {
         h->CloseAll();
         service.Update(h->doc);
         continue;

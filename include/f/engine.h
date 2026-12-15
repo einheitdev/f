@@ -419,9 +419,10 @@ auto AttachTables(Engine& e) -> void;
 /// writes (`AdoptL7Tables`).
 auto OfferL7(Engine& e, const std::string& bundle_dir) -> void;
 
-/// After a runtime table write: f-l7 told of every table it reads
-/// whose file changed (`L7Host::TablesChanged`), so its next decision
-/// reads what the datapath reads.
+/// After a runtime table write: f-l7 told of the keys it changed in
+/// every table f-l7 reads (`L7Host::NoteTables`, as a table delta,
+/// merged with others within an interval, f/l7_tables.h), so its next
+/// decisions read what the datapath reads.
 auto TellL7OfTables(Engine& e) -> void;
 
 /// Point EgressMgr at the loaded bundle's egress tracker.

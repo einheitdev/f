@@ -99,8 +99,12 @@ auto RecvHandoff(int sock) -> std::expected<Handoff, std::string>;
 /// after a runtime write to a table the ruleset reads (`table add`,
 /// `del`, `replace`, `reload`, `batch`: an operator, a feeder, f-agent's
 /// FQDN writes), so f-l7 decides by what the datapath reads without
-/// waiting for a reload. `{"update": "tables", "tables": {<source>:
-/// <the file's text>}}`, each table whole, as the handoff gives it.
+/// waiting for a reload. Mostly a table delta, the keys that changed
+/// (f/l7/table_delta.h); whole, `{"update": "tables", "generation": G,
+/// "tables": {<source>: <the file's text>}}`, each table as the handoff
+/// gives it, where a delta will not do (f/l7_tables.h). A handoff
+/// carries the table generation of the files it holds,
+/// `table_generation`.
 inline constexpr std::string_view kUpdateTables = "tables";
 
 /// Whether `doc` is a table update rather than a handoff.

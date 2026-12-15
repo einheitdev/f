@@ -24,7 +24,7 @@ target_link_libraries(l7-fuzz-core PUBLIC nlohmann_json::nlohmann_json
 target_compile_options(l7-fuzz-core PRIVATE ${F_FUZZ_FLAGS}
   -fsanitize=fuzzer-no-link)
 
-foreach(target tls http reassembly packets ruleset quic)
+foreach(target tls http reassembly packets ruleset quic table_delta)
   add_executable(fuzz_l7_${target} fuzz_l7_${target}.cc)
   target_include_directories(fuzz_l7_${target} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tests)

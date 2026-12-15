@@ -919,22 +919,37 @@ auto Trimmed(std::string_view s) -> std::string_view {
   return s.substr(b, e - b + 1);
 }
 
-/// One line's entry into `tables`; false if it is not one.
+/// One line's key and value read as an entry of `info`'s table.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-auto AddEntry(const TableInfo& info, std::string_view key,
-              std::string_view value, MemoryTables* tables) -> bool {
+auto EntryOf(const TableInfo& info, std::string_view key,
+             std::string_view value, bool key_only)
+    -> std::optional<TableEntry> {
+  TableEntry e;
+  e.kind = info.kind;
   switch (info.kind) {
     case TableKind::kFqdn: {
+      auto name = FqdnTable::Parse(key);
+      if (!name) {
+        return std::nullopt;
+      }
+      e.name = std::move(*name);
+      if (key_only) {
+        return e;
+      }
       auto cls = Decimal(value, UINT32_MAX);
-      return cls && *cls != 0 &&
-             tables->Fqdn(info.id).Add(key, static_cast<uint32_t>(*cls));
+      if (!cls || *cls == 0) {
+        return std::nullopt;
+      }
+      e.cls = static_cast<uint32_t>(*cls);
+      return e;
     }
     case TableKind::kPort: {
       auto port = Decimal(key, UINT16_MAX);
-      if (port) {
-        tables->Ports(info.id).insert(static_cast<uint16_t>(*port));
+      if (!port) {
+        return std::nullopt;
       }
-      return port.has_value();
+      e.port = static_cast<uint16_t>(*port);
+      return e;
     }
     case TableKind::kCidr4:
     case TableKind::kCidr6:
@@ -949,13 +964,13 @@ auto AddEntry(const TableInfo& info, std::string_view key,
       uint8_t full = v4 ? kIpv4Bits : kIpv6Bits;
       if (!p || p->family != (v4 ? kFamilyIpv4 : kFamilyIpv6) ||
           (exact && p->len != full)) {
-        return false;
+        return std::nullopt;
       }
-      tables->Prefixes(info.id).Add(*p);
-      return true;
+      e.prefix = *p;
+      return e;
     }
   }
-  return false;
+  return std::nullopt;
 }
 
 // NOLINTEND(bugprone-easily-swappable-parameters)
@@ -1062,15 +1077,29 @@ auto ParseTable(const TableInfo& info, std::string_view text,
     if (item.empty()) {
       continue;
     }
-    std::string_view value;
-    auto key = KeyOf(item, &value);
-    if (!AddEntry(info, key, value, tables)) {
+    auto entry = ParseEntry(info, item, false);
+    if (!entry) {
       return std::unexpected(
           std::format("table '{}': {}:{}: '{}' is not an entry of this table",
                       info.name, info.source, lineno, item));
     }
+    tables->Insert(info.id, *entry);
   }
   return {};
+}
+
+auto ParseEntry(const TableInfo& info, std::string_view item, bool key_only)
+    -> std::optional<TableEntry> {
+  item = Trimmed(item);
+  if (item.empty()) {
+    return std::nullopt;
+  }
+  std::string_view value;
+  auto key = KeyOf(item, &value);
+  if (key_only && !value.empty()) {
+    return std::nullopt;
+  }
+  return EntryOf(info, key, value, key_only);
 }
 
 auto LoadTables(const Ruleset& ruleset, const FileReader& read)

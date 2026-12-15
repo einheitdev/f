@@ -49,6 +49,9 @@ auto DatagramOf(std::span<const uint8_t> bytes) -> Datagram {
   if (HasTag(bytes, kNameTag)) {
     return Datagram::kName;
   }
+  if (HasTag(bytes, kTablesTag)) {
+    return Datagram::kTables;
+  }
   return Datagram::kUnknown;
 }
 

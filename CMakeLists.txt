@@ -430,6 +430,7 @@ add_library(libf-engine STATIC
   src/health.cc
   src/l7_companion.cc
   src/l7_host.cc
+  src/l7_tables.cc
   src/l7_guard.cc
   src/l7_local.cc
   src/l7_status.cc
@@ -497,6 +498,7 @@ set(F_L7_SOURCES
   src/l7/reassembly.cc
   src/l7/ruleset.cc
   src/l7/segments.cc
+  src/l7/table_delta.cc
   src/l7/tls.cc
 )
 add_library(libf-l7 STATIC ${F_L7_SOURCES})
@@ -519,6 +521,7 @@ add_library(libf-l7d STATIC
   src/l7/daemon_quic.cc
   src/l7/handoff.cc
   src/l7/health.cc
+  src/l7/policy_store.cc
   src/l7/raw_socket.cc
   src/l7/report.cc
   src/l7/seccomp.cc

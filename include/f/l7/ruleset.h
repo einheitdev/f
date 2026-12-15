@@ -53,6 +53,13 @@ auto ReadFile(const std::string& path) -> std::optional<std::string>;
 auto ParseTable(const TableInfo& info, std::string_view text,
                 MemoryTables* tables) -> std::expected<void, std::string>;
 
+/// One line of a table's file (no comment), read as an entry of its
+/// table as `ParseTable` reads it; with `key_only` the key alone, and
+/// no value (what a table delta removes). Nothing if it is not an entry
+/// of the table's kind.
+auto ParseEntry(const TableInfo& info, std::string_view item, bool key_only)
+    -> std::optional<TableEntry>;
+
 /// Every table of `ruleset` from its `source`. A missing or unreadable
 /// file fails, as `fwd`'s load does, except a writable table's: its
 /// file is `fwd`'s own, and missing is a table nobody wrote yet.

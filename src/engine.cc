@@ -1204,10 +1204,20 @@ auto OfferL7(Engine& e, const std::string& bundle_dir) -> void {
 }
 
 auto TellL7OfTables(Engine& e) -> void {
-  // A write that changed nothing f-l7 reads changes no file it reads:
-  // L7TableUpdate compares the text, and sends nothing then.
+  // The keys each write changed in a table f-l7 reads, as they now
+  // stand; sent at once, or merged into the send the interval since
+  // the last one allows (f/l7_tables.h). A write that changed nothing
+  // f-l7 reads marked no key, and sends nothing.
   if (e.l7.TableNames().empty()) return;
-  e.l7.TablesChanged();
+  for (const auto& name : e.l7.TableNames()) {
+    auto it = e.tables.tables.find(name);
+    if (it == e.tables.tables.end() || it->second.l7_touched.empty()) {
+      continue;
+    }
+    auto& t = it->second;
+    e.l7.NoteTables(name, t.entries.size(), TakeL7Changes(&t));
+  }
+  e.l7.FlushTables(MonoNowNs());
 }
 
 auto AttachTables(Engine& e) -> void {
@@ -2194,8 +2204,15 @@ auto EngineRun(Engine& e, std::stop_token stop)
           {nullptr, e.l7.ListenFd(), ZMQ_POLLIN, 0},
           {nullptr, e.l7.PeerFd(), ZMQ_POLLIN, 0},
           {nullptr, e.l7.GuardLinkFd(), ZMQ_POLLIN, 0}};
-      // A -1 is never ready, and the items keep their places.
-      zmq::poll(items, 5, std::chrono::milliseconds(100));
+      // A -1 is never ready, and the items keep their places. Table
+      // changes merged for f-l7 are sent when their interval is up.
+      auto wait = std::chrono::milliseconds(100);
+      if (auto due = e.l7.TablesDueIn(MonoNowNs())) {
+        wait = std::min(wait, std::chrono::milliseconds(
+                                  (*due + 999'999) / 1'000'000));
+      }
+      zmq::poll(items, 5, wait);
+      e.l7.FlushTables(MonoNowNs());
       // A new interface gets the link guard before anything else.
       if (e.l7.GuardLinkFd() >= 0 && (items[4].revents & ZMQ_POLLIN)) {
         e.l7.OnGuardLinks();
