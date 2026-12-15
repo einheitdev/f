@@ -716,7 +716,9 @@ Every connection a `shop` pod opens to port 80 or 443 goes to `egress/squid` on 
 
 **By name and by destination** (*since 0.18*, branch `l7/proxy-k8s-names`). A `proxy to` may also read the name and the destination, and hand over only some of a port's connections:
 
-```fwl
+```yaml
+  policy: |
+    endpoints pods
     @tc_ingress(pods)
     allow if conntrack(pkt).state in [established, related] and not l7
     allow if pkt.dst_ip in [10.0.0.0/8]
