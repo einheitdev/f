@@ -1,0 +1,31 @@
+name: "proxy to at a Kubernetes node's pods: an IPv6 pod's connection is terminated as an IPv4 one is"
+source_fw: |
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  table proxied { kind = cidr4 max = 64 source = "/var/lib/f/tables/proxied.txt" }
+  table proxied6 { kind = cidr6 max = 64 source = "/var/lib/f/tables/proxied6.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  proxy to squid if (pkt.src_ip in proxied or pkt.src_ip6 in proxied6) and pkt.dst_port == 443
+  allow
+table_data:
+  proxied: ["10.244.0.10/32"]
+  proxied6: ["fd00:10:244::10/128"]
+hook: tc_ingress
+sequence:
+  - name: "the SYN: TERMINATE, up"
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="2001:db8:1::9", src_port=41050, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "its hello goes up"
+    builder: tls6(src_ip="fd00:10:244::10", dst_ip="2001:db8:1::9", src_port=41050, sni="www.example.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "another IPv6 pod is not held: no rule by name reads its port"
+    builder: tcp6(src_ip="fd00:10:244::11", dst_ip="2001:db8:1::9", src_port=41051, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { state: none }

@@ -156,11 +156,33 @@ def fw_l7():
   assert c.ok, firewall.format_check(c)
   return c.embedded
 
-def render(shape, sni_slots=0, fw=()):
+# The widest FirewallPolicy with `proxy to` (firewall.py, "Handing
+# connections to a proxy"): a drop by name and the rest of two ports
+# handed to an upstream, every pod selected. While it hands connections
+# over, the datapath reads the selected pods' addresses, a table of
+# each family.
+FW_PROXY = textwrap.dedent("""\
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443]
+  """)
+
+def fw_proxy():
+  """FW_PROXY, checked."""
+  c = firewall.check(firewall.FirewallPolicy("egress-proxy", {
+    "podSelector": {}, "policy": FW_PROXY,
+    "upstreams": {"squid": {"address": "10.96.0.50", "port": 3128}}}))
+  assert c.ok, firewall.format_check(c)
+  return c.embedded
+
+def render(shape, sni_slots=0, fw=(), proxy=()):
   """The agent's policy text for one shape ({option: setting}); with
   `sni_slots`, as FQDNPolicies with tls make it (`sni_slots` sets of
   names); with `fw`, the FirewallPolicies (firewall.Embedded) whose
-  rules by name the node holds for f-l7."""
+  rules by name the node holds for f-l7; with `proxy`, those of them
+  whose `proxy to` hands connections over (the rest reset them)."""
   cfg = {k: v for k, v in shape.items()
          if k not in _RENDER and k != "flow"}
   cfg["flow_records"], cfg["flow_sample"] = shape["flow"]
@@ -172,7 +194,9 @@ def render(shape, sni_slots=0, fw=()):
       affinity=shape["affinity"], blocks=blocks,
       blocks_in=shape["blocks_in"], blocks_eg=shape["blocks_eg"],
       fqdn_on=shape["fqdn_on"], sni_slots=sni_slots, firewall=list(fw),
-      fw_l7=[e.name for e in fw])
+      fw_l7=[e.name for e in fw],
+      fw_proxy={e.name: {u.name: u.address for u in e.upstreams}
+                for e in proxy})
 
 def widest():
   """(name, shape) of the widest of each routing, encryption and FQDN
@@ -226,7 +250,17 @@ def all_shapes():
     if shape["fqdn_on"]:
       yield f"{name}-sni", render(shape, SNI_SLOTS)
       yield f"{name}-sni-fwl7", render(shape, SNI_SLOTS, fw=[fw_l7()])
+      # `proxy to` beside tls: what the agent writes. With fwl7 too the
+      # sources' maps are past the kernel's 64 (`sni-fwl7-proxy-over`,
+      # never written), and it writes the reset instead.
+      p = fw_proxy()
+      yield f"{name}-sni-proxy", render(shape, SNI_SLOTS, fw=[p], proxy=[p])
+      yield (f"{name}-sni-fwl7-proxy-reset",
+             render(shape, SNI_SLOTS, fw=[fw_l7(), p]))
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
+    p = fw_proxy()
+    yield f"{name}-proxy", render(shape, fw=[p], proxy=[p])
+    yield f"{name}-fwl7-proxy", render(shape, fw=[fw_l7(), p], proxy=[p])
   for name, shape in covering():
     yield name, render(shape)
 
@@ -336,7 +370,8 @@ def test_the_widest_pods_hooks_keep_a_margin(measured):
   # granule of the tighter count, 6.6's.
   names = {n for w, _ in widest()
            for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7",
-                     f"{w}-sni-fwl7")}
+                     f"{w}-sni-fwl7", f"{w}-proxy", f"{w}-fwl7-proxy",
+                     f"{w}-sni-proxy", f"{w}-sni-fwl7-proxy-reset")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
       assert chain.bytes <= LIMIT - 32, (shape, obj, kernel, str(chain))
@@ -493,3 +528,25 @@ def test_by_name_beside_tls_costs_what_its_head_reads(measured):
     src = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))[
       "pods.tc_ingress.bpf.c"]
     assert "__u32 fwl_l7t = " in src, name
+
+def test_the_agents_count_of_maps_is_the_objects(measured):
+  # translate.pods_ingress_maps, which decides whether a node hands
+  # connections to a proxy, counts what the compiled object holds.
+  texts = dict(all_shapes())
+  for name, objs in measured.maps.items():
+    if "pods.tc_ingress" in objs:
+      assert translate.pods_ingress_maps(texts[name]) == (
+        objs["pods.tc_ingress"]), name
+
+def test_proxy_to_beside_every_policy_by_name_is_past_the_maps():
+  # The widest shape with an FQDNPolicy's tls, a FirewallPolicy by name
+  # and one with `proxy to`: the sources' two maps are past the
+  # kernel's 64, so the agent writes the reset, which reads none.
+  e, p = fw_l7(), fw_proxy()
+  for name, shape in widest():
+    if not shape["fqdn_on"]:
+      continue
+    over = render(shape, SNI_SLOTS, fw=[e, p], proxy=[p])
+    assert translate.pods_ingress_maps(over) > MAPS_MAX, name
+    reset = render(shape, SNI_SLOTS, fw=[e, p])
+    assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name

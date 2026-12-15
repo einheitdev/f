@@ -2065,6 +2065,10 @@ def _l7_feed(bench, standin, events) -> None:
                     proto=ev.proto)
 
 
+# The terminate mark the Layer 7 sequence oracle writes for a park at an
+# endpoints zone (a Kubernetes node's `l7.terminate_mark`).
+TERMINATE_MARK = 0x2000
+
 _L7_SEQ_UNSUPPORTED = ("table_add", "table_del", "endpoint_ident",
                        "endpoint_addrs", "hook")
 
@@ -2116,6 +2120,11 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
     for name, entries in l7_local_entries(case.l7_local).items():
       for k, v in entries.items():
         bench.map_put(name, k, v)
+    if zp.hook.is_tc and zp.l7_park is not None and (
+        zp.l7_park.terminate is not None):
+      # A park at an endpoints zone marks a terminated segment itself,
+      # with what fwd writes there (fd.yaml `l7.terminate_mark`).
+      bench.terminate_mark(TERMINATE_MARK)
     for i, step in enumerate(case.sequence, 1):
       bench.heartbeat(l7_bench.now_ns() if step.l7_heartbeat == "fresh"
                       else 0)

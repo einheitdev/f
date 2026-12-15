@@ -1,0 +1,348 @@
+"""FirewallPolicy's `proxy to`: the check, the upstreams, the embedding,
+what a node writes for it and when it cannot, and the node's text
+terminating the selected pods' connections through fwl's oracles.
+
+docs/kubernetes.md, "Handing connections to a proxy"; firewall.py,
+"Handing connections to a proxy".
+"""
+
+import json
+import textwrap
+
+import pytest
+
+from f_agent import firewall
+from f_agent import model
+from f_agent import translate
+
+from fwl import analyzer, bpf_runner, parser, pkt
+from fwl import runner as fwl_runner
+
+import test_firewall as tf
+
+EGRESS = textwrap.dedent("""\
+  endpoints pods
+
+  # What the selected pods send: names dropped, the rest of 80 and 443
+  # handed to the proxy.
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443]
+  """)
+
+SERVICE = {"service": {"namespace": "egress", "name": "squid"}, "port": 3128}
+
+def _syn(src, sport, dst="203.0.113.9", dport=443):
+  return (f'tcp(src_ip="{src}", dst_ip="{dst}", src_port={sport}, '
+          f'dst_port={dport}, syn=true, seq=1000)')
+
+def _hello(src, sport, sni, dst="203.0.113.9"):
+  return (f'tls(src_ip="{src}", dst_ip="{dst}", src_port={sport}, '
+          f'sni="{sni}")')
+
+EGRESS_TESTS = [
+  {"name": "443 is terminated for the proxy", "hook": "tc_ingress",
+   "sequence": [
+     {"name": "the SYN", "builder": _syn("10.244.1.11", 41000),
+      "expected": {"bpf_action": "allow", "l7": {"state": "terminate"}}},
+     {"name": "its hello goes up",
+      "builder": _hello("10.244.1.11", 41000, "www.example.com"),
+      "expected": {"bpf_action": "allow", "l7": {"state": "terminate"}}}]},
+]
+
+def egress(name="egress-proxy", **over):
+  spec = {"podSelector": {"matchLabels": {"app": "web"}},
+          "upstreams": {"squid": dict(SERVICE)},
+          "policy": EGRESS, "tests": EGRESS_TESTS}
+  spec.update(over)
+  return firewall.FirewallPolicy(name, spec)
+
+def squid(ips=("10.96.0.50",), ports=(3128,)):
+  return model.Service(
+    "egress", "squid", cluster_ips=tuple(ips),
+    ports=tuple(model.ServicePort("p", p, "TCP", p) for p in ports))
+
+def cluster(*policies, service=True):
+  c = tf.cluster(*policies)
+  c.namespaces["egress"] = model.Namespace(
+    "egress", {"kubernetes.io/metadata.name": "egress"})
+  if service:
+    c.services["egress/squid"] = squid()
+  return c
+
+def refused(policy):
+  c = firewall.check(policy)
+  assert not c.ok
+  return c.error
+
+def _proxies(text):
+  """The node text's `proxy to` rules."""
+  return [x for x in text.splitlines() if x.startswith("proxy to ")]
+
+def _block(text, hook="tc_ingress", zone="pods"):
+  start = text.index(f"@{hook}({zone})")
+  end = text.find("\n\n", start)
+  return text[start:] if end < 0 else text[start:end]
+
+class TestCheck:
+  """What a policy with `proxy to` must be."""
+
+  def test_the_documented_shape_passes_its_own_tests(self):
+    c = firewall.check(egress())
+    assert c.ok, firewall.format_check(c)
+    assert [r.passed for r in c.results] == [True]
+    e = c.embedded
+    assert e.upstreams == (firewall.UpstreamSpec(
+      "squid", 3128, service=("egress", "squid")),)
+    assert [r.proxy for r in e.by_name()] == ["", "squid"]
+
+  def test_the_embedding(self):
+    e = tf.checked(egress())
+    pre = e.prefix
+    rule = e.l7_lines("pods", "tc_ingress")
+    assert rule[2].startswith("# FirewallPolicy egress-proxy rule 2")
+    assert rule[3] == (
+      f"proxy to {pre}_squid if pkt.src_ip in {pre}_l7src and "
+      "(pkt.proto == tcp and pkt.dst_port in [ 80 , 443 ])")
+    # Where it cannot hand over, f-l7 resets the same connections, for
+    # any opening bytes.
+    reset = e.l7_lines("pods", "tc_ingress", proxy=False)
+    assert reset[3] == (
+      f"drop if pkt.src_ip in {pre}_l7src and (pkt.proto == tcp and "
+      "pkt.dst_port in [ 80 , 443 ]) and (tls.present or not "
+      "tls.present)")
+    # Without Layer 7, the head drops them per packet.
+    head = e.lines("pods", "tc_ingress", l7=False)
+    assert head[1].startswith(f"drop if pkt.endpoint in {pre} and not (")
+    assert head[1].endswith("and (pkt.proto == tcp and pkt.dst_port in "
+                            "[ 80 , 443 ])")
+    assert e.lines("pods", "tc_ingress") == []
+    assert e.upstream_lines({"squid": "10.96.0.50"}) == [
+      f"upstream {pre}_squid {{ address = 10.96.0.50 port = 3128 }}\n"]
+
+  def test_the_datapath_reads_the_sources_while_it_hands_over(self):
+    e = tf.checked(egress())
+    proxy = "".join(e.declarations("/t", 64, dual=True, l7=True,
+                                   proxy=True))
+    assert f"table {e.prefix}_l7src6 {{" in proxy
+    assert "l7_only" not in proxy
+    reset = "".join(e.declarations("/t", 64, dual=True, l7=True))
+    assert reset.count("l7_only = true") == 2
+
+  def test_an_address_upstream(self):
+    e = tf.checked(egress(upstreams={"squid": {"address": "2001:db8::5",
+                                               "port": 3128}}))
+    assert e.upstreams[0].address == "2001:db8::5"
+
+  @pytest.mark.parametrize("upstreams, why", [
+    ({}, "spec.upstreams names no squid"),
+    ({"squid": {"port": 3128}}, "give an address or a service"),
+    ({"squid": {"address": "10.0.0.1", "service": SERVICE["service"],
+                "port": 1}}, "give an address or a service"),
+    ({"squid": {"address": "proxy", "port": 3128}}, "is not an IPv4"),
+    ({"squid": {"address": "10.0.0.1", "port": 0}}, "port is a number"),
+    ({"squid": {"address": "10.0.0.1", "port": 3128, "weight": 1}},
+     "unknown field weight"),
+    ({"squid": {"service": {"name": "squid"}, "port": 3128}},
+     "service is {namespace, name}"),
+    ({"squid": dict(SERVICE), "other": dict(SERVICE)},
+     "spec.upstreams.other is named by no `proxy to`"),
+    ({"Squid": dict(SERVICE)}, "not an FWL name"),
+  ])
+  def test_upstreams_refused(self, upstreams, why):
+    err = refused(egress(upstreams=upstreams, tests=[]))
+    assert why in err, err
+
+  @pytest.mark.parametrize("policy, why", [
+    ("""\
+     upstream squid { address = 10.0.0.1 port = 3128 }
+     endpoints pods
+     @tc_ingress(pods)
+     proxy to squid if pkt.dst_port == 443
+     """, "is declared in spec.upstreams"),
+    ("""\
+     endpoints pods
+     @tc_ingress(pods)
+     proxy to squid if pkt.dst_port == 443 and tls.sni == "a.example"
+     """, "reads the protocol and the destination ports alone"),
+    ("""\
+     endpoints pods
+     @tc_ingress(pods)
+     proxy to squid if pkt.dst_ip in [192.0.2.0/24] and pkt.dst_port == 443
+     """, "reads the protocol and the destination ports alone"),
+    ("""\
+     endpoints pods
+     @tc_ingress(pods)
+     allow if pkt.dst_ip in [10.0.0.0/8]
+     proxy to squid if pkt.dst_port == 443
+     """, "this allow comes before a `proxy to`"),
+    ("""\
+     endpoints pods
+     @tc_egress(pods)
+     proxy to squid if pkt.dst_port == 443
+     """, "Rules by name go in @tc_ingress(pods)"),
+    ("""\
+     endpoints pods
+     @tc_ingress(pods)
+     proxy to squid if pkt.proto == udp and pkt.dst_port == 443
+     """, "hands on a TCP connection"),
+  ])
+  def test_what_is_refused(self, policy, why):
+    err = refused(egress(policy=textwrap.dedent(policy), tests=[]))
+    assert why in err, err
+
+  def test_an_allow_that_says_not_l7_stands(self):
+    e = tf.checked(egress(policy=textwrap.dedent("""\
+      endpoints pods
+      @tc_ingress(pods)
+      allow if pkt.dst_ip in [10.0.0.0/8] and not l7
+      proxy to squid if pkt.dst_port == 443
+      """), tests=[]))
+    assert e.proxies()[0].emitted.startswith("proxy to ")
+
+class TestTranslate:
+  """What a node writes for it."""
+
+  def test_the_service_is_resolved_and_the_connections_handed_over(self):
+    p = tf.plan(cluster(egress()), l7=True)
+    e = tf.checked(egress())
+    assert p.firewall_partial == {}
+    assert (f"upstream {e.prefix}_squid {{ address = 10.96.0.50 port = "
+            "3128 }") in p.text
+    lines = _block(p.text).splitlines()
+    proxy = next(i for i, x in enumerate(lines) if x.startswith("proxy to"))
+    drop = next(i for i, x in enumerate(lines)
+                if "evil.example" in x and x.startswith("drop"))
+    assert drop < proxy < len(lines) - 1
+    assert p.tables[f"{e.prefix}_l7src"] == {"10.244.1.11/32"}
+    prog = analyzer.analyze(parser.parse(p.text))
+    park = next(z for z in prog.programs
+                if z.zone_name == "pods" and z.hook.kind == "tc_ingress")
+    assert park.l7_park.terminate is not None
+    assert f"{e.prefix}_l7src" in str(park.l7_park.terminate)
+
+  def test_an_ipv6_only_service(self):
+    c = cluster(egress())
+    c.services["egress/squid"] = model.Service(
+      "egress", "squid", cluster_ips6=("fd00:96::50",),
+      ports=(model.ServicePort("p", 3128, "TCP", 3128),))
+    p = tf.plan(c, l7=True)
+    assert "address = fd00:96::50 port = 3128" in p.text
+
+  @pytest.mark.parametrize("service, why", [
+    (None, "Service egress/squid does not exist"),
+    (model.Service("egress", "squid"), "has no ClusterIP"),
+    (model.Service("egress", "squid", cluster_ips=("10.96.0.50",),
+                   ports=(model.ServicePort("p", 8080, "TCP", 8080),)),
+     "has no TCP port 3128"),
+  ])
+  def test_an_upstream_that_does_not_resolve_is_reset(self, service, why):
+    c = cluster(egress(), service=False)
+    if service is not None:
+      c.services["egress/squid"] = service
+    p = tf.plan(c, l7=True)
+    assert why in p.firewall_partial["egress-proxy"]
+    assert "f-l7 resets what it would hand over" in (
+      p.firewall_partial["egress-proxy"])
+    assert not _proxies(p.text)
+    assert "upstream " not in p.text
+    assert "(tls.present or not tls.present)" in p.text
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_without_layer_7_the_head_drops_them(self):
+    p = tf.plan(cluster(egress()))
+    e = tf.checked(egress())
+    assert not _proxies(p.text) and "upstream " not in p.text
+    why = p.firewall_partial["egress-proxy"]
+    assert "no Layer 7" in why and "is dropped" in why
+    head = _block(p.text).splitlines()
+    assert any(x.startswith(f"drop if pkt.endpoint in {e.prefix} and")
+               and x.endswith("pkt.dst_port in [ 80 , 443 ])")
+               for x in head)
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_past_the_maps_the_kernel_allows_f_l7_resets(self, monkeypatch):
+    # On a shape with no room for the sources' maps, the node writes the
+    # reset, which costs none, and says why.
+    monkeypatch.setattr(translate, "pods_ingress_maps", lambda text, z: 65)
+    p = tf.plan(cluster(egress()), l7=True)
+    why = p.firewall_partial["egress-proxy"]
+    assert "65 maps, and the kernel allows 64" in why
+    assert not _proxies(p.text)
+
+  def test_the_count_of_maps_is_the_pods_ingress_objects(self):
+    p = tf.plan(cluster(egress()), l7=True)
+    n = translate.pods_ingress_maps(p.text)
+    assert 10 < n <= translate.MAPS_MAX
+
+# --- The node's text, through fwl's oracles ---------------------------------
+
+def _case(p, endpoint, src, steps):
+  words = set(_block(p.text).replace("(", " ").replace(")", " ")
+              .replace(",", " ").split())
+  tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
+  seq = []
+  for name, builder, action, l7 in steps:
+    seq.append("\n".join([
+      f'  - name: "{name}"', f"    builder: {builder}",
+      f"    expected: {{ bpf_action: {action}"
+      + (f", l7: {l7}" if l7 else "") + " }"]))
+  tdata = "\n".join(f"  {n}: {json.dumps(v)}" for n, v in tables.items())
+  return f"""name: "the node's text with a FirewallPolicy's proxy to"
+source_fw: |
+{textwrap.indent(p.text, "  ")}
+hook: tc_ingress
+ingress_zone: pods
+endpoint_ident: {endpoint}
+endpoint_addrs: ["{src}"]
+table_data:
+{tdata}
+sequence:
+{chr(10).join(seq)}
+"""
+
+def _run(path):
+  result = fwl_runner.run_case(pkt.load(path))
+  statuses = {o.name: (o.status, o.detail) for o in result.oracles}
+  assert statuses["interpreter"][0] == "pass", statuses
+  if bpf_runner._can_load_bpf():
+    assert statuses["bpf"][0] == "pass", statuses
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+def test_the_nodes_text_terminates_the_selected_pods(tmp_path, dual,
+                                                     routing):
+  c = cluster(egress())
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  p = tf.plan(c, l7=True, routing=routing, drop_events=100)
+  assert p.firewall_partial == {}
+  web, sshd = p.pod_idents["shop/web"], p.pod_idents["shop/sshd"]
+  steps = [
+    ("web's SYN to 443 is terminated", _syn("10.244.1.11", 41000),
+     "allow", "{ state: terminate }"),
+    ("its hello goes up to f-l7's socket",
+     _hello("10.244.1.11", 41000, "www.example.com"), "allow",
+     "{ state: terminate }"),
+    ("web's SYN to 80 is terminated", _syn("10.244.1.11", 41001, dport=80),
+     "allow", "{ state: terminate }"),
+    ("web's SYN to 8443 is not held",
+     _syn("10.244.1.11", 41002, dport=8443), "allow", None),
+  ]
+  path = tmp_path / "web.pkt"
+  path.write_text(_case(p, web, "10.244.1.11", steps))
+  _run(path)
+  # sshd is not selected: while the policy hands connections over, its
+  # sources are the datapath's too, and so are those of its drop by
+  # name, which hold only the selected pods.
+  steps = [
+    ("sshd's SYN to 443 is not held", _syn("10.244.1.10", 41010),
+     "allow", None),
+    ("sshd's SYN to 80 is not held", _syn("10.244.1.10", 41011, dport=80),
+     "allow", None),
+  ]
+  path = tmp_path / "sshd.pkt"
+  path.write_text(_case(p, sshd, "10.244.1.10", steps))
+  _run(path)

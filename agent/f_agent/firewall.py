@@ -77,6 +77,23 @@ admits otherwise after them, which the park reads for f-l7 (fwl's rule
 leaves the tails out and says so (`translate.Plan.firewall_partial`,
 `Health`): the rest of the policy is in force, its drops by name are
 not.
+
+**Handing connections to a proxy** (docs/kubernetes.md, "Handing
+connections to a proxy"). The tail may also say `proxy to <upstream>`,
+reading the protocol and the destination ports alone: every connection
+of the selected pods to those ports is terminated on the node by f-l7,
+which hands it to the upstream with a PROXY v2 header (the pod's
+address, the original destination, the name), unless a drop by name
+above it resets it. The upstreams are the spec's (`spec.upstreams`: an
+address, or a Service the agent resolves to its ClusterIP), declared
+in the node's text under the policy's prefix; the program declares
+none. The selected pods' addresses are then tables the datapath reads
+too (not `l7_only`): it decides at the SYN which connections are
+terminated (fwl's rule 9 at an endpoints zone). A node that cannot hand
+them over fails closed and says so (`Health`, `PARTIAL`): without
+Layer 7 the head drops what the rule would hand over; with it, an
+upstream that does not resolve, or a pods' program past the verifier's
+64 maps, has f-l7 reset them (`translate._proxy_modes`).
 """
 
 import argparse
@@ -126,6 +143,12 @@ L7_SRC6 = "l7src6"
 # Where rules by name may stand: the park sits at the pods' @tc_ingress,
 # what a selected pod sends.
 L7_BLOCK = (POD_ZONE, "tc_ingress")
+# The address a Service upstream is checked with (TEST-NET-1): the
+# policy's own check and tests run before the agent resolves it.
+UPSTREAM_PLACEHOLDER = "192.0.2.1"
+# The fields a FirewallPolicy's `proxy to` may read: it hands every
+# connection of the selected pods to its ports to the proxy.
+PROXY_FIELDS = ("pkt.proto", "pkt.dst_port")
 
 # Tokens a policy may not use, and why (the node's policy owns them).
 _REFUSED = {
@@ -148,6 +171,8 @@ _REFUSED = {
   "CHAIN": "chain is refused: the node's policy is split by the compiler",
   "ZONE": "a listed zone is refused: name `endpoints pods` or "
           "`endpoints uplink`",
+  "UPSTREAM": "an upstream is declared in spec.upstreams (an address or "
+              "a Service, and its port), not in the program",
 }
 
 # The rule actions a policy may take. allow and drop are terminal;
@@ -218,20 +243,42 @@ class TableSpec:
     return "fw_port" if self.kind == "port" else "fw_addr"
 
 @dataclasses.dataclass(frozen=True)
+class UpstreamSpec:
+  """One of `spec.upstreams`: the proxy a `proxy to <name>` hands
+  connections to, at `address` or at the ClusterIP of the Service
+  `service` ((namespace, name)), on `port`."""
+  name: str
+  port: int
+  address: str | None = None
+  service: tuple | None = None
+
+  def describe(self):
+    """The upstream as a person reads it."""
+    where = (self.address if self.address is not None
+             else f"Service {self.service[0]}/{self.service[1]}")
+    return f"{self.name} ({where} port {self.port})"
+
+@dataclasses.dataclass(frozen=True)
 class Rule:
   """One rule of a policy's block, as written and as embedded.
 
   `emitted` is None for a rule that is not a rule of its own in the
   node's policy: an allow (it becomes a negated guard of the rules
-  after it) or a `default allow`. `by_name`: a drop by name, which
-  goes to the node's L7 section; its `emitted` starts with `drop if
+  after it) or a `default allow`. `by_name`: a drop by name or a
+  `proxy to`, which goes to the node's L7 section; its `emitted`
+  starts with `drop if <SRC_GUARD>`, or `proxy to <upstream> if
   <SRC_GUARD>`, the selected pods' addresses (`Embedded.l7_lines`).
+  `proxy`: the upstream a `proxy to` names, as the policy names it;
+  `head`, its drop where the node cannot hand connections over (no
+  Layer 7), read per packet at the top of the hook.
   """
   index: int
   line: int
   text: str
   emitted: str | None
   by_name: bool = False
+  proxy: str = ""
+  head: str | None = None
 
 # Where a rule by name's selector goes, filled in per node (the tables
 # it names depend on the node's families).
@@ -254,6 +301,16 @@ class Embedded:
   # The tables only its rules by name read (by the policy's names): a
   # node that leaves those rules out declares none of them.
   by_name_tables: frozenset = frozenset()
+  # Its spec.upstreams (UpstreamSpec), in order of name.
+  upstreams: tuple = ()
+
+  def proxies(self):
+    """Its `proxy to` rules, every block's, in order."""
+    return [r for r in self.by_name() if r.proxy]
+
+  def upstream_name(self, name):
+    """The node's name for one of its upstreams."""
+    return f"{self.prefix}_{name}"
 
   def zones(self):
     """The zones the policy has blocks for."""
@@ -276,13 +333,19 @@ class Embedded:
         return rules
     return ()
 
-  def lines(self, zone, hook):
+  def lines(self, zone, hook, l7=True):
     """The policy's text for one hook of the node's policy: a comment
     naming the policy and the rule before each embedded rule (which
     `f-agent explain` reads back), nothing for a hook it has no block
-    for. Its rules by name are `l7_lines`'."""
+    for. Its rules by name are `l7_lines`'; without `l7` (they are not
+    in force on the node) its `proxy to` rules drop here instead what
+    they would hand over, in their place among the rules."""
     out = []
     for r in self.rules(zone, hook):
+      if r.proxy and not l7:
+        out.append(comment(self.name, r))
+        out.append(r.head)
+        continue
       if r.emitted is None or r.by_name:
         continue
       out.append(comment(self.name, r))
@@ -298,10 +361,12 @@ class Embedded:
     rules by name read (f-l7's alone)."""
     return f"{self.prefix}_{L7_SRC if family == 4 else L7_SRC6}"
 
-  def l7_lines(self, zone, hook, dual=False):
+  def l7_lines(self, zone, hook, dual=False, proxy=True):
     """The policy's rules by name for the node's L7 section of one
     hook, each after its comment, selecting the pods by their addresses
-    (`l7_src`; with `dual`, either family's)."""
+    (`l7_src`; with `dual`, either family's). Without `proxy` (the node
+    cannot hand its connections over) a `proxy to` is a drop: f-l7
+    resets what it would have handed to the upstream."""
     guard = f"pkt.src_ip in {self.l7_src(4)}"
     if dual:
       guard = f"({guard} or pkt.src_ip6 in {self.l7_src(6)})"
@@ -309,15 +374,32 @@ class Embedded:
     for r in self.rules(zone, hook):
       if not r.by_name:
         continue
+      text = r.emitted.replace(SRC_GUARD, guard, 1)
+      if r.proxy and not proxy:
+        # A rule by name reads a Layer 7 field: this one any opening
+        # bytes satisfy, so f-l7 resets every connection it holds.
+        text = ("drop if " + text.split(" if ", 1)[1]
+                + " and (tls.present or not tls.present)")
       out.append(comment(self.name, r))
-      out.append(r.emitted.replace(SRC_GUARD, guard, 1))
+      out.append(text)
     return out
 
-  def declarations(self, table_dir, selector_max, dual=False, l7=False):
+  def upstream_lines(self, addresses):
+    """The node's `upstream` declarations of the policy's upstreams,
+    `addresses` {name: address} as resolved for the node."""
+    return [f"upstream {self.upstream_name(u.name)} {{ address = "
+            f"{addresses[u.name]} port = {u.port} }}\n"
+            for u in self.upstreams]
+
+  def declarations(self, table_dir, selector_max, dual=False, l7=False,
+                   proxy=False):
     """The table declarations the policy adds to the node's policy:
     its selector, then its own tables under their node names, and with
     `l7` (its rules by name are in force on the node) the tables of the
-    selected pods' addresses they read, which f-l7 alone reads."""
+    selected pods' addresses they read, which f-l7 alone reads; with
+    `proxy` too (its `proxy to` rules hand connections over), the
+    datapath reads them as well, deciding at the SYN which it
+    terminates."""
     out = [_decl(self.prefix, "ident", selector_max,
                  source=f"{table_dir}/{self.prefix}.txt")]
     if l7 and self.by_name():
@@ -326,7 +408,7 @@ class Embedded:
         name = self.l7_src(f)
         out.append(_decl(name, "cidr4" if f == 4 else "cidr6",
                          selector_max, source=f"{table_dir}/{name}.txt",
-                         l7_only=True))
+                         l7_only=not (proxy and self.proxies())))
     for t in self.tables:
       if t.name in self.by_name_tables and not l7:
         continue
@@ -426,6 +508,25 @@ def _says_not_held(cond, fwl):
              and isinstance(c.inner, fwl.ast.L7Held)
              for c in fwl.l7_rules.conjuncts(cond))
 
+def _check_proxy_rule(r, where, fwl):
+  """A FirewallPolicy's `proxy to` reads the protocol and the
+  destination ports alone: every connection of the selected pods to
+  those ports is the proxy's (the agent adds the selector). A name or
+  a destination is for a drop by name above it, or for the proxy."""
+  for c in fwl.l7_rules.conjuncts(r.condition):
+    leaves = [n for n in fwl.l7_rules.walk(c)
+              if not isinstance(n, (fwl.ast.AndOp, fwl.ast.OrOp,
+                                    fwl.ast.NotOp))]
+    if all(isinstance(n, fwl.ast.Comparison) and n.lookup is None
+           and n.field.name in PROXY_FIELDS for n in leaves):
+      continue
+    raise PolicyError(
+      f"{where}: line {r.span.line}: a `proxy to` in a FirewallPolicy "
+      "reads the protocol and the destination ports alone: it hands "
+      "every connection of the selected pods to those ports to the "
+      "proxy, which f-l7 never connects onward from a pod's address. "
+      "Drop names above it, or let the proxy decide them")
+
 def _f_l7_reads(cond, decls, fwl):
   """Whether f-l7 can answer `cond` from a connection's tuple: its
   addresses, ports and protocol, against literals or fed tables of
@@ -474,19 +575,25 @@ def _check_by_name_blocks(parsed, where, fwl):
         f"{where}: line {line}: a rule by name in "
         f"@{zp.hook.kind}({zp.zone_name}): {why}. Rules by name go in "
         f"@tc_ingress({POD_ZONE}), what the selected pods send")
+    proxies = []
     for i, r in enumerate(zp.rules[first:], first):
       if not fwl.l7_rules.is_l7_rule(r):
         raise PolicyError(
           f"{where}: line {r.span.line}: a rule after the first rule by "
           f"name (line {line}) is decided by f-l7 once per connection; "
           "in a FirewallPolicy every rule from there on is a drop by "
-          "name. Move it above line "
+          "name or a `proxy to`. Move it above line "
           f"{line}")
+      if fwl.l7_rules.is_proxy_rule(r):
+        _check_proxy_rule(r, where, fwl)
+        proxies.append(r)
+        continue
       if r.action != fwl.ast.Action.DROP:
         raise PolicyError(
           f"{where}: line {r.span.line}: a rule by name in a "
           "FirewallPolicy drops (a FirewallPolicy only takes traffic "
-          f"away), not {r.action.value}")
+          f"away) or hands to a proxy (`proxy to`), not "
+          f"{r.action.value}")
       held = [n for n in fwl.l7_rules.walk(r.condition)
               if isinstance(n, fwl.ast.L7Held)]
       if held:
@@ -506,6 +613,14 @@ def _check_by_name_blocks(parsed, where, fwl):
         continue
       if _says_not_held(r.condition, fwl):
         carry[i] = False
+      elif proxies:
+        raise PolicyError(
+          f"{where}: line {r.span.line}: this allow comes before a `proxy "
+          f"to` (line {proxies[0].span.line}), which takes every "
+          "connection of the selected pods to its ports: a connection "
+          "the allow exempts would be terminated and then have nowhere "
+          "to go. Add `and not l7` to leave those connections to the "
+          "proxy, or write the exemption into the ports")
       elif _f_l7_reads(r.condition, decls, fwl):
         carry[i] = True
       else:
@@ -561,7 +676,9 @@ def _hold_text(tails, renames):
     if not any(c[0].type == "PROTO_FIELD" for c in part):
       tls = any(t.type == "L7_FIELD" and str(t).startswith("tls.")
                 for c in conds for t in c)
-      texts.insert(0, "pkt.proto in [tcp, udp]" if tls
+      # Spelled as an `or` of `==`: fwl's guard analysis takes that as
+      # guarding the ports, and not `pkt.proto in [tcp, udp]`.
+      texts.insert(0, "(pkt.proto == tcp or pkt.proto == udp)" if tls
                    else "pkt.proto == tcp")
     alt = " and ".join(texts)
     if alt not in alts:
@@ -580,11 +697,22 @@ def compile_policy(policy, fwl=None):
   if not isinstance(text, str) or not text.strip():
     raise PolicyError(f"{where}: spec.policy, the FWL program, is "
                       "missing")
+  upstreams = _upstreams(spec, where)
+  try:
+    own = list(fwl.parser._PARSER.lex(text))
+  except Exception as exc:  # noqa: BLE001 - lark's lexer errors vary
+    raise PolicyError(f"{where}: the program does not compile: "
+                      f"{_one_line(exc)}") from exc
+  for t in own:
+    if t.type == "UPSTREAM":
+      raise PolicyError(f"{where}: line {t.line}: {_REFUSED[t.type]}")
+  text = with_upstreams(text, upstreams)
   try:
     parsed = fwl.parser.parse(text)
   except fwl.FwlException as exc:
     raise PolicyError(f"{where}: the program does not compile: "
                       f"{_one_line(exc)}") from exc
+  _check_upstream_names(parsed, upstreams, where, fwl)
   by_name = _check_by_name_blocks(parsed, where, fwl)
   try:
     fwl.analyzer.analyze(fwl.parser.parse(text))
@@ -593,7 +721,7 @@ def compile_policy(policy, fwl=None):
                       f"{_one_line(exc)}") from exc
   toks = list(fwl.parser._PARSER.lex(text))
   for i, t in enumerate(toks):
-    if t.type in _REFUSED:
+    if t.type in _REFUSED and t.type != "UPSTREAM":
       raise PolicyError(f"{where}: line {t.line}: {_REFUSED[t.type]}")
     if (t.type == "ENDPOINTS" and i + 2 < len(toks)
         and toks[i + 2].type == "LBRACE"):
@@ -658,7 +786,7 @@ def compile_policy(policy, fwl=None):
           counters.add(b.value)
     per_block.append((zp, rules))
   renames = {n: f"{prefix_for(policy.name)}_{n}"
-             for n in table_names | counters}
+             for n in table_names | counters | {u.name for u in upstreams}}
   blocks = []
   for b, (zp, rules) in enumerate(per_block):
     blocks.append(((zp.zone_name, zp.hook.kind),
@@ -683,7 +811,81 @@ def compile_policy(policy, fwl=None):
                   blocks=tuple(blocks), tables=tuple(tables),
                   by_name_tables=frozenset(
                     t.name for t in tables
-                    if t.name in read_by_name and t.name not in read))
+                    if t.name in read_by_name and t.name not in read),
+                  upstreams=tuple(upstreams))
+
+def _upstreams(spec, where):
+  """spec.upstreams as UpstreamSpecs, in order of name: each an
+  `address` or a `service` (`{namespace, name}`), and a `port`."""
+  data = spec.get("upstreams") or {}
+  if not isinstance(data, dict):
+    raise PolicyError(f"{where}: spec.upstreams is not a map of upstream "
+                      "name to {address or service, port}")
+  out = []
+  for name in sorted(data):
+    u = data[name]
+    at = f"{where}: spec.upstreams.{name}"
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", str(name)):
+      raise PolicyError(f"{at}: the name is not an FWL name (lowercase "
+                        "letters, digits and _, not first a digit)")
+    if not isinstance(u, dict):
+      raise PolicyError(f"{at} is not {{address or service, port}}")
+    extra = sorted(set(u) - {"address", "service", "port"})
+    if extra:
+      raise PolicyError(f"{at}: unknown field {', '.join(extra)}")
+    port = u.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not (
+        1 <= port <= 65535):
+      raise PolicyError(f"{at}: port is a number from 1 to 65535")
+    if ("address" in u) == ("service" in u):
+      raise PolicyError(f"{at}: give an address or a service, one of them")
+    if "address" in u:
+      try:
+        addr = str(ipaddress.ip_address(str(u["address"]).strip()))
+      except ValueError as exc:
+        raise PolicyError(f"{at}: address {u['address']!r} is not an IPv4 "
+                          "or IPv6 address") from exc
+      out.append(UpstreamSpec(str(name), port, address=addr))
+      continue
+    svc = u["service"]
+    if (not isinstance(svc, dict) or set(svc) != {"namespace", "name"}
+        or not all(isinstance(v, str) and v for v in svc.values())):
+      raise PolicyError(f"{at}: service is {{namespace, name}}, the Service "
+                        "whose ClusterIP the proxy listens on")
+    out.append(UpstreamSpec(str(name), port,
+                            service=(svc["namespace"], svc["name"])))
+  return out
+
+def with_upstreams(text, upstreams, addresses=None):
+  """The program with its upstreams declared on its first line (so no
+  line of it moves): at `addresses` {name: address} where given, else
+  at their own address or, for a Service, at UPSTREAM_PLACEHOLDER."""
+  addresses = addresses or {}
+  decls = "".join(
+    f"upstream {u.name} {{ address = "
+    f"{addresses.get(u.name) or u.address or UPSTREAM_PLACEHOLDER} "
+    f"port = {u.port} }} " for u in upstreams)
+  return decls + text
+
+def _check_upstream_names(parsed, upstreams, where, fwl):
+  """Each `proxy to` names one of spec.upstreams, and each of those is
+  named by some `proxy to`."""
+  known = {u.name for u in upstreams}
+  used = set()
+  for zp in parsed.programs:
+    for r in zp.rules:
+      if not fwl.l7_rules.is_proxy_rule(r):
+        continue
+      if r.upstream not in known:
+        raise PolicyError(
+          f"{where}: line {r.span.line}: proxy to {r.upstream}: "
+          f"spec.upstreams names no {r.upstream} "
+          f"({', '.join(sorted(known)) or 'it names none'})")
+      used.add(r.upstream)
+  unused = sorted(known - used)
+  if unused:
+    raise PolicyError(f"{where}: spec.upstreams.{unused[0]} is named by no "
+                      "`proxy to`")
 
 def _tables(parsed, spec, where, fwl):
   data = spec.get("tables") or {}
@@ -836,6 +1038,20 @@ def _embed_block(zp, rules, renames, learned, guard_table, where,
       cond = _cond_tokens(rt)
       parts = [SRC_GUARD] + [f"not ({a})" for a in tail_allows]
       parts.append(f"({_join(cond, renames)})")
+      if rt[0].type == "PROXY":
+        # `proxy to <upstream> if ...`: the upstream under the policy's
+        # prefix; where the node cannot hand connections over (no
+        # Layer 7), a drop of the same connections among the head's
+        # rules, read per packet (`Embedded.lines`).
+        upstream = str(rt[2])
+        head = [guard] + [f"not ({a})" for a in allows]
+        head.append(f"({_join(cond, renames, held)})")
+        out.append(Rule(index, line, text,
+                        f"proxy to {renames[upstream]} if "
+                        + " and ".join(parts), by_name=True,
+                        proxy=upstream,
+                        head="drop if " + " and ".join(head)))
+        continue
       out.append(Rule(index, line, text, "drop if " + " and ".join(parts),
                       by_name=True))
       continue
@@ -918,7 +1134,8 @@ def run_tests(policy, fwl=None, bpf=False):
   where = f"FirewallPolicy {policy.name}"
   if not isinstance(cases, list):
     raise PolicyError(f"{where}: spec.tests is not a list of .pkt cases")
-  source = _test_source(spec.get("policy") or "", fwl)
+  source = _test_source(
+    with_upstreams(spec.get("policy") or "", _upstreams(spec, where)), fwl)
   data = spec.get("tables") or {}
   try:
     kinds = {t.name: t.kind

@@ -495,6 +495,13 @@ class L7Bench:
     if self._update(l7_abi.CFG_MAP, key, struct.pack("<Q", ns)) != 0:
       raise OSError(ctypes.get_errno(), "heartbeat write failed")
 
+  def terminate_mark(self, mark: int) -> None:
+    """fd.yaml `l7.terminate_mark`, as fwd writes it where the bundle
+    terminates flows (0: none, and a terminated segment is dropped)."""
+    key = struct.pack("<I", l7_abi.CFG_TERMINATE_MARK)
+    if self._update(l7_abi.CFG_MAP, key, struct.pack("<Q", mark)) != 0:
+      raise OSError(ctypes.get_errno(), "terminate mark write failed")
+
   def stats(self) -> dict[str, int]:
     """The park's tally since the object was loaded, by slot name."""
     slots = bpf_runner.read_percpu_slots(

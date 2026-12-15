@@ -1,0 +1,53 @@
+name: "proxy to at a Kubernetes node's pods: the selected pods' connections terminated, the rest parked"
+# docs/FWL_V04_SPEC.md § proxy to, "At an endpoints zone". At the pods'
+# @tc_ingress the terminate predicate reads the rule's clients too
+# (`l7_rules._check_tc_proxy`): a SYN from a pod in `proxied` to 443 is
+# made TERMINATE, given fd.yaml `l7.terminate_mark` by the park itself,
+# and goes up to the node's stack, where f-l7's listener takes it; a
+# pod the rule does not select is parked as before, and the name rule
+# decides it. The drop by name above the proxy is decided on the
+# terminated connection by f-l7 (no copy of it is made here).
+source_fw: |
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  table proxied { kind = cidr4 max = 64 source = "/var/lib/f/tables/proxied.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  proxy to squid if pkt.src_ip in proxied and pkt.proto == tcp and pkt.dst_port == 443
+  allow
+table_data:
+  proxied: ["10.244.0.10/32"]
+hook: tc_ingress
+sequence:
+  - name: "a proxied pod's SYN: TERMINATE, up to the stack, marked"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "its handshake's ACK goes up the same way"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, ack=true, seq=1001, ack_seq=5001)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "its hello goes up, whatever it names: f-l7 decides on its socket"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, sni="evil.example")
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "another pod's SYN to 443 is parked, not terminated"
+    builder: tcp(src_ip="10.244.0.11", dst_ip="203.0.113.9", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and its name decides it at the park"
+    builder: tls(src_ip="10.244.0.11", dst_ip="203.0.113.9", src_port=41001, sni="evil.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "the proxied pod to port 80 is not held"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41002, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { state: none }

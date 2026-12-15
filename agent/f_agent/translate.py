@@ -134,6 +134,7 @@ import functools
 import hashlib
 import ipaddress
 import json
+import re
 
 from f_agent import firewall as fwpol
 from f_agent import fqdn
@@ -906,7 +907,7 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
 
 def render(config, dual=False, origins=False, affinity=False, blocks=(),
            blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False,
-           firewall=(), sni_slots=0, fw_l7=()):
+           firewall=(), sni_slots=0, fw_l7=(), fw_proxy=None):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   No NetworkPolicy appears in it: what they allow is the contents of
@@ -944,12 +945,16 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   by name are in force on this node (`_firewall_partial`): they close
   the pods' @tc_ingress, after every per-packet check, where f-l7
   decides them (`_firewall_l7_lines`); with `sni_slots`, before the
-  sets of names, at the same park (`_sni_lines`).
+  sets of names, at the same park (`_sni_lines`). `fw_proxy`: {name:
+  {upstream: address}} of those of `fw_l7` whose `proxy to` hands
+  connections to their upstreams here (`_proxy_modes`); another's has
+  f-l7 reset them, and one not in `fw_l7` drops them per packet.
   """
   sizes = sizes or {}
   sni_slots = sni_slots if fqdn_on else 0
   fw_l7 = tuple(fw_l7)
-  fw_l7_lines = _firewall_l7_lines(firewall, fw_l7, dual)
+  fw_proxy = fw_proxy or {}
+  fw_l7_lines = _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy)
 
   def size(name):
     return sizes.get(name) or svcs.floor_of(name)
@@ -1065,7 +1070,9 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
                         config.table_dir))
   for fw in firewall:
     out += fw.declarations(config.table_dir, SELECTOR_MAX, dual=dual,
-                           l7=fw.name in fw_l7)
+                           l7=fw.name in fw_l7, proxy=fw.name in fw_proxy)
+    if fw.name in fw_proxy:
+      out += fw.upstream_lines(fw_proxy[fw.name])
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("pol_in", "policy", POLICY_MAX, config.table_dir))
@@ -1176,7 +1183,7 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     "# backend of a Service, never its ClusterIP.",
     f"@tc_ingress({config.zone})",
   ]
-  out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_ingress")
+  out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_ingress", fw_l7)
   # A connection held for its name is established before f-l7 decides
   # it: the shortcut leaves it to the decision (fwl's rule 9).
   out += [
@@ -1242,29 +1249,34 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   out += ["allow", ""]
   return "\n".join(out)
 
-def _firewall_l7_lines(firewall, fw_l7, dual):
+def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None):
   """The FirewallPolicies' rules by name, in order of name, for the end
-  of the pods' @tc_ingress: drops f-l7 decides once per connection,
-  which read only what it reads (fwl's rule 5), so every check that
-  reads `pkt.endpoint` comes before them (firewall.py, "Rules by
-  name")."""
+  of the pods' @tc_ingress: drops and `proxy to`s f-l7 decides once per
+  connection, which read only what it reads (fwl's rule 5), so every
+  check that reads `pkt.endpoint` comes before them (firewall.py,
+  "Rules by name"); a `proxy to` of a policy not in `fw_proxy` as a
+  drop."""
   out = []
   for fw in firewall:
     if fw.name not in fw_l7:
       continue
-    lines = fw.l7_lines(*fwpol.L7_BLOCK, dual=dual)
+    lines = fw.l7_lines(*fwpol.L7_BLOCK, dual=dual,
+                        proxy=fw.name in (fw_proxy or {}))
     if lines:
       out += [f"# FirewallPolicy {fw.name}: its rules by name, decided by "
               "f-l7 once per connection"] + lines
   return out
 
-def _firewall_lines(firewall, zone, hook):
+def _firewall_lines(firewall, zone, hook, fw_l7=None):
   """The FirewallPolicies' rules for one hook, in order of name: they
   only take traffic away, so what follows them decides the rest
-  (firewall.py, "How it composes")."""
+  (firewall.py, "How it composes"). A policy not in `fw_l7` (given:
+  the pods' @tc_ingress) drops here what its `proxy to` would hand
+  over."""
   out = []
   for fw in firewall:
-    lines = fw.lines(zone, hook)
+    lines = fw.lines(zone, hook,
+                     l7=fw_l7 is None or fw.name in fw_l7)
     if lines:
       out += [f"# FirewallPolicy {fw.name}: @{hook}({zone}), before the "
               "checks below"] + lines
@@ -1550,7 +1562,9 @@ def _firewall_partial(config, dual, fw_here, by_ip, pod_keys, extra6,
     if not config.l7:
       partial[fw.name] = what + (
         "it has no Layer 7 (the chart's l7.enabled, kubectl f install "
-        "--l7); the rest of the policy is in force")
+        "--l7); the rest of the policy is in force") + (
+          "; what its proxy to would hand to the proxy is dropped"
+          if fw.proxies() else "")
     if fw.name in partial:
       # Nor the tables only those rules read: the text declares none.
       for t in fw.by_name_tables:
@@ -1567,6 +1581,64 @@ def _firewall_partial(config, dual, fw_here, by_ip, pod_keys, extra6,
       roles[fw.l7_src(6)] = "fw_addr"
     on.append(fw.name)
   return on, partial
+
+def resolve_upstream(cluster, upstream):
+  """The address `upstream` (firewall.UpstreamSpec) is reached at from
+  the node, or (None, why): its own address, or its Service's ClusterIP
+  (IPv4 where it has one), which fwd connects to from the node (fd's
+  cgroup programs, or kube-proxy, translate it)."""
+  if upstream.address is not None:
+    return upstream.address, ""
+  ns, name = upstream.service
+  svc = (getattr(cluster, "services", None) or {}).get(f"{ns}/{name}")
+  if svc is None:
+    return None, f"Service {ns}/{name} does not exist"
+  ips = tuple(svc.cluster_ips) + tuple(svc.cluster_ips6)
+  if not ips:
+    return None, f"Service {ns}/{name} has no ClusterIP"
+  if not any(p.port == upstream.port and p.protocol == "TCP"
+             for p in svc.ports):
+    return None, f"Service {ns}/{name} has no TCP port {upstream.port}"
+  return ips[0], ""
+
+def _proxy_modes(cluster, fw_here, fw_l7, partial):
+  """{name: {upstream: address}} of the FirewallPolicies of `fw_l7`
+  whose `proxy to` hands connections to their upstreams on this node.
+  One whose upstream does not resolve has f-l7 reset them instead, and
+  is named in `partial` with why (`resolve_upstream`)."""
+  modes = {}
+  for fw in fw_here:
+    if fw.name not in fw_l7 or not fw.proxies():
+      continue
+    addresses, why = {}, []
+    for u in fw.upstreams:
+      addr, reason = resolve_upstream(cluster, u)
+      if addr is None:
+        why.append(f"upstream {u.name}: {reason}")
+      else:
+        addresses[u.name] = addr
+    if why:
+      partial[fw.name] = (
+        "its proxy to is not enforced on this node: "
+        + "; ".join(why) + "; f-l7 resets what it would hand over")
+      continue
+    modes[fw.name] = addresses
+  return modes
+
+# The verifier's bound on the maps one program uses (MAX_USED_MAPS in
+# include/linux/bpf_verifier.h).
+MAPS_MAX = 64
+
+# A map's declaration, as fwl's emitter writes each.
+_MAP_DECL = re.compile(r"\}\s*(\w+)\s+SEC\(\"\.maps\"\)")
+
+def pods_ingress_maps(text, zone=fwpol.POD_ZONE):
+  """How many maps the pods' @tc_ingress object of `text` declares: at
+  least what its program uses, which the verifier holds to MAPS_MAX."""
+  from fwl import analyzer, emitter, parser  # noqa: PLC0415
+  files = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))
+  src = files.get(f"{zone}.tc_ingress.bpf.c", "")
+  return len(set(_MAP_DECL.findall(src)))
 
 def _node_firewall(cluster, config, dual, firewall):
   """(policies for this node's text, {name: why} of those left out).
@@ -1832,16 +1904,35 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                     warnings)
   fw_l7, fw_partial = _firewall_partial(
     config, dual, fw_here, by_ip, pod_keys, extra_pod_ips6, tables, roles)
+  fw_proxy = _proxy_modes(cluster, fw_here, fw_l7, fw_partial)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(
       isinstance(t.peer, BlockSel) and t.peer.family == f for t in terms))
-  text = render(config, dual=dual, origins="svc_origins" in svc_tables,
-                affinity="svc_affinity" in svc_tables, blocks=blocks,
-                blocks_in=families_of(ingress_terms),
-                blocks_eg=families_of(egress_terms), sizes=planner.sizes,
-                fqdn_on=fqdn_on, firewall=fw_here,
-                sni_slots=len(sni.slots), fw_l7=fw_l7)
+
+  def text_of(proxy):
+    return render(config, dual=dual, origins="svc_origins" in svc_tables,
+                  affinity="svc_affinity" in svc_tables, blocks=blocks,
+                  blocks_in=families_of(ingress_terms),
+                  blocks_eg=families_of(egress_terms), sizes=planner.sizes,
+                  fqdn_on=fqdn_on, firewall=fw_here,
+                  sni_slots=len(sni.slots), fw_l7=fw_l7, fw_proxy=proxy)
+  text = text_of(fw_proxy)
+  if fw_proxy:
+    # Terminating reads the selected pods' addresses in the datapath: a
+    # map a family each policy. On a shape with no room for them the
+    # pods' program would be refused at load; f-l7 resets instead what
+    # the policies would hand over, which costs no map.
+    used = pods_ingress_maps(text, config.zone)
+    if used > MAPS_MAX:
+      for name in sorted(fw_proxy):
+        fw_partial[name] = (
+          f"its proxy to is not enforced on this node: handing "
+          f"connections over would have the pods' program use {used} "
+          f"maps, and the kernel allows {MAPS_MAX}; f-l7 resets what it "
+          f"would hand over")
+      fw_proxy = {}
+      text = text_of(fw_proxy)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

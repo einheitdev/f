@@ -571,6 +571,22 @@ auto UpstreamsOf(const nlohmann::json& ruleset)
   return out;
 }
 
+auto NoOnwardZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
+  std::vector<uint32_t> out;
+  if (!manifest.is_object() || !manifest.contains("zones") ||
+      !manifest["zones"].is_object()) {
+    return out;
+  }
+  for (const auto& [name, z] : manifest["zones"].items()) {
+    (void)name;
+    if (z.is_object() && z.contains("hook") && z.contains("zone_id") &&
+        z["zone_id"].is_number_unsigned()) {
+      out.push_back(z["zone_id"].get<uint32_t>());
+    }
+  }
+  return out;
+}
+
 auto DestroyTimeWait(const l7::Tuple& flow) -> int {
   struct {
     nlmsghdr nh;
@@ -712,6 +728,13 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
     }
     return reply;
   }
+  // Not for an endpoints zone's connection, which f-l7 hands to a
+  // proxy or resets: its onward leg would leave from the pod's address
+  // and its replies would be forwarded to the pod.
+  if (state.no_onward && state.no_onward(entry->l7_base)) {
+    reply.error = EPERM;
+    return reply;
+  }
   // To the destination the entry is keyed by, and no other: fwd
   // connects, and f-l7 cannot (its seccomp filter).
   uint32_t src = req.flow.family == l7::kFamilyIpv4 ? OnwardSource(*entry)
@@ -761,6 +784,11 @@ void L7Broker::SetUpstreams(std::vector<l7::ProxyAddr> upstreams) {
   upstreams_ = std::move(upstreams);
 }
 
+void L7Broker::SetNoOnward(std::vector<uint32_t> zones) {
+  std::lock_guard lock(mu_);
+  no_onward_ = std::move(zones);
+}
+
 void L7Broker::Run() {
   while (!stop_.load()) {
     pollfd p{.fd = sock_, .events = POLLIN, .revents = 0};
@@ -789,6 +817,10 @@ void L7Broker::Run() {
                upstreams_.end();
       };
       std::tie(state.claim, state.unclaim) = MapClaim(ct4_, nat_);
+      state.no_onward = [this](uint32_t zone) {
+        return std::find(no_onward_.begin(), no_onward_.end(), zone) !=
+               no_onward_.end();
+      };
       reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }
     (reply.error == 0 ? served_ : refused_).fetch_add(1);

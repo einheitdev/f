@@ -432,6 +432,7 @@ auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
     mark = t.terminate_mark;
     broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd,
                     bundle.nat_fd);
+    broker_.SetNoOnward(NoOnwardZones(bundle.l7_manifest));
     for (size_t i = 0; i < listeners_.v4.size(); ++i) {
       offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen4, i),
                               listeners_.v4[i]);
@@ -511,8 +512,13 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   }
   // `proxy to`: the guard's terminate pin (fwl/fwl/l7_guard.py) stands
   // wherever the bundle terminates flows, packet socket or not: a leg
-  // of a terminated connection leaves only on its own tuple.
+  // of a terminated connection leaves only on its own tuple. A bundle
+  // whose terminating parks are all endpoints zones' (a Kubernetes
+  // node's pods) has no guard: no XDP park records links, and f-l7
+  // hands every connection it terminates there to a proxy or resets it
+  // (fwl's rule 9 at an endpoints zone), so it is handed no onward leg.
   if (!guarded && bundle.l7_manifest.contains("terminate") &&
+      bundle.l7_manifest.contains("link_guard") &&
       !LoadGuard(bundle, bundle_dir)) {
     spdlog::error("f-l7: the link guard did not load; the legs of "
                   "terminated connections are not pinned to their tuples");

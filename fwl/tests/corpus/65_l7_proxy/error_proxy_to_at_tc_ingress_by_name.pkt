@@ -1,0 +1,16 @@
+name: "proxy to at an endpoints zone's @tc_ingress reads no name"
+# A connection terminated at an endpoints zone (a Kubernetes node's
+# pods) is handed to the proxy or reset, never connected onward from
+# the pod's address: its replies would go to the pod, not to f-l7. So a
+# `proxy to` there takes every connection its ports and clients take,
+# and a name is for a drop above it, or for the proxy to judge.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  endpoints pods
+  @tc_ingress(pods)
+  proxy to squid if pkt.dst_port == 443 and tls.sni == "www.example.com"
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

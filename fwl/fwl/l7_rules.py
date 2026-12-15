@@ -990,11 +990,6 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
   if not proxies:
     return None, None
   where = proxies[0]
-  if zp.hook.is_tc:
-    raise _err(
-      f"proxy to in @{zp.hook.kind}({zp.zone_name}): an endpoints zone "
-      f"cannot hand connections to a proxy yet; `proxy to` is for a "
-      f"gateway's @xdp blocks", where.span)
   for r in proxies:
     for c in datapath_part(r.condition):
       if (isinstance(c, ast.Comparison) and c.lookup is None
@@ -1010,6 +1005,8 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
         raise _err(
           f"proxy to hands on a TCP connection, and '{c.field}' is "
           f"QUIC's, which runs on UDP", c.span)
+  if zp.hook.is_tc:
+    return _check_tc_proxy(zp, first, proxies), None
   prewrite = _check_proxy_rewrites(zp, first, where)
   # Decision 9: a `proxy to` by name on a port that other L7 rules
   # park would terminate every flow to the port, those included; the
@@ -1032,19 +1029,120 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
         f"then follow), or decide by name on another port (name the "
         f"ports as literals if a port table makes them overlap)",
         r.span)
+  return _terminate_predicate(proxies, _port_conjuncts), prewrite
+
+
+def _terminate_predicate(proxies: list, part_of) -> ast.Condition:
+  """The terminate predicate: for each `proxy to` rule, TCP and
+  `part_of(rule)`, any of them."""
   alts = []
   for r in proxies:
     tcp = ast.Comparison(
       field=ast.FieldRef(name=ast.FIELD_PROTO, span=r.span), op="==",
       operand=ast.ProtoLiteral(proto=ast.Proto.TCP, span=r.span),
       span=r.span)
-    part = [tcp] + _port_conjuncts(r)
+    part = [tcp] + part_of(r)
     alt = ast.AndOp(operands=part, span=r.span)
     if all(_key(alt) != _key(a) for a in alts):
       alts.append(alt)
-  cond = alts[0] if len(alts) == 1 else ast.OrOp(operands=alts,
+  return alts[0] if len(alts) == 1 else ast.OrOp(operands=alts,
                                                  span=proxies[0].span)
-  return cond, prewrite
+
+
+# The client's address fields: what a `proxy to` at an endpoints zone's
+# @tc_ingress may select its connections by besides the protocol and
+# the destination port.
+_SOURCE_FIELDS = frozenset({ast.FIELD_SRC_IP, ast.FIELD_SRC_IP6})
+
+
+def _source_conjunct(c) -> bool:
+  """Whether a conjunct reads the client's address alone (`pkt.src_ip`
+  and `pkt.src_ip6` against literals or tables), with `or` and `not`
+  between such comparisons."""
+  leaves = _leaves(c)
+  return bool(leaves) and all(
+    isinstance(n, ast.Comparison) and n.lookup is None
+    and n.field.name in _SOURCE_FIELDS
+    and not isinstance(n.operand, ast.GeoIp) for n in leaves)
+
+
+def _proto_tcp(c) -> bool:
+  return (isinstance(c, ast.Comparison) and c.lookup is None
+          and c.field.name == ast.FIELD_PROTO
+          and isinstance(c.operand, ast.ProtoLiteral)
+          and c.operand.proto == ast.Proto.TCP)
+
+
+def _tc_part(rule: ast.Rule) -> list:
+  """A `proxy to` rule's terminate part at an endpoints zone's
+  @tc_ingress: its destination ports and its client's address."""
+  return [c for c in conjuncts(rule.condition)
+          if _source_conjunct(c)
+          or (isinstance(c, ast.Comparison) and c.lookup is None
+              and c.field.name == ast.FIELD_DST_PORT)]
+
+
+def _check_tc_proxy(zp: ast.ZoneProgram, first: int,
+                    proxies: list) -> ast.Condition:
+  """Rule 9 at an endpoints zone's @tc_ingress (a Kubernetes node's
+  pods): the terminate predicate, which every flow it takes is handed
+  to a proxy or reset by.
+
+  A pod's connection f-l7 connected onward itself would leave from the
+  pod's address through the node's stack, and its replies, addressed
+  to the pod, would be forwarded to the pod and never reach f-l7. So
+  here no terminated connection is connected onward: a `proxy to`
+  reads the protocol, the destination ports and the client's address
+  alone, which the datapath reads at the SYN (its tables are not
+  `l7_only`), and the terminate predicate is each rule's own
+  condition; every rule from the first L7 rule to the last `proxy to`
+  drops, rejects or hands to a proxy. A terminated connection then
+  meets either a drop by name before its `proxy to`, or the `proxy to`.
+  A pod no `proxy to` can select is parked as before, not terminated.
+  No source rewrite may stand above it (none is built at a tc hook)."""
+  rewrite = next((r for r in zp.rules[:first]
+                  if r.action in ast.NAT_ACTIONS), None)
+  if rewrite is not None:
+    raise _err(
+      f"proxy to in @{zp.hook.kind}({zp.zone_name}) below a "
+      f"{rewrite.action.value} (line {rewrite.span.line}): an endpoints "
+      f"zone translates no connection it terminates", rewrite.span)
+  for r in proxies:
+    for c in conjuncts(r.condition):
+      if _proto_tcp(c):
+        continue
+      if _source_conjunct(c):
+        if reads_l7_only(c):
+          raise _err(
+            f"proxy to in @{zp.hook.kind}({zp.zone_name}) selects its "
+            f"clients by a table f-l7 alone reads (`l7_only`): the "
+            f"datapath decides at the SYN which connections are "
+            f"terminated, so the table must be one it reads too", r.span)
+        continue
+      if (isinstance(c, ast.Comparison) and c.lookup is None
+          and c.field.name == ast.FIELD_DST_PORT):
+        continue
+      raise _err(
+        f"proxy to in @{zp.hook.kind}({zp.zone_name}) reads the protocol, "
+        f"the destination ports and the client's address alone: a "
+        f"connection terminated at an endpoints zone is handed to the "
+        f"proxy or reset, and never connected onward from the pod's "
+        f"address (its replies would go to the pod, not to f-l7), so "
+        f"every connection the rule's ports and clients take must be "
+        f"the proxy's. Decide by name or destination with drops above "
+        f"it, or let the proxy decide", getattr(c, "span", r.span))
+  last = max(i for i, r in enumerate(zp.rules) if is_proxy_rule(r))
+  for r in zp.rules[first:last]:
+    if r.action in (ast.Action.DROP, ast.Action.REJECT, ast.Action.PROXY):
+      continue
+    raise _err(
+      f"zone '{zp.zone_name}': a rule that {r.action.value}s between the "
+      f"first L7 rule and the proxy to on line "
+      f"{zp.rules[last].span.line}: a connection an endpoints zone "
+      f"terminates is handed to the proxy or reset, never connected "
+      f"onward from the pod's address; move it below line "
+      f"{zp.rules[last].span.line}", r.span)
+  return _terminate_predicate(proxies, _tc_part)
 
 
 def check_unit(program: ast.Program) -> None:
