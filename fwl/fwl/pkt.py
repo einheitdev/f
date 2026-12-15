@@ -1935,9 +1935,12 @@ _SEQUENCE_STEP_KEYS = frozenset({
 # flow's conntrack entry after the step, f-l7's decision included
 # (none, pending, allow, deny); `rule`, the rule the flow is decided by
 # (its index in the block, `default`, or `bypass`); `guard`, the
-# guarded length. Each is checked only when given.
+# guarded length; `onward`, a TERMINATE entry's onward source; `tail`,
+# the datapath tail's pick a TERMINATE entry keeps for f-l7 (the rule's
+# index in the block, `default`, or `none`). Each is checked only when
+# given.
 L7_EXPECTED_KEYS = frozenset({"stats", "state", "rule", "guard",
-                              "onward"})
+                              "onward", "tail"})
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto", "state",
 })

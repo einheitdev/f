@@ -2078,6 +2078,20 @@ def _l7_rule_name(value: l7_abi.CtValue, program) -> Any:
   return k if k < len(zp.rules) else "default"
 
 
+def _l7_tail_name(value: l7_abi.CtValue, program) -> Any:
+  """A TERMINATE entry's datapath tail pick (`l7_copies`) as a case
+  writes it: the picked rule's index in its block, `default`, or
+  `none`."""
+  if value.l7_copies == 0:
+    return "none"
+  zp = program.programs[0]
+  park = zp.l7_park
+  if park is None:
+    return value.l7_copies - 1
+  k = park.position + value.l7_copies - 1
+  return k if k < len(zp.rules) else "default"
+
+
 def _check_l7(expected: dict, stats: dict, value, program,
               oracle: str) -> str:
   """`expected.l7` against what the park did and the flow's entry."""
@@ -2103,6 +2117,13 @@ def _check_l7(expected: dict, stats: dict, value, program,
     if want["onward"] != got_onward:
       return (f"l7 onward source: expected {want['onward']}, got "
               f"{got_onward} ({oracle})")
+  if "tail" in want:
+    # A TERMINATE entry's datapath tail pick (`l7_copies`): the tail's
+    # entry plus one, 0 for none.
+    got_tail = _l7_tail_name(value, program) if value is not None else None
+    if want["tail"] != got_tail:
+      return (f"l7 tail: expected {want['tail']}, got {got_tail} "
+              f"({oracle})")
   if "guard" in want:
     got_guard = value.l7_guard if value is not None else None
     if want["guard"] != got_guard:

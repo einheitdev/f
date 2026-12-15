@@ -1,0 +1,41 @@
+name: "proxy to by name at a Kubernetes node's pods: every connection its packet part takes is terminated"
+# docs/FWL_V04_SPEC.md § proxy to, "At an endpoints zone". A `proxy to`
+# that reads a name terminates every connection its packet part (here
+# the selected pods' connections to 443) takes, whatever it names:
+# f-l7 reads the name on its own end of the connection and hands it to
+# the proxy, or connects the rest onward from the node's address (fwd's
+# broker). A pod the rule does not select, and another port, are left
+# as without the rule.
+source_fw: |
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  table proxied { kind = cidr4 max = 64 source = "/var/lib/f/tables/proxied.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  proxy to squid if pkt.src_ip in proxied and pkt.dst_port == 443 and tls.sni ends_with ".example.com"
+  allow
+table_data:
+  proxied: ["10.244.0.10/32"]
+hook: tc_ingress
+sequence:
+  - name: "a selected pod's SYN to 443: TERMINATE, up, no tail to keep"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate, tail: none }
+  - name: "its hello names another name, and goes up all the same: f-l7 decides on its socket"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, sni="www.other.test")
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "another pod's SYN to 443 is not held: no rule holds it"
+    builder: tcp(src_ip="10.244.0.11", dst_ip="203.0.113.9", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { state: none }
+  - name: "the selected pod to port 80 is not held"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41002, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { state: none }

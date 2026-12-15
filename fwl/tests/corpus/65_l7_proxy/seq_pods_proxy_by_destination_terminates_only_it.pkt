@@ -1,0 +1,32 @@
+name: "proxy to by destination at a Kubernetes node's pods: only the destinations it names are terminated"
+# The terminate predicate at an endpoints zone is the rule's whole
+# packet part as the datapath reads it, the destination included: a
+# connection to 203.0.113.0/24 is the proxy's, one to another address
+# on the same port is parked for the name rule after it, and keeps the
+# pod's address.
+source_fw: |
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  proxy to squid if pkt.dst_ip in [203.0.113.0/24] and pkt.dst_port == 443
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  allow
+hook: tc_ingress
+sequence:
+  - name: "a SYN to the proxied destination: TERMINATE, up"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "a SYN to another destination on 443: parked"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and its name decides it at the park"
+    builder: tls(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=41001, sni="evil.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 2 }

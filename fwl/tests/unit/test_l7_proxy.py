@@ -214,21 +214,58 @@ class TestTheAnalyzer:
     assert [c.field.name for c in park.terminate.operands] == [
       "pkt.proto", "pkt.dst_port"]
 
-  @pytest.mark.parametrize("rules, words", [
-    ("proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.example\"\n",
-     "never connected onward"),
-    ("proxy to squid if pkt.dst_ip == 192.0.2.1 and pkt.dst_port == 443\n",
-     "the client's address alone"),
-    ("allow if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
-     "proxy to squid if pkt.dst_port == 443\n", "move it below line"),
-    ("drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
-     "allow if pkt.dst_ip == 192.0.2.1\n"
-     "proxy to squid if pkt.dst_port == 443\n", "a rule that allows"),
+  def test_an_endpoints_zone_terminates_a_rule_by_name_by_its_packet_part(
+      self):
+    # The rest of the port goes on from the node's address (fwd's
+    # broker); the name is f-l7's to read on the terminated connection.
+    park = _analyze(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                    "proxy to squid if pkt.dst_port == 443 and tls.sni "
+                    "ends_with \".example.com\"\nallow\n"
+                    ).programs[0].l7_park
+    assert [c.field.name for c in park.terminate.operands] == [
+      "pkt.proto", "pkt.dst_port"]
+
+  def test_an_endpoints_zone_terminates_only_the_destinations_named(self):
+    park = _analyze(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                    "proxy to squid if pkt.dst_ip in [192.0.2.0/24] and "
+                    "pkt.dst_port == 443\nallow\n").programs[0].l7_park
+    assert [c.field.name for c in park.terminate.operands] == [
+      "pkt.proto", "pkt.dst_ip", "pkt.dst_port"]
+
+  def test_an_endpoints_zone_leaves_a_table_f_l7_alone_reads_to_it(self):
+    # A destination in an `l7_only` table: the datapath cannot read it,
+    # so it terminates the port and f-l7 reads the table.
+    park = _analyze(UPSTREAMS + "table d { kind = cidr4 max = 8 source = "
+                    "\"/d\" l7_only = true }\n"
+                    "endpoints pods\n@tc_ingress(pods)\n"
+                    "proxy to squid if pkt.dst_ip in d and "
+                    "pkt.dst_port == 443\nallow\n").programs[0].l7_park
+    assert [c.field.name for c in park.terminate.operands] == [
+      "pkt.proto", "pkt.dst_port"]
+
+  @pytest.mark.parametrize("rules", [
+    "allow if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+    "proxy to squid if pkt.dst_port == 443\n",
+    "drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+    "allow if pkt.dst_ip == 192.0.2.1\n"
+    "proxy to squid if pkt.dst_port == 443\n",
   ])
-  def test_an_endpoints_zone_connects_nothing_onward(self, rules, words):
-    words_got = _refused(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
-                         + rules + "allow\n")
-    assert words in words_got
+  def test_an_endpoints_zone_may_allow_before_the_proxy(self, rules):
+    # What f-l7 allows of a terminated connection is connected onward
+    # from the node's address.
+    park = _analyze(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                    + rules + "allow\n").programs[0].l7_park
+    assert park.terminate is not None
+
+  def test_a_terminated_syn_keeps_the_tail_pick(self):
+    files = emitter.emit_bundle(_analyze(
+      UPSTREAMS + "table ipc { kind = cidr4 value = ident max = 8 source "
+      "= \"/i\" }\nendpoints pods\n@tc_ingress(pods)\n"
+      "proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+      "allow if ident(pkt.dst_ip, ipc) == 7\ndrop\n"))
+    src = files["pods.tc_ingress.bpf.c"]
+    assert "v->l7_copies = (__u8)tail;" in src
+    assert "fwl_l7_park(ctx, " in src and ", fwl_l7t, " in src
 
   def test_an_endpoints_zone_selects_clients_by_a_datapath_table(self):
     words = _refused(

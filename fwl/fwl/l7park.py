@@ -777,13 +777,17 @@ static __always_inline int fwl_l7_up(struct xdp_md *ctx,
 // a flow decided otherwise before the policy terminated its port, go
 // on as they were. A TERMINATE entry's `l7_base` is the zone's id
 // (`zone_id`), which no sequence number is placed against: f-l7 reads
-// there whose rules decide the connection it accepts. Returns the XDP
-// action, or FWL_L7_GO for the park.
+// there whose rules decide the connection it accepts. Its `l7_copies`,
+// which a terminated flow never uses, is the datapath tail's pick for
+// the SYN (`tail`, as a copy event carries it; 0 for a block without a
+// tail): f-l7 decides a connection the rules before the tail leave
+// undecided by it, as for a parked one. Returns the XDP action, or
+// FWL_L7_GO for the park.
 static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
                                             struct fwl_l7_pkt *p,
                                             struct fwl_conn_value *v,
                                             __u32 zone_id, int fail_open,
-                                            __u64 now) {
+                                            __u32 tail, __u64 now) {
   if ((p->flags & 0x12) == 0x02) {
     if (v && v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state))
       return FWL_L7_GO;
@@ -804,7 +808,7 @@ static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
     v->l7_base = zone_id;
     v->l7_guard = 0;
     v->l7_released = 0;
-    v->l7_copies = 0;
+    v->l7_copies = (__u8)tail;
     v->l7_rule = FWL_L7_RULE_NONE;
     v->l7_state = FWL_L7_TERMINATE;
     fwl_l7_bump(FWL_L7_ST_TERMINATE);
@@ -1115,7 +1119,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
                       : FWL_L7_GO;
   struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
   if (term) {
-    int t = fwl_l7_terminate(ctx, &p, v, zone_id, fail_open, now);
+    int t = fwl_l7_terminate(ctx, &p, v, zone_id, fail_open, tail, now);
     if (t != FWL_L7_GO) return t;
   }
   if ((p.flags & 0x12) == 0x02) {
