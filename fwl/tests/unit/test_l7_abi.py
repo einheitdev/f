@@ -188,6 +188,10 @@ class TestTheCppHeader:
     assert f"kHopIngress = 0x{l7_abi.HOP_INGRESS:08X}u;" in header
     assert f'kInjectMap = "{l7_abi.INJECT_MAP}"' in header
     assert f"kInjectMax = {l7_abi.INJECT_MAX};" in header
+    assert f"kInjectNative = {l7_abi.INJECT_NATIVE};" in header
+    assert f"kInjectGeneric = {l7_abi.INJECT_GENERIC};" in header
+    assert f'kSealMap = "{l7_abi.SEAL_MAP}"' in header
+    assert f"kSealSize = {l7_abi.SEAL_SIZE};" in header
     assert f'kRefusalMap = "{l7_abi.REFUSAL_MAP}"' in header
 
   def test_refusal_reasons(self, header):

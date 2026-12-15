@@ -68,7 +68,10 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[32], "udp_new");
   // `proxy to`'s, after every older slot.
   EXPECT_EQ(kStatNames[33], "terminate");
-  EXPECT_EQ(kStatNames.back(), "lookup_drop");
+  EXPECT_EQ(kStatNames[39], "lookup_drop");
+  // The seal's, after every older slot.
+  EXPECT_EQ(kStatNames.back(), "sealed");
+  EXPECT_EQ(kRefusalReasons.at(7), "no_inject");
   EXPECT_EQ(kCfgLinkMark, 2U);
   EXPECT_EQ(kCfgTerminateMark, 3U);
   EXPECT_EQ(static_cast<int>(State::kTerminate), 4);

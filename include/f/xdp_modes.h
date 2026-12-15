@@ -205,11 +205,14 @@ auto XdpPortsJson(const std::vector<XdpPortReport>& ports,
 auto XdpGenericReasons(const std::vector<XdpPortReport>& ports,
                        const std::string& zone) -> nlohmann::json;
 
-/// The ports that run native XDP, by ifindex: where the Layer 7 link
+/// The zone ports by ifindex, each with the mode its XDP runs in
+/// (`l7::kInjectNative`, `l7::kInjectGeneric`): where the Layer 7 link
 /// guard may turn f-l7's frame into a port's ingress (`fwl_l7_inject`,
-/// f/l7_local.h), since native XDP does not run on it again.
-auto NativeXdpPorts(const std::vector<XdpPortReport>& ports)
-    -> std::set<uint32_t>;
+/// f/l7_local.h). Native XDP does not run on such a frame; into a
+/// generic-XDP port the guard sends it sealed, for the zone's program
+/// to let it by.
+auto InjectPorts(const std::vector<XdpPortReport>& ports)
+    -> std::map<uint32_t, uint8_t>;
 
 }  // namespace f
 

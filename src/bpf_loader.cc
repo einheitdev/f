@@ -1868,6 +1868,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.l7_local6_fd = -1;
   handles.l7_hop_fd = -1;
   handles.l7_inject_fd = -1;
+  handles.l7_seal_fd = -1;
   handles.l7_local_written.clear();
   handles.l7_manifest = nullptr;
   handles.endpoint_zone_ids.clear();
@@ -2017,6 +2018,9 @@ auto SyncObjectMaps(
   if (handles.l7_inject_fd < 0) {
     handles.l7_inject_fd =
         FindMap(obj, std::string(l7::kInjectMap).c_str());
+  }
+  if (handles.l7_seal_fd < 0) {
+    handles.l7_seal_fd = FindMap(obj, std::string(l7::kSealMap).c_str());
   }
 
   // Populate this object's geoip LPM tries from the bundle's
@@ -2823,6 +2827,30 @@ auto RetireZoneCompanions(const ZoneBundleHandles& previous,
   }
   RetireL7Companions(KernelTcIngress(), previous.l7_companions, covered,
                      now.l7_companions);
+}
+
+// The zone ports with their XDP modes into `fwl_l7_inject`, once the
+// modes are settled: where a held flow the kernel forwards may have
+// f-l7's frames enter as its own segments did, sealed where generic
+// XDP would meet them again (f/l7_local.h).
+auto WriteL7InjectPorts(const ZoneBundleHandles& handles) -> void {
+  // The seal first, so no port is written generic while the guard
+  // would have nothing to seal with.
+  if (const auto err = EnsureInjectSeal(handles.l7_seal_fd,
+                                        KernelInjectSealOps());
+      !err.empty()) {
+    spdlog::warn("Layer 7: the seal: {}; a held flow the kernel forwards "
+                 "through a port running generic XDP is sent by the raw "
+                 "socket", err);
+  }
+  if (const auto err = SyncInjectPorts(handles.l7_inject_fd,
+                                       InjectPorts(handles.xdp_ports),
+                                       KernelInjectPortOps());
+      !err.empty()) {
+    spdlog::warn("Layer 7: the zone ports' XDP modes: {}; a held flow "
+                 "the kernel forwards is sent by the raw socket there",
+                 err);
+  }
 }
 
 }  // namespace
@@ -3804,17 +3832,9 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                  "the box may be held for f-l7 until they are written",
                  s.error);
   }
-  // The ports running native XDP, now that the modes are settled: where
-  // a held flow the kernel forwards may have f-l7's frames enter as its
-  // own segments did (f/l7_local.h).
-  if (const auto err = SyncInjectPorts(handles.l7_inject_fd,
-                                       NativeXdpPorts(handles.xdp_ports),
-                                       KernelInjectPortOps());
-      !err.empty()) {
-    spdlog::warn("Layer 7: the ports running native XDP: {}; a held flow "
-                 "the kernel forwards is sent by the raw socket there",
-                 err);
-  }
+  // The zone ports with their XDP modes, now that the modes are
+  // settled.
+  WriteL7InjectPorts(handles);
   return handles;
 }
 

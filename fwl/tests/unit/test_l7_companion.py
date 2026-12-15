@@ -125,6 +125,7 @@ class TestTheSource:
     assert note < src.index("return bpf_redirect_map(&fwl_devmap_wan, _rs,")
     assert "fwl_l7_note(&fwl_devmap_wan, 0, 0);" in src
     assert ("int fwl_prog(struct xdp_md *ctx) {\n"
+            "  if (fwl_l7_sealed(ctx)) return XDP_PASS;\n"
             "  return fwl_l7_after(ctx, fwl_prog_l7(ctx));\n}") in src
 
   def test_the_flood_is_noted_as_one(self):

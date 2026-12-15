@@ -13,6 +13,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "f/l7_abi.h"
+
 namespace f {
 
 static_assert(kXdpActBasic == NETDEV_XDP_ACT_BASIC);
@@ -220,12 +222,13 @@ auto XdpGenericReasons(const std::vector<XdpPortReport>& ports,
   return arr;
 }
 
-auto NativeXdpPorts(const std::vector<XdpPortReport>& ports)
-    -> std::set<uint32_t> {
-  std::set<uint32_t> out;
+auto InjectPorts(const std::vector<XdpPortReport>& ports)
+    -> std::map<uint32_t, uint8_t> {
+  std::map<uint32_t, uint8_t> out;
   for (const auto& p : ports) {
-    if (!p.generic && p.ifindex > 0) {
-      out.insert(static_cast<uint32_t>(p.ifindex));
+    if (p.ifindex > 0) {
+      out[static_cast<uint32_t>(p.ifindex)] =
+          p.generic ? l7::kInjectGeneric : l7::kInjectNative;
     }
   }
   return out;

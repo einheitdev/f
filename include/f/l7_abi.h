@@ -119,12 +119,24 @@ inline constexpr std::string_view kHopMap = "fwl_l7_hop";
 /// its segments came in by and the MACs they arrived with, and the link
 /// guard turns f-l7's frame into that port's ingress.
 inline constexpr uint32_t kHopIngress = 0x80000000u;
-/// The ports running native XDP (`l7_abi.INJECT_MAP`), keyed by ifindex
-/// (u32), each value a byte of 1: which fwd writes at every load, and
-/// the park and the link guard read. Only into such a port may a frame
-/// be turned to its ingress: generic XDP would hold it again.
+/// The zone ports (`l7_abi.INJECT_MAP`), keyed by ifindex (u32), each
+/// value a byte saying the mode their XDP runs in: which fwd writes at
+/// every load, and the park and the link guard read. Only into such a
+/// port may a frame be turned to its ingress. Native XDP does not run
+/// on it; into a generic-XDP port the guard sends it sealed
+/// (`kSealMap`), and the zone's program passes a sealed frame by.
 inline constexpr std::string_view kInjectMap = "fwl_l7_inject";
 inline constexpr uint32_t kInjectMax = 1024;
+inline constexpr uint8_t kInjectNative = 1;
+inline constexpr uint8_t kInjectGeneric = 2;
+/// The seal (`l7_abi.SEAL_MAP`): one slot of 16 random bytes, which fwd
+/// writes once and nothing but the datapath reads. The link guard
+/// appends it to a frame it turns into a generic-XDP port's ingress;
+/// the zone's program takes a frame ending in it, exactly that much
+/// longer than its IP packet, for the guard's and cuts it off. All
+/// zero: no seal.
+inline constexpr std::string_view kSealMap = "fwl_l7_seal";
+inline constexpr size_t kSealSize = 16;
 /// The last frame the link guard refused (`l7_abi.REFUSAL_MAP`), and
 /// the guard's program (`l7_guard.PROGRAM`).
 inline constexpr std::string_view kRefusalMap = "fwl_l7_refusal";
@@ -133,10 +145,10 @@ inline constexpr std::string_view kLinkGuardProgram = "fwl_l7_link_guard";
 inline constexpr std::array<std::string_view, 9> kRefusalReasons = {
     "unknown",  "not_ip",      "group_destination",
     "not_tcp",  "no_link",     "other_macs",
-    "not_held", "generic_xdp", "not_terminated"};
+    "not_held", "no_inject",   "not_terminated"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 40> kStatNames = {
+inline constexpr std::array<std::string_view, 41> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -176,7 +188,8 @@ inline constexpr std::array<std::string_view, 40> kStatNames = {
     "terminate_fail",
     "tc_terminate",
     "lookup_hit",
-    "lookup_drop"};
+    "lookup_drop",
+    "sealed"};
 
 /// The slot of `link_refused`, which the link guard counts.
 inline constexpr uint32_t kStatLinkRefused = 31;

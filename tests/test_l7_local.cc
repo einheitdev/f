@@ -6,8 +6,10 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -190,9 +192,9 @@ TEST(L7LocalTest, TheKernelsListIsRead) {
   for (const auto& a : got) EXPECT_TRUE(a.family == 4 || a.family == 6);
 }
 
-// The native ports' map, in memory.
+// The zone ports' map, in memory.
 struct FakeInject {
-  std::set<uint32_t> map;
+  std::map<uint32_t, uint8_t> map;
   int fail_put = 0;
   int puts = 0;
   int erases = 0;
@@ -200,10 +202,10 @@ struct FakeInject {
   auto Ops() -> InjectPortOps {
     return {.read_map = [this](int) { return map; },
             .put =
-                [this](int, uint32_t idx) {
+                [this](int, uint32_t idx, uint8_t mode) {
                   ++puts;
                   if (fail_put == static_cast<int>(idx)) return -EPERM;
-                  map.insert(idx);
+                  map[idx] = mode;
                   return 0;
                 },
             .erase =
@@ -215,47 +217,152 @@ struct FakeInject {
   }
 };
 
+constexpr uint8_t kN = l7::kInjectNative;
+constexpr uint8_t kG = l7::kInjectGeneric;
+
 TEST(L7InjectTest, TheMapIsTheCompilers) {
   EXPECT_EQ(l7::kInjectMap, "fwl_l7_inject");
   EXPECT_EQ(l7::kInjectMax, 1024U);
   EXPECT_EQ(l7::kHopIngress, 0x80000000U);
+  EXPECT_EQ(l7::kInjectNative, 1);
+  EXPECT_EQ(l7::kInjectGeneric, 2);
+  EXPECT_EQ(l7::kSealMap, "fwl_l7_seal");
+  EXPECT_EQ(l7::kSealSize, 16U);
 }
 
-TEST(L7InjectTest, TheNativePortsAreWrittenAndNoOther) {
+TEST(L7InjectTest, TheZonePortsAreWrittenWithTheirModesAndNoOther) {
   FakeInject k;
-  // An earlier load's port, gone generic or gone.
-  k.map = {9};
-  EXPECT_EQ(SyncInjectPorts(3, {2, 4}, k.Ops()), "");
-  EXPECT_EQ(k.map, (std::set<uint32_t>{2, 4}));
+  // An earlier load's port, gone.
+  k.map = {{9, kN}};
+  EXPECT_EQ(SyncInjectPorts(3, {{2, kN}, {4, kG}}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}, {4, kG}}));
   EXPECT_EQ(k.erases, 1);
   // The same again touches nothing.
-  EXPECT_EQ(SyncInjectPorts(3, {2, 4}, k.Ops()), "");
+  EXPECT_EQ(SyncInjectPorts(3, {{2, kN}, {4, kG}}, k.Ops()), "");
   EXPECT_EQ(k.puts, 2);
   EXPECT_EQ(k.erases, 1);
 }
 
+TEST(L7InjectTest, APortThatChangedModeIsWrittenAgain) {
+  FakeInject k;
+  k.map = {{2, kN}, {4, kG}};
+  EXPECT_EQ(SyncInjectPorts(3, {{2, kG}, {4, kN}}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kG}, {4, kN}}));
+  EXPECT_EQ(k.puts, 2);
+  EXPECT_EQ(k.erases, 0);
+}
+
 TEST(L7InjectTest, NoMapNothingToDo) {
   FakeInject k;
-  EXPECT_EQ(SyncInjectPorts(-1, {2}, k.Ops()), "");
+  EXPECT_EQ(SyncInjectPorts(-1, {{2, kN}}, k.Ops()), "");
   EXPECT_EQ(k.puts, 0);
 }
 
 TEST(L7InjectTest, AFailedWriteIsSaidAndTheRestWritten) {
   FakeInject k;
   k.fail_put = 2;
-  k.map = {7};
-  auto err = SyncInjectPorts(3, {2, 4}, k.Ops());
+  k.map = {{7, kN}};
+  auto err = SyncInjectPorts(3, {{2, kN}, {4, kG}}, k.Ops());
   EXPECT_NE(err.find("port 2"), std::string::npos) << err;
-  EXPECT_EQ(k.map, (std::set<uint32_t>{4}));
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{4, kG}}));
 }
 
-TEST(L7InjectTest, OnlyNativePortsAreNative) {
-  std::vector<XdpPortReport> ports(3);
+TEST(L7InjectTest, EveryZonePortWithItsMode) {
+  std::vector<XdpPortReport> ports(4);
   ports[0].ifindex = 2;
   ports[1].ifindex = 3;
   ports[1].generic = true;
   ports[2].ifindex = 5;
-  EXPECT_EQ(NativeXdpPorts(ports), (std::set<uint32_t>{2, 5}));
+  // A report without an interface (it went away).
+  ports[3].ifindex = 0;
+  EXPECT_EQ(InjectPorts(ports),
+            (std::map<uint32_t, uint8_t>{{2, kN}, {3, kG}, {5, kN}}));
+}
+
+// The seal's slot, in memory, and the random bytes drawn.
+struct FakeSeal {
+  std::optional<Seal> slot = Seal{};
+  std::vector<Seal> draws;
+  int writes = 0;
+  int fail_write = 0;
+
+  auto Ops() -> InjectSealOps {
+    return {.read = [this](int) { return slot; },
+            .write =
+                [this](int, const Seal& seal) {
+                  ++writes;
+                  if (fail_write != 0) return fail_write;
+                  slot = seal;
+                  return 0;
+                },
+            .random =
+                [this](Seal* out) {
+                  if (draws.empty()) return false;
+                  *out = draws.front();
+                  draws.erase(draws.begin());
+                  return true;
+                }};
+  }
+};
+
+auto Bytes(uint8_t first) -> Seal {
+  Seal s{};
+  for (size_t i = 0; i < s.size(); ++i) {
+    s.at(i) = static_cast<uint8_t>(first + i);
+  }
+  return s;
+}
+
+TEST(L7SealTest, AnEmptySlotGetsRandomBytes) {
+  FakeSeal k;
+  k.draws = {Bytes(0xA0)};
+  EXPECT_EQ(EnsureInjectSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0xA0));
+  EXPECT_EQ(k.writes, 1);
+}
+
+TEST(L7SealTest, ASealThereIsKept) {
+  // A frame the guard sealed with it may be on its way.
+  FakeSeal k;
+  k.slot = Bytes(0x10);
+  k.draws = {Bytes(0xA0)};
+  EXPECT_EQ(EnsureInjectSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x10));
+  EXPECT_EQ(k.writes, 0);
+}
+
+TEST(L7SealTest, AllZeroIsNoSealAndIsDrawnAgain) {
+  FakeSeal k;
+  k.draws = {Seal{}, Bytes(0x30)};
+  EXPECT_EQ(EnsureInjectSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x30));
+}
+
+TEST(L7SealTest, WhatFailsIsSaidAndNothingWritten) {
+  FakeSeal k;
+  EXPECT_EQ(EnsureInjectSeal(3, k.Ops()), "no random bytes");
+  EXPECT_EQ(k.writes, 0);
+  k.slot.reset();
+  EXPECT_EQ(EnsureInjectSeal(3, k.Ops()), "the map cannot be read");
+  FakeSeal w;
+  w.draws = {Bytes(1)};
+  w.fail_write = -EPERM;
+  EXPECT_NE(EnsureInjectSeal(3, w.Ops()).find("writing it failed"),
+            std::string::npos);
+  EXPECT_EQ(w.slot, Seal{});
+}
+
+TEST(L7SealTest, NoMapNothingToDo) {
+  FakeSeal k;
+  k.draws = {Bytes(1)};
+  EXPECT_EQ(EnsureInjectSeal(-1, k.Ops()), "");
+  EXPECT_EQ(k.writes, 0);
+}
+
+TEST(L7SealTest, TheKernelsRandomBytesAreNotZero) {
+  Seal s{};
+  ASSERT_TRUE(KernelInjectSealOps().random(&s));
+  EXPECT_FALSE(std::ranges::all_of(s, [](uint8_t b) { return b == 0; }));
 }
 
 }  // namespace

@@ -6,12 +6,15 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <sys/random.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <format>
 #include <iterator>
+#include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -174,27 +177,54 @@ auto SyncLocalAddresses(int fd4, int fd6, std::set<LocalAddress>* written,
 
 namespace {
 
-auto ReadInjectMap(int fd) -> std::set<uint32_t> {
-  std::set<uint32_t> out;
+auto ReadInjectMap(int fd) -> std::map<uint32_t, uint8_t> {
+  std::map<uint32_t, uint8_t> out;
   uint32_t key = 0;
   uint32_t next = 0;
   void* prev = nullptr;
   while (bpf_map_get_next_key(fd, prev, &next) == 0) {
-    out.insert(next);
+    uint8_t mode = 0;
+    if (bpf_map_lookup_elem(fd, &next, &mode) == 0) out[next] = mode;
     key = next;
     prev = &key;
   }
   return out;
 }
 
-auto PutInject(int fd, uint32_t ifindex) -> int {
-  const uint8_t one = 1;
-  return bpf_map_update_elem(fd, &ifindex, &one, BPF_ANY) == 0 ? 0 : -errno;
+auto PutInject(int fd, uint32_t ifindex, uint8_t mode) -> int {
+  return bpf_map_update_elem(fd, &ifindex, &mode, BPF_ANY) == 0 ? 0
+                                                                 : -errno;
 }
 
 auto EraseInject(int fd, uint32_t ifindex) -> int {
   if (bpf_map_delete_elem(fd, &ifindex) == 0 || errno == ENOENT) return 0;
   return -errno;
+}
+
+auto ReadSeal(int fd) -> std::optional<Seal> {
+  const uint32_t slot = 0;
+  Seal seal{};
+  if (bpf_map_lookup_elem(fd, &slot, seal.data()) != 0) return std::nullopt;
+  return seal;
+}
+
+auto WriteSeal(int fd, const Seal& seal) -> int {
+  const uint32_t slot = 0;
+  return bpf_map_update_elem(fd, &slot, seal.data(), BPF_ANY) == 0 ? 0
+                                                                   : -errno;
+}
+
+auto RandomSeal(Seal* out) -> bool {
+  size_t got = 0;
+  while (got < out->size()) {
+    const ssize_t n = getrandom(out->data() + got, out->size() - got, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    got += static_cast<size_t>(n);
+  }
+  return true;
 }
 
 }  // namespace
@@ -203,19 +233,21 @@ auto KernelInjectPortOps() -> InjectPortOps {
   return {.read_map = ReadInjectMap, .put = PutInject, .erase = EraseInject};
 }
 
-auto SyncInjectPorts(int fd, const std::set<uint32_t>& want,
+auto SyncInjectPorts(int fd, const std::map<uint32_t, uint8_t>& want,
                      const InjectPortOps& ops) -> std::string {
   if (fd < 0) return "";
   const auto have = ops.read_map(fd);
   std::string error;
-  for (uint32_t idx : want) {
-    if (have.contains(idx)) continue;
-    if (int err = ops.put(fd, idx); err != 0 && error.empty()) {
+  for (const auto& [idx, mode] : want) {
+    if (auto it = have.find(idx); it != have.end() && it->second == mode) {
+      continue;
+    }
+    if (int err = ops.put(fd, idx, mode); err != 0 && error.empty()) {
       error = std::format("writing port {} failed: {}", idx,
                           std::strerror(-err));
     }
   }
-  for (uint32_t idx : have) {
+  for (const auto& [idx, mode] : have) {
     if (want.contains(idx)) continue;
     if (int err = ops.erase(fd, idx); err != 0 && error.empty()) {
       error = std::format("removing port {} failed: {}", idx,
@@ -223,6 +255,28 @@ auto SyncInjectPorts(int fd, const std::set<uint32_t>& want,
     }
   }
   return error;
+}
+
+auto KernelInjectSealOps() -> InjectSealOps {
+  return {.read = ReadSeal, .write = WriteSeal, .random = RandomSeal};
+}
+
+auto EnsureInjectSeal(int fd, const InjectSealOps& ops) -> std::string {
+  if (fd < 0) return "";
+  const auto have = ops.read(fd);
+  if (!have) return "the map cannot be read";
+  if (std::ranges::any_of(*have, [](uint8_t b) { return b != 0; })) {
+    return "";
+  }
+  Seal seal{};
+  // All zero is no seal: a draw of all zero is drawn again.
+  do {
+    if (!ops.random(&seal)) return "no random bytes";
+  } while (std::ranges::all_of(seal, [](uint8_t b) { return b == 0; }));
+  if (int err = ops.write(fd, seal); err != 0) {
+    return std::format("writing it failed: {}", std::strerror(-err));
+  }
+  return "";
 }
 
 }  // namespace f
