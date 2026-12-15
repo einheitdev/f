@@ -275,7 +275,9 @@ class Rule:
   <SRC_GUARD>`, the selected pods' addresses (`Embedded.l7_lines`).
   `proxy`: the upstream a `proxy to` names, as the policy names it;
   `head`, its drop where the node cannot hand connections over (no
-  Layer 7), read per packet at the top of the hook.
+  Layer 7), read per packet at the top of the hook. `named`: a `proxy
+  to` that reads a name, whose connections it does not hand over are
+  connected onward from the node (`Embedded.l7_lines`' `onward`).
   """
   index: int
   line: int
@@ -284,10 +286,15 @@ class Rule:
   by_name: bool = False
   proxy: str = ""
   head: str | None = None
+  named: bool = False
 
 # Where a rule by name's selector goes, filled in per node (the tables
 # it names depend on the node's families).
 SRC_GUARD = "@SRC@"
+# A destination part no packet has (no packet is of both families): a
+# `proxy to` by name's bound on a node that masquerades neither family,
+# which then terminates nothing.
+NO_ONWARD = "pkt.dst_ip in [0.0.0.0/0] and pkt.dst_ip6 in [::/0]"
 
 @dataclasses.dataclass(frozen=True)
 class Embedded:
@@ -366,12 +373,25 @@ class Embedded:
     rules by name read (f-l7's alone)."""
     return f"{self.prefix}_{L7_SRC if family == 4 else L7_SRC6}"
 
-  def l7_lines(self, zone, hook, dual=False, proxy=True):
+  def named_proxies(self):
+    """Its `proxy to` rules that read a name."""
+    return [r for r in self.proxies() if r.named]
+
+  def l7_lines(self, zone, hook, dual=False, proxy=True, onward=None):
     """The policy's rules by name for the node's L7 section of one
     hook, each after its comment, selecting the pods by their addresses
     (`l7_src`; with `dual`, either family's). Without `proxy` (the node
     cannot hand its connections over) a `proxy to` is a drop: f-l7
-    resets what it would have handed to the upstream."""
+    resets what it would have handed to the upstream.
+
+    `onward` (with `proxy`): the destinations a connection may be
+    connected onward to from the node, the node's text for them
+    (`translate.onward_guard`: those its masquerade gives the node's
+    address anyway). A `proxy to` that reads a name hands some of the
+    connections it terminates to no proxy, and they go on from the
+    node, so it takes only those destinations: the rest (a pod, a node,
+    the cluster's ranges, a link-local service) are not terminated and
+    keep the pod's address. None: no such bound (fwl's own checks)."""
     guard = f"pkt.src_ip in {self.l7_src(4)}"
     if dual:
       guard = f"({guard} or pkt.src_ip6 in {self.l7_src(6)})"
@@ -380,6 +400,8 @@ class Embedded:
       if not r.by_name:
         continue
       text = r.emitted.replace(SRC_GUARD, guard, 1)
+      if r.proxy and r.named and proxy and onward is not None:
+        text += f" and ({onward or NO_ONWARD})"
       if r.proxy and not proxy:
         # A rule by name reads a Layer 7 field: this one any opening
         # bytes satisfy, so f-l7 resets every connection it holds.
@@ -1088,7 +1110,8 @@ def _embed_block(zp, rules, renames, learned, guard_table, where,
                         f"proxy to {renames[upstream]} if "
                         + " and ".join(parts), by_name=True,
                         proxy=upstream,
-                        head="drop if " + " and ".join(head)))
+                        head="drop if " + " and ".join(head),
+                        named=any(t.type == "L7_FIELD" for t in cond)))
         continue
       out.append(Rule(index, line, text, "drop if " + " and ".join(parts),
                       by_name=True))

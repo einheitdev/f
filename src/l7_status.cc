@@ -286,6 +286,7 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
         {"capped", Counter(last, "term_capped")},
         {"unverified", Counter(last, "term_unverified")},
         {"connect_failed", Counter(last, "term_connect_failed")},
+        {"onward_refused", Counter(last, "term_onward_refused")},
         {"time_wait_destroyed", Counter(last, "term_tw_destroyed")},
         {"closed", Counter(last, "term_closed")},
         {"reset", Counter(last, "term_reset")},

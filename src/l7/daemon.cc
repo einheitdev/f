@@ -178,6 +178,7 @@ auto CounterValues(const Counters& c)
       {"term_onward", v(c.term_onward)},
       {"term_proxied", v(c.term_proxied)},
       {"term_connect_failed", v(c.term_connect_failed)},
+      {"term_onward_refused", v(c.term_onward_refused)},
       {"term_tw_destroyed", v(c.term_tw_destroyed)},
       {"term_closed", v(c.term_closed)},
       {"term_reset", v(c.term_reset)},

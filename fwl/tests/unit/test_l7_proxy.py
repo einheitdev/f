@@ -545,3 +545,31 @@ class TestVacuityBelowARewrite:
     if _status(r, "bpf") == "skip":
       pytest.skip("the BPF oracle needs root")
     assert _status(r, "bpf") == "fail"
+
+
+class TestOnwardManifest:
+  """What fwd's broker reads before it connects an endpoints zone's
+  connection onward from the node (`l7park.onward_manifest`)."""
+
+  def test_each_familys_masquerade_tables(self):
+    m = l7park.manifest(_analyze(
+      UPSTREAMS + "table cl { kind = cidr4 max = 8 source = \"/c\" }\n"
+      "table cl6 { kind = cidr6 max = 8 source = \"/c6\" }\n"
+      "endpoints pods\nendpoints up { masquerade = cl masquerade6 = cl6 }\n"
+      "@tc_ingress(pods)\n"
+      "proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.b\"\n"
+      "allow\n"))
+    assert m["terminate"]["onward"] == {"masquerade": ["cl"],
+                                        "masquerade6": ["cl6"]}
+
+  def test_none_where_nothing_masquerades(self):
+    m = l7park.manifest(_analyze(
+      UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+      "proxy to squid if pkt.dst_port == 443\nallow\n"))
+    assert m["terminate"]["onward"] == {"masquerade": [], "masquerade6": []}
+
+  def test_a_gateway_has_none(self):
+    m = l7park.manifest(_analyze(
+      UPSTREAMS + "@xdp(eth0)\nproxy to squid if pkt.dst_port == 80\n"
+      "allow\n"))
+    assert "onward" not in m["terminate"]

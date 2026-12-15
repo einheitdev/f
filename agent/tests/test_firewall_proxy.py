@@ -451,3 +451,85 @@ def test_by_name_beside_tls_a_terminated_connection_keeps_its_admission(
   path = tmp_path / "sshd.pkt"
   path.write_text(_case(p, sshd, "10.244.1.10", steps))
   _run(path)
+
+# --- Where a `proxy to` by name may connect onward from -----------------------
+
+def test_the_onward_guard_is_what_the_node_masquerades():
+  cfg = translate.Config(node_name="n1")
+  g = translate.onward_guard(cfg, dual=True)
+  assert "not pkt.dst_ip in cluster" in g
+  assert "not pkt.dst_ip6 in cluster6" in g
+  assert "169.254.0.0/16" in g and "127.0.0.0/8" in g
+  assert "fe80::/10" in g and "::ffff:0.0.0.0/96" in g
+  assert "cluster6" not in translate.onward_guard(cfg, dual=False)
+  v6_off = translate.Config(node_name="n1", masquerade6=False)
+  assert "dst_ip6" not in translate.onward_guard(v6_off, dual=True)
+  off = translate.Config(node_name="n1", masquerade=False, masquerade6=False)
+  assert translate.onward_guard(off, dual=True) == ""
+
+def test_only_a_proxy_by_name_is_bounded_by_it():
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  p = tf.plan(c, l7=True)
+  by_name = _proxies(p.text)
+  assert len(by_name) == 1 and "not pkt.dst_ip in cluster" in by_name[0]
+  analyzer.analyze(parser.parse(p.text))
+  # By port alone: every connection it terminates goes to the proxy,
+  # none onward from the node, so nothing bounds it (milestone 3).
+  plain = _proxies(tf.plan(cluster(egress()), l7=True).text)
+  assert plain and all("cluster" not in x for x in plain)
+
+def test_a_family_the_node_does_not_masquerade_is_said():
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  p = tf.plan(c, l7=True, masquerade=False)
+  why = p.firewall_partial["egress-proxy"]
+  assert "hands over no IPv4 connection" in why
+  # Still handed over where it can be: here nowhere, so its rule
+  # terminates nothing.
+  (rule,) = _proxies(p.text)
+  assert firewall.NO_ONWARD in rule
+  analyzer.analyze(parser.parse(p.text))
+  # By port alone it is in force as before.
+  assert tf.plan(cluster(egress()), l7=True,
+                 masquerade=False).firewall_partial == {}
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+def test_a_proxy_by_name_terminates_nothing_the_node_would_not_masquerade(
+    tmp_path, dual, routing):
+  # The coordinator's two bypasses: a pod B the rule's port reaches, and
+  # the node's own services (kubelet on a node address, the metadata
+  # service). Neither is terminated: decided as without the policy,
+  # from web's own address. Only an address the node masquerades for
+  # is.
+  # BY_NAME without its allow: nothing of the policy's own exempts the
+  # cluster's addresses.
+  policy = BY_NAME.replace("allow if pkt.dst_ip in [10.0.0.0/8]\n", "")
+  assert "10.0.0.0/8" not in policy
+  c = cluster(egress(policy=policy, tests=[]))
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  p = tf.plan(c, l7=True, routing=routing, drop_events=100)
+  assert p.firewall_partial == {}
+  web = p.pod_idents["shop/web"]
+  steps = [
+    ("outside the cluster: terminated", _syn("10.244.1.11", 41000),
+     "allow", "{ state: terminate }"),
+    ("a pod on this node: not terminated, held for the drop by name",
+     _syn("10.244.1.11", 41001, dst="10.244.1.10"), "allow",
+     "{ state: pending }"),
+    ("a pod on the other node: likewise",
+     _syn("10.244.1.11", 41002, dst="10.244.2.10"), "allow",
+     "{ state: pending }"),
+    ("the other node's address: not terminated, held for the drop by "
+     "name", _syn("10.244.1.11", 41003, dst="172.18.0.3"), "allow",
+     "{ state: pending }"),
+    ("the metadata service", _syn("10.244.1.11", 41004,
+                                  dst="169.254.169.254"), "allow",
+     "{ state: pending }"),
+    ("loopback's range", _syn("10.244.1.11", 41005, dst="127.0.0.9"),
+     "allow", "{ state: pending }"),
+  ]
+  path = tmp_path / "web.pkt"
+  path.write_text(_case(p, web, "10.244.1.11", steps))
+  _run(path)

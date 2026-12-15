@@ -77,7 +77,18 @@ Then `proxy-out` by name and by destination (POLICY_BY_NAME,
       reset as the FQDNPolicy refuses it, and the server pod, which
       only the NetworkPolicy admits, is reached by any name (the
       datapath tail's pick, kept in the terminated connection's entry),
-      on both nodes and families.
+      on both nodes and families;
+  P12. by name, the server pod's ingress NetworkPolicy admitting only
+      the tls pods: from a plain pod beside it and one on the other
+      node, both families, neither a name the rule does not proxy nor
+      one it does reaches the server (refused before anything is
+      terminated: the pod's own address, which the policy refuses),
+      while a tls pod still does, and nothing goes onward from a node;
+  P13. by name, a node's own address on the rule's port (a
+      host-network pod on the last node listening on 443, which answers
+      with the address it was reached from): from a plain pod on each
+      node, both families, it sees the pod's own address, never a
+      node's, and nothing goes onward from a node.
 
 Never touches the machine's own network (as kind_l7.py). `--delete`
 removes the cluster and the web servers.
@@ -138,6 +149,74 @@ TO_SRV = {
                         {"protocol": "TCP", "port": 53}]},
              {"to": [{"podSelector": {"matchLabels": {"role": "server"}}}],
               "ports": [{"protocol": "TCP", "port": 443}]}]}}
+
+# P12: the server pod admits the tls pods alone on 443.
+SRV_IN = {
+  "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+  "metadata": {"name": "srv-in", "namespace": "demo"},
+  "spec": {"podSelector": {"matchLabels": {"role": "server"}},
+           "policyTypes": ["Ingress"],
+           "ingress": [
+             {"from": [{"podSelector": {"matchLabels": {"role": "tls"}}}],
+              "ports": [{"protocol": "TCP", "port": 443}]}]}}
+
+# P13: a host-network listener on 443 that answers each connection with
+# the address it came from.
+PEER_SERVER = r"""
+import socket, threading
+def serve(c, a):
+  try:
+    c.settimeout(5)
+    c.recv(65536)
+    c.sendall((a[0].split('%')[0].removeprefix('::ffff:') + '\n').encode())
+  finally:
+    c.close()
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(('::', 443))
+s.listen(64)
+while True:
+  c, a = s.accept()
+  threading.Thread(target=serve, args=(c, a), daemon=True).start()
+"""
+
+# P13's client: kind_l7's, printing what the server answered.
+PEER_CLIENT = l7.CLIENT.split("try:\n  got = ")[0] + (
+  "try:\n"
+  "  print('GOT', s.recv(200).decode().strip())\n"
+  "except OSError as e:\n"
+  "  print('ERR', type(e).__name__)\n")
+
+def peer_pod(node, image):
+  """P13's host-network listener on `node`."""
+  return {"apiVersion": "v1", "kind": "Pod",
+          "metadata": {"name": "peer", "namespace": "demo",
+                       "labels": {"role": "peer"}},
+          "spec": {"nodeName": node, "hostNetwork": True,
+                   "tolerations": [{"operator": "Exists"}],
+                   "containers": [{"name": "c", "image": image,
+                                   "imagePullPolicy": "Never",
+                                   "command": ["python3", "-c",
+                                               PEER_SERVER]}]}}
+
+def peer_seen(run, pod, host, family, sni):
+  """The address P13's listener says it was reached from, or the
+  client's word for what went wrong."""
+  ok, out = dual.in_pod(run, pod, "python3", "-c", PEER_CLIENT, host,
+                        str(family), sni)
+  words = (out or "").split()
+  if not ok or len(words) < 2:
+    return f"ERROR {out!r}"
+  return words[1] if words[0] == "GOT" else " ".join(words)
+
+def node_addresses(run, node):
+  """{family: the node's InternalIP of that family}."""
+  out = {}
+  for a in run.kj("get", "node", node)["status"]["addresses"]:
+    if a["type"] == "InternalIP":
+      out[6 if ":" in a["address"] else 4] = a["address"]
+  return out
 
 def policy_by_destination(w4, w6):
   """P10: only the second web server's addresses to the proxy."""
@@ -461,8 +540,8 @@ def scenario(run, results, docker, web, nodes, has6, proxy_image):
             for ln in reset),
     f"lines {evil[:1] + reset[:1]}")
 
-def by_name_scenario(run, results, web, nodes, has6):
-  """P9-P11."""
+def by_name_scenario(run, results, web, nodes, has6, image):
+  """P9-P13."""
   fams = (4, 6) if has6 else (4,)
   plains = [f"plain-{i}" for i in range(len(nodes))]
   addrs = dual.pod_ips(run, "demo", "role=plain")
@@ -587,6 +666,64 @@ def by_name_scenario(run, results, web, nodes, has6):
   run.k("delete", "fqdnpolicy", "-n", "demo", "plain-tls", check=False)
   run.k("delete", "networkpolicy", "-n", "demo", "plain-to-srv",
         check=False)
+  time.sleep(5)
+
+  # P12: the server pod's policy refuses the plain pods. Neither a name
+  # the rule leaves alone nor one it would proxy opens it: the
+  # connection is not terminated (the server is a pod), and is refused
+  # as without the FirewallPolicy.
+  l7.apply_and_wait(run, SRV_IN, "srv-in in force")
+  before_log = len(haproxy_lines(run))
+  before = onward(run)
+  cases = []
+  for pod in plains:
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} -> srv, another name", l7.hello(
+          run, pod, "in.allowed.test", f, "in.allowed.test"), "NOCONN"),
+        (f"{pod} IPv{f} -> srv, a proxied name", l7.hello(
+          run, pod, "in.allowed.test", f, "www.proxied.test"), "NOCONN"),
+      ]
+  for f in fams:
+    cases.append((f"tls-0 IPv{f} -> srv", l7.hello(
+      run, "tls-0", "in.allowed.test", f, "in.allowed.test"), "OK"))
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after = onward(run)
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  name = ("P12. by name, a pod whose NetworkPolicy refuses the client is "
+          "not opened by a name the rule does not proxy, nor by one it does")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (ok and not logged and all(v == 0 for v in grew.values()),
+                   f"HAProxy saw {logged}; onward per node {grew}; {detail}")
+  run.k("delete", "networkpolicy", "-n", "demo", "srv-in", check=False)
+
+  # P13: a node's own address on the rule's port keeps the pod's address.
+  run.k("apply", "-f", "-", stdin=json.dumps(peer_pod(nodes[-1], image)))
+  base.wait("the host-network listener", lambda: run.kj(
+    "get", "pod", "-n", "demo", "peer")["status"].get("phase") ==
+    "Running", timeout=180)
+  time.sleep(3)
+  target = node_addresses(run, nodes[-1])
+  before = onward(run)
+  seen, bad = {}, []
+  for pod in plains:
+    for f in fams:
+      if f not in target:
+        continue
+      got = peer_seen(run, pod, target[f], f, "x.allowed.test")
+      seen[f"{pod} IPv{f}"] = got
+      if got != addrs[pod][str(f)]:
+        bad.append((pod, f, got))
+  after = onward(run)
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  results["P13. by name, a node's own address on the rule's port sees the "
+          "pod's own address, never a node's"] = (
+    bool(seen) and not bad and all(v == 0 for v in grew.values()),
+    f"node {nodes[-1]} at {target}; seen {seen}; wrong {bad}; onward per "
+    f"node {grew}")
+  run.k("delete", "pod", "-n", "demo", "peer", "--wait=false", check=False)
 
 def main():
   """Create or reuse the cluster, deploy, check, report."""
@@ -651,7 +788,7 @@ def main():
     l7.corefile(run, web, (srv.get("4"), srv.get("6")))
     scenario(run, results, args.docker, web, nodes, has6,
              args.proxy_image.split("/")[-1])
-    by_name_scenario(run, results, web, nodes, has6)
+    by_name_scenario(run, results, web, nodes, has6, args.compiler_image)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -662,7 +799,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 11
+  ok = len(results) == 13
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

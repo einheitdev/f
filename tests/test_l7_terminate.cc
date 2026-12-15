@@ -220,6 +220,9 @@ class LocalDialer : public Dialer {
  public:
   auto Onward(const Tuple& flow) -> std::expected<int, int> override {
     onward_to.store(flow.dport);
+    if (refuse_onward) {
+      return std::unexpected(EPERM);
+    }
     return Start(origin);
   }
   auto ToProxy(const Tuple& /*flow*/, const Upstream& up)
@@ -248,6 +251,8 @@ class LocalDialer : public Dialer {
   uint16_t origin = 0;
   uint16_t proxy = 0;
   bool fail_proxy = false;
+  /// fwd refuses the onward leg for its destination.
+  bool refuse_onward = false;
   std::atomic<uint16_t> onward_to{0};
   std::mutex mu;
   std::vector<std::string> proxied;
@@ -608,6 +613,26 @@ TEST_F(TerminatorTest, TheTailDecidesByThePickTheEntryKeeps) {
   ::close(c);
   EXPECT_TRUE(Eventually(
       [&] { return Count(shared_->counters.term_onward) == 1; }));
+}
+
+TEST_F(TerminatorTest, AnOnwardLegFwdRefusesIsAResetAndADrop) {
+  // An endpoints zone's onward leg to a destination the node would not
+  // have masqueraded for: fwd refuses it (EPERM), and f-l7 resets the
+  // client and reports a drop by the rule that allowed it.
+  dialer_.refuse_onward = true;
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, testing::TypicalHello("www.example.com"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  ASSERT_TRUE(Eventually([&] { return !drops_.All().empty(); }));
+  auto d = drops_.All().front();
+  EXPECT_EQ(d.name, "www.example.com");
+  EXPECT_TRUE(d.refused);
+  EXPECT_EQ(Count(shared_->counters.term_onward_refused), 1U);
+  EXPECT_EQ(Count(shared_->counters.term_onward), 0U);
+  EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0U);
 }
 
 TEST_F(TerminatorTest, NoPickAtTheTailIsAReset) {

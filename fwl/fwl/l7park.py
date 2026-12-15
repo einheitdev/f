@@ -2110,6 +2110,24 @@ TERM_UP = ("  if (fwl_l7_tw == FWL_L7_UP) "
            "return fwl_l7_term_up(ctx, fwl_l7_ts);\n")
 
 
+def onward_manifest(program) -> dict:
+  """What fwd's broker reads, beside its own addresses, before it
+  connects an endpoints zone's terminated connection onward from the
+  node (`OpenFromNode`): the tables of the ranges each family's
+  masquerading endpoints zones leave untranslated (`masquerade`,
+  `masquerade6`), by name. A family with none is masqueraded nowhere,
+  and fwd connects none of its connections onward."""
+  def tables(attr):
+    out = []
+    for e in program.endpoints:
+      ref = getattr(e, attr)
+      if ref is not None:
+        out.append(ref.resolved or ref.name)
+    return sorted(set(out))
+  return {"masquerade": tables("masquerade"),
+          "masquerade6": tables("masquerade6")}
+
+
 def park_call(hold: str, zone_id: int, fail_open: bool,
               dispatch: list[tuple[str, str]] | None = None,
               pending: str = "", tail: str | None = None,
@@ -2220,6 +2238,8 @@ def manifest(program) -> dict | None:
         for zp in program.programs
         if zp.l7_park is not None and zp.l7_park.terminate is not None},
     }
+    if at_tc & set(terminate["zones"]):
+      terminate["onward"] = onward_manifest(program)
   return {
     "abi": l7_abi.VERSION,
     "rings": list(l7_abi.RING_MAPS),

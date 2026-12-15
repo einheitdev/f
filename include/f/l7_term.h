@@ -29,6 +29,7 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <expected>
@@ -183,6 +184,61 @@ auto LocalPort(int fd) -> uint16_t;
 /// errno.
 auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int>;
 
+/// What an endpoints zone's onward leg from the node may reach (a
+/// Kubernetes node's pods): only a destination the node's masquerade
+/// would have given the node's address anyway, so that a connection
+/// f-l7 connects onward reaches nothing the pod could not have reached
+/// as the node. Learnt from fwd's own bundle (the manifest's
+/// `terminate.onward`, the agent's tables), never from f-l7.
+struct OnwardRanges {
+  /// Whether a masquerading endpoints zone translates the family.
+  bool masq4 = false;
+  bool masq6 = false;
+  /// The maps (cidr4, cidr6 tries) of the ranges it leaves untranslated:
+  /// the cluster's own (every node's pod range and address, the
+  /// operator's `cluster-cidrs`).
+  std::vector<int> keep4;
+  std::vector<int> keep6;
+  /// The box's own addresses (`fwl_l7_local4`, `fwl_l7_local6`), -1 for
+  /// none.
+  int local4 = -1;
+  int local6 = -1;
+};
+
+/// A destination no onward leg from the node reaches whatever the
+/// masquerade says: unspecified, loopback, link-local (169.254.0.0/16,
+/// fe80::/10, where a node's metadata service listens), multicast and
+/// broadcast, IPv4-mapped IPv6.
+auto OnwardNeverFromNode(const l7::Tuple& flow) -> bool;
+
+/// How the ranges are read: whether `addr` (of `family`, 4 or 6) is in
+/// the trie `fd`, or in the address map `fd`. Functions so the check is
+/// testable without maps.
+struct OnwardLookups {
+  std::function<bool(int fd, int family, const std::array<uint8_t, 16>&)>
+      in_trie;
+  std::function<bool(int fd, int family, const std::array<uint8_t, 16>&)>
+      in_local;
+};
+
+/// The kernel maps'.
+auto KernelOnwardLookups() -> OnwardLookups;
+
+/// Whether `flow`'s destination may be reached by an onward leg from the
+/// node: its family masqueraded, and the destination in none of the
+/// ranges the masquerade leaves alone, not the node's own, and not one
+/// `OnwardNeverFromNode` names. A range whose map is missing refuses.
+auto OnwardAllowed(const l7::Tuple& flow, const OnwardRanges& r,
+                   const OnwardLookups& lk) -> bool;
+
+/// The ranges a bundle's manifest (`l7`) names for its onward legs
+/// (`terminate.onward`: the masquerade tables of each family), with
+/// `fd_of(table)` the table's map (-1: none, which then refuses every
+/// destination of its family) and the box's own address maps.
+auto OnwardRangesOf(const nlohmann::json& manifest,
+                    const std::function<int(const std::string&)>& fd_of,
+                    int local4, int local6) -> OnwardRanges;
+
 /// An endpoints zone's onward leg: a non-blocking TCP socket from the
 /// box's own address (a port and address the kernel picks, no mark:
 /// the node's own connection, as the proxy leg is) to `flow`'s
@@ -227,6 +283,11 @@ struct BrokerState {
   /// node's pods), where a leg from the pod's address would have its
   /// replies forwarded to the pod, never to f-l7.
   std::function<bool(uint32_t zone)> from_node;
+  /// Whether such a leg may reach the flow's destination
+  /// (`OnwardAllowed`); refused (EPERM) where absent or false.
+  std::function<bool(const l7::Tuple& flow)> onward_allowed;
+  /// Told of each leg from the node refused so.
+  std::function<void()> refused_onward;
 };
 
 /// How many ports an onward leg from a rewritten source is tried on.
@@ -264,6 +325,7 @@ class L7Broker {
   ~L7Broker() {
     Stop();
     SetMaps(-1, -1, -1);
+    SetOnward(OnwardRanges{});
   }
 
   /// Serves `sock` (owned from here) until Stop or its end.
@@ -278,8 +340,15 @@ class L7Broker {
   /// onward from the node's own address (`BrokerState::from_node`): the
   /// bundle's parks at a tc hook.
   void SetFromNode(std::vector<uint32_t> zones);
+  /// What those legs may reach (`OnwardRanges`); its descriptors are
+  /// duplicated here, and the caller keeps its own.
+  void SetOnward(const OnwardRanges& ranges);
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
+  /// Onward legs from the node refused for their destination.
+  [[nodiscard]] auto RefusedOnward() const -> uint64_t {
+    return refused_onward_.load();
+  }
 
  private:
   void Run();
@@ -295,6 +364,8 @@ class L7Broker {
   int nat_ = -1;
   std::vector<l7::ProxyAddr> upstreams_;
   std::vector<uint32_t> from_node_;
+  OnwardRanges onward_;
+  std::atomic<uint64_t> refused_onward_{0};
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> refused_{0};
 };

@@ -493,6 +493,16 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
         Bump(cnt.term_proxied);
       }
     }
+    if (!up && d.state == State::kAllow && up.error() == EPERM) {
+      // fwd refused the onward leg for its destination: the node would
+      // not have given it the node's address (an endpoints zone's leg
+      // to a pod, a node, the cluster's own ranges, a link-local
+      // service). Reset, and a drop by the rule that allowed it.
+      Bump(cnt.term_onward_refused);
+      Refused(c, d, facts, now);
+      End(c, true);
+      return;
+    }
     if (!up) {
       Bump(cnt.term_connect_failed);
       End(c, true);
@@ -513,20 +523,26 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
   // A drop or a reject, or no rule (a ruleset that ends without its
   // default): the client is reset, and fwd told.
   Bump(cnt.term_denied);
-  if (drops_ != nullptr) {
-    DropNotice notice;
-    notice.ts_ns = now;
-    notice.zone_id = c.zone_id;
-    notice.block_rule = d.block_rule;
-    notice.refused = d.state != State::kDeny;
-    auto policy = shared_->GetPolicy();
-    notice.policy_id = policy ? policy->ruleset.policy_id : 0;
-    notice.wire = c.flow;
-    notice.proto = kIpProtoTcp;
-    notice.name = AuthorityOf(facts);
-    drops_->Dropped(notice);
-  }
+  Refused(c, d, facts, now);
   End(c, true);
+}
+
+void Terminator::Refused(const Conn& c, const Decision& d,
+                         const Facts& facts, uint64_t now) {
+  if (drops_ == nullptr) {
+    return;
+  }
+  DropNotice notice;
+  notice.ts_ns = now;
+  notice.zone_id = c.zone_id;
+  notice.block_rule = d.block_rule;
+  notice.refused = d.state != State::kDeny;
+  auto policy = shared_->GetPolicy();
+  notice.policy_id = policy ? policy->ruleset.policy_id : 0;
+  notice.wire = c.flow;
+  notice.proto = kIpProtoTcp;
+  notice.name = AuthorityOf(facts);
+  drops_->Dropped(notice);
 }
 
 void Terminator::Named(const Conn& c, const Decision& d, const Facts& facts,

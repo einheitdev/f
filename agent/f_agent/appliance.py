@@ -340,7 +340,7 @@ def conntrack_samples(ct):
 L7_LEVELS = ("pending", "retained", "term_open")
 # What became of a terminated connection (`show l7`'s `terminated`).
 L7_TERM_RESULTS = ("proxied", "onward", "denied", "at_deadline", "capped",
-                   "unverified", "connect_failed")
+                   "unverified", "connect_failed", "onward_refused")
 L7_STATES = ("off", "idle", "up", "waiting", "stale")
 
 def l7_samples(l7):

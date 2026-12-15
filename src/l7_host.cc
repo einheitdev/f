@@ -433,6 +433,20 @@ auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
     broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd,
                     bundle.nat_fd);
     broker_.SetFromNode(FromNodeZones(bundle.l7_manifest));
+    // What an endpoints zone's onward legs may reach, from this
+    // bundle's own tables and the box's own addresses.
+    broker_.SetOnward(OnwardRangesOf(
+        bundle.l7_manifest,
+        [&bundle](const std::string& table) {
+          for (const auto& spec : bundle.tables) {
+            if (spec.name == table) {
+              auto it = bundle.table_fds.find(spec.map_name);
+              return it != bundle.table_fds.end() ? it->second : -1;
+            }
+          }
+          return -1;
+        },
+        bundle.l7_local4_fd, bundle.l7_local6_fd));
     for (size_t i = 0; i < listeners_.v4.size(); ++i) {
       offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen4, i),
                               listeners_.v4[i]);
@@ -795,6 +809,7 @@ auto L7Host::Status() const -> nlohmann::json {
             {"terminate_mark", settings_.term.terminate_mark},
             {"table", settings_.term.table},
             {"broker_served", broker_.Served()},
+            {"broker_refused_onward", broker_.RefusedOnward()},
             {"broker_refused", broker_.Refused()},
             {"drained", drained_}}},
           {"socket", settings_.socket},

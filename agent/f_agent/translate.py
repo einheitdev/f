@@ -954,7 +954,8 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   sni_slots = sni_slots if fqdn_on else 0
   fw_l7 = tuple(fw_l7)
   fw_proxy = fw_proxy or {}
-  fw_l7_lines = _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy)
+  fw_l7_lines = _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy,
+                                   onward_guard(config, dual))
 
   def size(name):
     return sizes.get(name) or svcs.floor_of(name)
@@ -1249,19 +1250,45 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   out += ["allow", ""]
   return "\n".join(out)
 
-def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None):
+# What no connection f-l7 connects onward from the node may reach,
+# whatever the masquerade: unspecified, loopback, link-local (a node's
+# metadata service), multicast, broadcast and the reserved block, and
+# IPv4-mapped IPv6. fwd's broker refuses the same (`OnwardAllowed`).
+ONWARD_NEVER4 = "0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/3"
+ONWARD_NEVER6 = "::/127, ::ffff:0.0.0.0/96, fe80::/10, ff00::/8"
+
+def onward_guard(config, dual):
+  """The destinations a connection f-l7 terminated may be connected
+  onward to from the node: those the uplink's masquerade gives the
+  node's address anyway, of each family it masquerades (`cluster`,
+  `cluster6`: every node's pod range and address and `cluster-cidrs`
+  are left untranslated), less ONWARD_NEVER. A pod, a node, the
+  cluster's ranges, a link-local service and a family the node does not
+  masquerade would see the node where they see the pod: a `proxy to`
+  by name does not terminate a connection to them (firewall.py,
+  `Embedded.l7_lines`). "" where no family is masqueraded."""
+  parts = []
+  if config.masquerade:
+    parts.append("(pkt.dst_ip in [0.0.0.0/0] and not pkt.dst_ip in "
+                 f"cluster and not pkt.dst_ip in [{ONWARD_NEVER4}])")
+  if dual and config.masq6:
+    parts.append("(pkt.dst_ip6 in [::/0] and not pkt.dst_ip6 in "
+                 f"cluster6 and not pkt.dst_ip6 in [{ONWARD_NEVER6}])")
+  return " or ".join(parts)
+
+def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None):
   """The FirewallPolicies' rules by name, in order of name, for the end
   of the pods' @tc_ingress: drops and `proxy to`s f-l7 decides once per
   connection, which read only what it reads (fwl's rule 5), so every
   check that reads `pkt.endpoint` comes before them (firewall.py,
   "Rules by name"); a `proxy to` of a policy not in `fw_proxy` as a
-  drop."""
+  drop; a `proxy to` by name bounded by `onward` (`onward_guard`)."""
   out = []
   for fw in firewall:
     if fw.name not in fw_l7:
       continue
     lines = fw.l7_lines(*fwpol.L7_BLOCK, dual=dual,
-                        proxy=fw.name in (fw_proxy or {}))
+                        proxy=fw.name in (fw_proxy or {}), onward=onward)
     if lines:
       out += [f"# FirewallPolicy {fw.name}: its rules by name, decided by "
               "f-l7 once per connection"] + lines
@@ -1601,6 +1628,26 @@ def resolve_upstream(cluster, upstream):
     return None, f"Service {ns}/{name} has no TCP port {upstream.port}"
   return ips[0], ""
 
+def _unmasqueraded(config, dual, fw_here, fw_proxy, partial):
+  """Names in `partial` the policies of `fw_proxy` with a `proxy to`
+  by name on a node that does not masquerade a family its pods have: it
+  hands over none of that family's connections (`onward_guard`), which
+  are decided as without it."""
+  gone = []
+  if not config.masquerade:
+    gone.append("IPv4")
+  if dual and not config.masq6:
+    gone.append("IPv6")
+  if not gone:
+    return
+  for fw in fw_here:
+    if fw.name in fw_proxy and fw.named_proxies() and fw.name not in partial:
+      partial[fw.name] = (
+        f"its proxy to by name hands over no {' or '.join(gone)} "
+        f"connection on this node: the node does not masquerade it, so "
+        f"a connection the proxy does not take could not go on from the "
+        f"node's address; those connections are decided as without it")
+
 def _proxy_modes(cluster, fw_here, fw_l7, partial):
   """{name: {upstream: address}} of the FirewallPolicies of `fw_l7`
   whose `proxy to` hands connections to their upstreams on this node.
@@ -1905,6 +1952,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   fw_l7, fw_partial = _firewall_partial(
     config, dual, fw_here, by_ip, pod_keys, extra_pod_ips6, tables, roles)
   fw_proxy = _proxy_modes(cluster, fw_here, fw_l7, fw_partial)
+  _unmasqueraded(config, dual, fw_here, fw_proxy, fw_partial)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(

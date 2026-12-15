@@ -197,6 +197,10 @@ class Terminator {
   /// where its zone records names (`l7_names = all`).
   void Named(const Conn& c, const Decision& d, const Facts& facts,
              const ZoneRules& zone, uint64_t now);
+  /// A drop event at fwd for a connection reset by `d`'s rule, or for
+  /// one `d` allowed whose onward leg fwd refused.
+  void Refused(const Conn& c, const Decision& d, const Facts& facts,
+               uint64_t now);
   void Connected(Conn& c);
   /// Reads `from`, writes `to`; what `to` cannot take waits in
   /// `pending`. False when the connection was ended.

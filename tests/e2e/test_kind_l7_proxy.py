@@ -96,3 +96,29 @@ def test_the_onward_count_is_read_per_node(monkeypatch):
   out = {"f-a": {"terminated": {"onward": 3}}, "f-b": {}}
   monkeypatch.setattr(kp.l7, "fd_l7", lambda run, pod: out[pod])
   assert kp.onward(None) == {"n1": 3, "n2": 0}
+
+def test_p12_and_p13s_objects():
+  ing = kp.SRV_IN["spec"]["ingress"][0]
+  assert ing["from"] == [{"podSelector": {"matchLabels": {"role": "tls"}}}]
+  assert kp.SRV_IN["spec"]["podSelector"]["matchLabels"] == {
+    "role": "server"}
+  pod = kp.peer_pod("n2", "img:x")
+  assert pod["spec"]["hostNetwork"] is True
+  assert pod["spec"]["nodeName"] == "n2"
+  assert pod["spec"]["containers"][0]["command"][-1] == kp.PEER_SERVER
+  compile(kp.PEER_SERVER, "peer_server", "exec")
+  compile(kp.PEER_CLIENT, "peer_client", "exec")
+  assert "print('GOT'" in kp.PEER_CLIENT
+  assert "hashlib.sha256(hello)" not in kp.PEER_CLIENT.split("sendall")[-1]
+
+class _Nodes:
+  def kj(self, *argv):
+    assert argv[:2] == ("get", "node")
+    return {"status": {"addresses": [
+      {"type": "Hostname", "address": "n2"},
+      {"type": "InternalIP", "address": "172.18.0.3"},
+      {"type": "InternalIP", "address": "fc00:f853:ccd:e793::3"}]}}
+
+def test_a_nodes_addresses_by_family():
+  assert kp.node_addresses(_Nodes(), "n2") == {
+    4: "172.18.0.3", 6: "fc00:f853:ccd:e793::3"}
