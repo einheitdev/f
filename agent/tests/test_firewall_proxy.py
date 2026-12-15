@@ -61,8 +61,9 @@ BY_NAME = textwrap.dedent("""\
   allow if conntrack(pkt).state in [established, related] and not l7
   allow if pkt.dst_ip in [10.0.0.0/8]
   drop if pkt.dst_port == 443 and tls.sni == "evil.example"
-  proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
-  """)
+  """) + (
+    "proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and "
+    "tls.sni ends_with \".corp.example\"\n")
 
 BY_NAME_TESTS = [
   {"name": "443 is terminated, f-l7 decides the name", "hook": "tc_ingress",

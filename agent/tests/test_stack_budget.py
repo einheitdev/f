@@ -180,8 +180,10 @@ FW_PROXY_NAME = textwrap.dedent("""\
   allow if conntrack(pkt).state in [established, related] and not l7
   allow if pkt.dst_ip in [10.0.0.0/8, 172.16.0.0/12]
   drop if pkt.dst_port == 443 and tls.sni == "evil.example"
-  proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443] and (tls.sni ends_with ".example.com" or http.host ends_with ".example.com")
-  """)
+  """) + (
+    "proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443] "
+    "and (tls.sni ends_with \".example.com\" or http.host ends_with "
+    "\".example.com\")\n")
 
 def fw_proxy(policy=FW_PROXY):
   """FW_PROXY (or `policy`), checked."""
