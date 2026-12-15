@@ -87,6 +87,13 @@ auto ParseTcModePreference(std::string_view text)
 /// the egress tracker. The same rule as IsFwlXdpProgramName.
 auto IsFwlTcProgramName(std::string_view name) -> bool;
 
+/// Whether `name` (as the kernel keeps it, cut to 15 bytes) is the
+/// Layer 7 link guard's (`l7::kLinkGuardProgram`), which fwd attaches
+/// at every interface's egress, a pod's veth included, before the
+/// endpoint's own programs, by a link: an endpoint's attach and detach
+/// leave it where it is.
+auto IsL7LinkGuardProgramName(std::string_view name) -> bool;
+
 /// One program on a tc hook, as the kernel reports it.
 struct TcAttached {
   uint32_t id = 0;

@@ -343,6 +343,27 @@ TEST_F(EndpointsTest, OurOwnLeftoverIsReplacedAtomically) {
   EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{101});
 }
 
+TEST_F(EndpointsTest, TheLinkGuardIsLeftWhereItIs) {
+  // fwd's Layer 7 link guard, first at the veth's egress by a link of
+  // its own (and so cut to the kernel's 15 bytes): an attach puts the
+  // policy beside it, and a detach leaves it.
+  tc_->Plant(12, TcHook::kEgress, 66, "fwl_l7_link_gua");
+  auto r = Attach("vapi", 2000, Bundle());
+  ASSERT_TRUE(r.value("ok", false)) << r.dump();
+  EXPECT_EQ(tc_->On(12, TcHook::kEgress), (std::vector<uint32_t>{66, 102}));
+  EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{101});
+  DetachEndpoint(mgr_, &map_, "vapi");
+  EXPECT_EQ(tc_->On(12, TcHook::kEgress), std::vector<uint32_t>{66});
+}
+
+TEST(EndpointsNames, TheLinkGuardByItsKeptName) {
+  EXPECT_TRUE(IsL7LinkGuardProgramName("fwl_l7_link_gua"));
+  EXPECT_TRUE(IsL7LinkGuardProgramName("fwl_l7_link_guard"));
+  EXPECT_FALSE(IsL7LinkGuardProgramName("fwl_l7_link"));
+  EXPECT_FALSE(IsL7LinkGuardProgramName("fwl_tc_egress"));
+  EXPECT_FALSE(IsL7LinkGuardProgramName(""));
+}
+
 TEST_F(EndpointsTest, RefusalsChangeNothing) {
   auto b = Bundle();
   EXPECT_TRUE(Attach("nosuch0", 5, b).contains("error"));

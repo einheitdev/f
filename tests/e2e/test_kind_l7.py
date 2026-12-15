@@ -105,3 +105,22 @@ def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
   assert kind_l7.firewall_state(fw, "b") == "partial"
   assert kind_l7.firewall_state(fw, "c") == "none"
   assert kind_l7.firewall_state({}, "a") == "absent"
+
+def test_the_link_path_is_judged_per_node(monkeypatch):
+  good = {"handoff": {"link": True}, "link": {"sent": 12, "fallback": 0},
+          "datapath": {"link_refused": 0, "sealed": 12}}
+  answers = {"f-a": good, "f-b": good}
+  monkeypatch.setattr(kind_l7, "f_pods", lambda run: {
+    "n1": {"metadata": {"name": "f-a"}}, "n2": {"metadata": {"name": "f-b"}}})
+  monkeypatch.setattr(kind_l7, "fd_l7", lambda run, pod: answers[pod])
+  ok, detail = kind_l7.link_path(None)
+  assert ok and "n1" in detail and "n2" in detail
+  for bad in ({"handoff": {"link": False}},
+              {"link": {"sent": 0, "fallback": 0}},
+              {"link": {"sent": 12, "fallback": 1}},
+              {"datapath": {"link_refused": 1, "sealed": 12}},
+              {"datapath": {"link_refused": 0, "sealed": 0}}):
+    answers["f-b"] = dict(good, **bad)
+    assert not kind_l7.link_path(None)[0], bad
+  answers["f-b"] = {}
+  assert not kind_l7.link_path(None)[0]

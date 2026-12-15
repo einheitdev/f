@@ -386,6 +386,16 @@ def scenario_compare(b):
     print(f"    {fam}: {res.get('matched')} data segments compared, "
           f"{res.get('exact')} exact")
   after = b.counters()
+  sent = after.get("packets_sent", 0) - before.get("packets_sent", 0)
+  linked = after.get("link_sent", 0) - before.get("link_sent", 0)
+  check("f-l7 sent them all as frames into the pod's veth (link_sent), "
+        "none by the raw socket for want of a record (link_fallback), "
+        "none refused by the link guard (link_refused)",
+        sent >= 20 and linked == sent and
+        after.get("link_fallback", 1) == before.get("link_fallback", 0) and
+        b.park_stats().get("link_refused", 1) == 0 and
+        b.park_stats().get("sealed", 0) >= sent,
+        (sent, linked, b.park_stats()))
   check("the segments compared include f-l7's re-injected ones",
         after.get("packets_sent", 0) - before.get("packets_sent", 0) >= 20,
         {k: after.get(k, 0) - before.get(k, 0) for k in after})

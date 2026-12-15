@@ -269,7 +269,7 @@ def ct_key(src: str, dst: str, sport: int, dport: int,
 SHARED_MAPS = frozenset(
   ("conntrack", "conntrack6", "fwl_nat", "fwl_nat_stats",
    l7_abi.CFG_MAP, l7_abi.STATS_MAP, l7_abi.HOP_MAP, l7_abi.INJECT_MAP,
-   l7_abi.SEAL_MAP)
+   l7_abi.SEAL_MAP, "fwl_ep_addr4", "fwl_ep_addr6")
   + l7_abi.RING_MAPS)
 
 _SAMPLE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,

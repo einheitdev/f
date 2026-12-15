@@ -2,6 +2,7 @@
 /// @brief Endpoints attached at runtime (IV-A4); see f/endpoints.h.
 
 #include "f/endpoints.h"
+#include "f/l7_abi.h"
 #include "f/observe.h"
 #include "f/verdicts.h"
 
@@ -358,6 +359,10 @@ auto BindHook(TcKernel& k, const std::string& ifname, int ifindex,
   }
   std::vector<uint32_t> ours;
   for (const auto& p : st->progs) {
+    // The Layer 7 link guard, which fwd attaches by a link of its own
+    // at every interface's egress before anything else: neither
+    // somebody else's nor this policy's to replace.
+    if (IsL7LinkGuardProgramName(p.name)) continue;
     if (!IsFwlTcProgramName(p.name)) {
       return std::unexpected(std::format(
           "{} (ifindex {}) already runs tc program id {} '{}' on {} ({}), "
@@ -393,7 +398,9 @@ auto UnbindHook(TcKernel& k, int ifindex, TcHook hook) -> void {
   auto st = k.Query(ifindex, hook);
   if (!st) return;
   for (const auto& p : st->progs) {
-    if (IsFwlTcProgramName(p.name)) k.Detach(ifindex, hook, p.id);
+    if (IsFwlTcProgramName(p.name) && !IsL7LinkGuardProgramName(p.name)) {
+      k.Detach(ifindex, hook, p.id);
+    }
   }
 }
 
@@ -522,6 +529,14 @@ auto ParseTcModePreference(std::string_view text)
 
 auto IsFwlTcProgramName(std::string_view name) -> bool {
   return name.starts_with("fwl_");
+}
+
+auto IsL7LinkGuardProgramName(std::string_view name) -> bool {
+  // The kernel keeps a program's name to BPF_OBJ_NAME_LEN - 1 bytes.
+  constexpr size_t kKept = 15;
+  const std::string_view guard = l7::kLinkGuardProgram;
+  return name.size() >= std::min(kKept, guard.size()) &&
+         guard.starts_with(name);
 }
 
 auto MakeTcxKernel() -> std::unique_ptr<TcKernel> {

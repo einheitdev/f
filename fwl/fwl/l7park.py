@@ -940,7 +940,9 @@ static __always_inline int fwl_l7_term_up(struct xdp_md *ctx, __u32 src) {
 // go through the rules as any flow's do, so the record is what
 // forwarding did a moment ago, after every route lookup it made (an
 // `ip rule iif` included), with the MACs it wrote for the next hop.
-static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
+static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
+                                            const struct fwl_l7_pkt *p) {
+  (void)ctx;
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return;
@@ -968,7 +970,7 @@ static __always_inline int fwl_l7_hold(struct xdp_md *ctx,
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!len || !s) return XDP_DROP;
   s->held = len;
-  fwl_l7_want_hop(p);
+  fwl_l7_want_hop(ctx, p);
   return FWL_L7_GO;
 }
 
@@ -1196,13 +1198,13 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     *rule = v->l7_rule;
     if (!v->l7_guard || !p.paylen) {
       // A guarded flow's ACK: f-l7 may still send its decided bytes.
-      if (v->l7_guard) fwl_l7_want_hop(&p);
+      if (v->l7_guard) fwl_l7_want_hop(ctx, &p);
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
     }
     __s32 off = (__s32)(p.seq - v->l7_base);
     if (off >= (__s32)v->l7_guard) {
-      fwl_l7_want_hop(&p);
+      fwl_l7_want_hop(ctx, &p);
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
     }
@@ -1224,7 +1226,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return XDP_DROP;
   }
   if (!p.paylen) {
-    fwl_l7_want_hop(&p);
+    fwl_l7_want_hop(ctx, &p);
     fwl_l7_bump(FWL_L7_ST_PENDING_PASS);
     return FWL_L7_GO;
   }
@@ -1587,9 +1589,8 @@ static __always_inline int fwl_l7_quic_guarded(struct xdp_md *ctx,
 _TC_PARK_UDP = """\
 // A UDP datagram the hold predicate matched, at an endpoints zone's
 // park: the XDP park's machine (`fwl_l7_park_udp` there), but a held
-// datagram is copied and dropped at once. An endpoints zone records no
-// link: f-l7 sends its flows' packets by the raw socket, through the
-// output path, as the stack forwards the rest of them.
+// datagram is copied and dropped at once, its way in recorded first
+// (`fwl_l7_want_hop`), as a TCP flow's ACK records it.
 static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
                                            struct fwl_l7_pkt *p,
                                            __u32 zone_id, int fail_open,
@@ -1634,6 +1635,7 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     }
     if (v->l7_copies < FWL_L7_COPIES_MAX) {
       v->l7_copies += 1;
+      fwl_l7_want_hop(ctx, p);
       fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex,
                   tail);
       fwl_l7_bump(FWL_L7_ST_GUARD_COPY);
@@ -1656,6 +1658,7 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
   }
   if (v->l7_copies < FWL_L7_UDP_COPIES) {
     v->l7_copies += 1;
+    fwl_l7_want_hop(ctx, p);
     fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex,
                 tail);
     fwl_l7_bump(FWL_L7_ST_COPY);
@@ -1666,15 +1669,70 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
 }
 """
 
-# An endpoints zone's flows are forwarded by the stack (or a tc
-# redirect the park cannot see the end of), and f-l7 sends them by the
-# raw socket, through the output path, as the stack does: nothing to
-# record.
+# An endpoints zone whose sources are not checked records no link: f-l7
+# sends its flows' packets by the raw socket, through the output path.
 _TC_WANT_HOP = """\
-static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
+static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
+                                            const struct fwl_l7_pkt *p) {
+  (void)ctx;
   (void)p;
 }
 """
+
+# One whose sources are checked records the way in (LAYER7_REDESIGN.md
+# § 2.6): the veth the segment came in by, flagged FWL_L7_HOP_INGRESS,
+# with the MACs it arrived with, where the address map says that veth
+# is the source's own (the check the link guard makes again before it
+# turns f-l7's frame into the veth's ingress). The frame then enters as
+# the pod's own segment did, this program lets it by before anything
+# else (`fwl_l7_injected`), and the node forwards it as it forwarded
+# the flow's: its input interface and source, rp_filter, netfilter, the
+# uplink's masquerade, the tunnel and WireGuard. Written at once: what
+# the rules do with the segment does not change the way in. A segment
+# whose source is not the veth's takes the record out (f-l7 sends by
+# the raw socket). The address maps are the source check's, so the
+# program reads no map more.
+_TC_WANT_HOP_LINK = """\
+static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
+                                            const struct fwl_l7_pkt *p) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  fwl_l7_tuple_of(p, &s->hop_key);
+  struct fwl_ep_addr *ep =
+      p->family == 4 ? bpf_map_lookup_elem(&fwl_ep_addr4, &p->saddr[0])
+                     : bpf_map_lookup_elem(&fwl_ep_addr6, p->saddr);
+  // The device the program runs on, as the source check reads it.
+  __u32 in = ctx->ifindex;
+  if (!ep || ep->ifindex != in || (in & FWL_L7_HOP_INGRESS) ||
+      bpf_skb_load_bytes(ctx, 0, s->hop_val.dmac, 12)) {
+    bpf_map_delete_elem(&fwl_l7_hop, &s->hop_key);
+    return;
+  }
+  s->hop_val.ifindex = in | FWL_L7_HOP_INGRESS;
+  bpf_map_update_elem(&fwl_l7_hop, &s->hop_key, &s->hop_val, BPF_ANY);
+}
+"""
+
+# f-l7's frame of a held flow, which the link guard turned into this
+# veth's ingress (`_TC_WANT_HOP_LINK`): it carries `l7.mark` (the guard
+# took the packet socket's own bit off), which no frame from a pod can
+# (a veth clears the mark of what crosses from the pod's namespace).
+# Let by before everything, as the gateway's sealed frame is: the
+# rules, the Services translation and the park have had the flow's
+# bytes once already. Most frames have no mark: no lookup for them.
+INJECTED_HELPER = """\
+static __always_inline int fwl_l7_injected(struct xdp_md *ctx) {
+  __u32 mark = fwl_ctx_mark(ctx);
+  if (!mark) return 0;
+  __u32 k = FWL_L7_CFG_MARK;
+  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  if (!m || !*m || (mark & (__u32)*m) != (__u32)*m) return 0;
+  fwl_l7_bump(FWL_L7_ST_SEALED);
+  return 1;
+}
+"""
+INJECTED_CALL = "  if (fwl_l7_injected(ctx)) return XDP_PASS;\n"
 
 # A terminated flow's segment at an endpoints zone's park (`proxy to` on
 # a Kubernetes node, `l7_rules._check_tc_proxy`): the park is the tc
@@ -1941,11 +1999,17 @@ def _pkt_struct(text: str) -> tuple[str, str]:
 # of stack with no park in it (agent/tests/test_stack_budget.py): what
 # the park would otherwise hold on its stack is in the scratch.
 _PKT_STRUCT, _TC_PARK = _pkt_struct(_swap_functions(HELPERS, _TC_SWAP))
-TC_HELPERS = _in_scratch(
+_TC_COMMON = (
   _PKT_STRUCT + "\n" + l7_companion.SEGMENT_STRUCT + "\n"
   + _TC_SCRATCH_DECL + "\n" + _TC_SLOTS + "\n" + l7_companion.SEGMENT_C
-  + l7_companion.MARK_C + "\n" + _TC_CT + "\n" + _TC_CT_NEW + "\n"
-  + _TC_PARK)
+  + l7_companion.MARK_C + "\n" + _TC_CT + "\n" + _TC_CT_NEW + "\n")
+TC_HELPERS = _in_scratch(_TC_COMMON + _TC_PARK)
+# The same where the zone checks sources: the park records each held
+# flow's way in, and the entry lets f-l7's frame by (`_TC_WANT_HOP_LINK`).
+_TC_PARK_LINK = _pkt_struct(_swap_functions(
+  HELPERS, dict(_TC_SWAP, fwl_l7_want_hop=_TC_WANT_HOP_LINK)))[1]
+TC_HELPERS_LINK = _in_scratch(
+  _TC_COMMON + _TC_PARK_LINK + "\n" + INJECTED_HELPER)
 
 
 def holds_udp(program) -> bool:
@@ -2018,14 +2082,18 @@ static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
 """
 
 
-def late(tc: bool = False) -> str:
-  """The park's helpers, after the IPv6 chain walk they read through."""
-  return TC_HELPERS if tc else HELPERS + "\n" + SEALED_HELPER
+def late(tc: bool = False, link: bool = False) -> str:
+  """The park's helpers, after the IPv6 chain walk they read through.
+  `link`: a tc park whose zone checks sources, which records the way
+  in of the flows it holds (`tc_records_links`)."""
+  if tc:
+    return TC_HELPERS_LINK if link else TC_HELPERS
+  return HELPERS + "\n" + SEALED_HELPER
 
 
-def helpers(tc: bool = False, udp: bool = False) -> str:
+def helpers(tc: bool = False, udp: bool = False, link: bool = False) -> str:
   """The constants, structs, scratch map and helpers, in order."""
-  return early(tc, udp) + "\n" + late(tc)
+  return early(tc, udp) + "\n" + late(tc, link)
 
 
 # A redirect into a destination zone's devmap, as the zone's redirect
@@ -2060,22 +2128,23 @@ int {entry}(struct xdp_md *ctx) {{
 SEALED_CALL = "  if (fwl_l7_sealed(ctx)) return XDP_PASS;\n"
 
 
-def wrap(programs: str, sealed: bool = True) -> str:
+def wrap(programs: str, sealed: bool = True, injected: bool = False) -> str:
   """`programs` (an object's entry program) with every program handing
   what its body returned to `fwl_l7_after`: a Fast Open SYN the rules
   forwarded goes up to the companion. Applied last, after the verdict
   counter and the answer to a `reject`, which see the SYN as it
   arrived. Before the body, in an `@xdp` object (`sealed`), a frame
-  the link guard sealed goes up untouched (`SEALED_HELPER`); a tc park
-  is never where the guard turns a frame (no port of it is in
-  `l7_abi.INJECT_MAP`)."""
+  the link guard sealed goes up untouched (`SEALED_HELPER`); in a tc
+  park that records the way in (`injected`), a frame the guard turned
+  into the veth's ingress goes to the stack untouched
+  (`INJECTED_HELPER`)."""
   entries = _PROGRAM_HEAD_RE.findall(programs)
   bodies = _PROGRAM_HEAD_RE.sub(
     rf"static __always_inline int \1{BODY_SUFFIX}(struct xdp_md *ctx) {{",
     programs)
+  first = SEALED_CALL if sealed else INJECTED_CALL if injected else ""
   return bodies + "\n" + "\n".join(
-    _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX,
-                             sealed=SEALED_CALL if sealed else "")
+    _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX, sealed=first)
     for e in entries)
 
 
@@ -2182,8 +2251,11 @@ def onward_manifest(program) -> dict:
   connects an endpoints zone's terminated connection onward from the
   node (`OpenFromNode`): the tables of the ranges each family's
   masquerading endpoints zones leave untranslated (`masquerade`,
-  `masquerade6`), by name. A family with none is masqueraded nowhere,
-  and fwd connects none of its connections onward."""
+  `masquerade6`), by name, and those zones (`zones`, `zones6`): a leg
+  must route out of an interface attached to one (the uplink), where
+  the masquerade it stands in for would have applied, never into a pod's
+  veth, the tunnel or WireGuard. A family with none is masqueraded
+  nowhere, and fwd connects none of its connections onward."""
   def tables(attr):
     out = []
     for e in program.endpoints:
@@ -2191,8 +2263,13 @@ def onward_manifest(program) -> dict:
       if ref is not None:
         out.append(ref.resolved or ref.name)
     return sorted(set(out))
+
+  def zones(attr):
+    return sorted(e.name for e in program.endpoints
+                  if getattr(e, attr) is not None)
   return {"masquerade": tables("masquerade"),
-          "masquerade6": tables("masquerade6")}
+          "masquerade6": tables("masquerade6"),
+          "zones": zones("masquerade"), "zones6": zones("masquerade6")}
 
 
 def park_call(hold: str, zone_id: int, fail_open: bool,
@@ -2250,12 +2327,33 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
                  f"  }}\n")
 
 
+def tc_records_links(zp, endpoints) -> bool:
+  """Whether `zp` is an endpoints zone's @tc_ingress park that records
+  the way in of the flows it holds (`_TC_WANT_HOP_LINK`): its zone
+  checks sources, so the program reads the address maps the record is
+  checked against, and the link guard can check it again."""
+  if getattr(zp, "l7_park", None) is None or not zp.hook.is_tc:
+    return False
+  decl = next((e for e in endpoints if e.name == zp.zone_name), None)
+  return decl is not None and decl.source_check
+
+
 def records_links(program) -> bool:
-  """Whether some zone's `@xdp` program holds flows, and so records the
-  links they leave by (`l7_abi.HOP_MAP`): where fwd may hand f-l7 its
-  packet socket, behind the link guard (`l7_guard.py`). An endpoints
-  zone's tc park records none."""
-  return any(getattr(zp, "l7_park", None) is not None and not zp.hook.is_tc
+  """Whether some zone's park records the links its flows leave by
+  (`l7_abi.HOP_MAP`), an `@xdp` one or an endpoints zone's
+  (`tc_records_links`): where fwd may hand f-l7 its packet socket,
+  behind the link guard (`l7_guard.py`)."""
+  return any(
+    getattr(zp, "l7_park", None) is not None
+    and (not zp.hook.is_tc or tc_records_links(zp, program.endpoints))
+    for zp in program.programs)
+
+
+def tc_links(program) -> bool:
+  """Whether some endpoints zone's park records links: the link guard
+  then checks a frame for a veth by the address maps
+  (`l7_guard.EP_PORT_C`)."""
+  return any(tc_records_links(zp, program.endpoints)
              for zp in program.programs)
 
 

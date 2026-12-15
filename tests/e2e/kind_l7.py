@@ -47,6 +47,10 @@ transcript:
       the same address gets nothing (QUIC has no reset: dropped), a pod
       on one node reaches the server pod on the other by name, and a
       plain pod is not held;
+  L17. on every node f-l7 sent those flows' held bytes as frames into
+      the pods' veths (the link path, behind the link guard), never by
+      the raw socket for a flow with a record, the guard refused none,
+      and the pods' programs let them by;
   L11. f-l7 under the runtime's default seccomp profile (RuntimeDefault),
       which refuses bpf(2): its container runs and is NOT Ready (so the
       rollout stops at the first node), its log says why, and `kubectl f
@@ -468,6 +472,28 @@ def fd_l7(run, pod):
     return {}
 
 
+def link_path(run):
+  """(ok, detail) of L17: on every node fd handed f-l7 its packet socket
+  behind the link guard, f-l7 sent held bytes by it (`link.sent`) and
+  never fell back to the raw socket for a flow with a record
+  (`link.fallback`), the guard refused nothing (`link_refused`), and the
+  pods' program let f-l7's frames by (`sealed`)."""
+  seen = {}
+  ok = True
+  for node, p in f_pods(run).items():
+    j = fd_l7(run, p["metadata"]["name"])
+    link = j.get("link") or {}
+    dp = j.get("datapath") or {}
+    got = {"handed": (j.get("handoff") or {}).get("link"),
+           "sent": link.get("sent", 0), "fallback": link.get("fallback"),
+           "refused": dp.get("link_refused"), "let_by": dp.get("sealed", 0)}
+    seen[node] = got
+    ok &= (got["handed"] is True and got["sent"] > 0
+           and got["fallback"] == 0 and got["refused"] == 0
+           and got["let_by"] > 0)
+  return ok, f"per node {seen}"
+
+
 def agent_json(run, pod, what):
   """`f-agent drops|flows --json` on an f pod: the records."""
   out = run.k("exec", "-n", "kube-system", pod, "-c", "agent", "--",
@@ -570,6 +596,9 @@ def scenario(run, results, docker, web, nodes, has6):
     ]
   judge(results, "L15. QUIC Initials by name: allowed sent on, another "
         "name dropped, across the nodes; an unselected pod not held", cases)
+  results["L17. f-l7 sent the held bytes as frames into the pods' veths "
+          "(the link path), none refused by the link guard, both nodes"] = (
+    link_path(run))
   w2 = web["l7-web2"]
   cases = [(f"{a} -> web2 IPv{f}", hello(run, a, w2[0 if f == 4 else 1],
                                          f, "www.allowed.test"),

@@ -14,13 +14,15 @@ its UDP entry. A frame of a flow the kernel forwards (a record flagged
 link bit off its mark) where fwd wrote the port, sealed where it runs
 generic XDP, and refused elsewhere (root: CAP_BPF; skipped without).
 """
+import socket
 import struct
 
 import pytest
 
 from fwl import bpf_runner, emitter, l7_abi, l7_bench, l7_guard, l7park
 from tests.unit.test_l7_companion import REDIRECT, with_park
-from tests.unit.test_l7_tc import _pods
+from fwl import analyzer, parser
+from tests.unit.test_l7_tc import NODE, _emit, _pods
 
 _SKIP_NO_BPF = pytest.mark.skipif(
   not bpf_runner._can_load_bpf(), reason="needs CAP_BPF to run BPF")
@@ -52,10 +54,22 @@ class TestTheBundle:
       "source": l7_guard.SOURCE, "object": l7_guard.OBJECT,
       "program": l7_guard.PROGRAM}
 
-  def test_an_endpoints_zones_park_brings_none(self):
+  def test_an_endpoints_zone_that_checks_no_source_brings_none(self):
     prog = _pods()
     assert l7_guard.SOURCE not in emitter.emit_bundle(prog)
     assert "link_guard" not in l7park.manifest(prog)
+
+  def test_one_that_checks_sources_brings_it_with_the_address_maps(self):
+    """A node's pods (fwl's default): the guard reads the address maps
+    the source check reads, to admit a pod's veth."""
+    prog = analyzer.analyze(parser.parse(NODE))
+    src = emitter.emit_bundle(prog)[l7_guard.SOURCE]
+    assert "#define FWL_L7_GUARD_EP 1" in src
+    assert emitter._maybe_pin(emitter._EP_ADDR_DECL, True) in src
+    assert "link_guard" in l7park.manifest(prog)
+    # A gateway's has neither.
+    gw = emitter.emit_bundle(with_park(REDIRECT, "lan", 0))[l7_guard.SOURCE]
+    assert "FWL_L7_GUARD_EP 1" not in gw and "fwl_ep_addr4 SEC" not in gw
 
   def test_the_abi(self):
     assert l7_abi.REFUSAL_SIZE == 72
@@ -274,6 +288,84 @@ class TestIntoThePort:
     guard.native(LO)
     _hold(guard)
     assert _run_mark(guard, _seg()) == (NEXT, MARK | LINK)
+
+
+@pytest.fixture
+def veth_guard():
+  """The guard beside a node's pods @tc_ingress, on the address maps
+  its source check reads."""
+  zone = _emit(analyzer.analyze(parser.parse(NODE)), "pods", "tc_ingress")
+  with l7_bench.L7Bench(zone) as b:
+    b.guard_fd = b.load_onto(
+      emitter.emit_l7_guard(pinned=False, endpoints=True), l7_guard.PROGRAM)
+    for slot, value in ((l7_abi.CFG_MARK, MARK),
+                        (l7_abi.CFG_LINK_MARK, LINK)):
+      b.map_put(l7_abi.CFG_MAP, struct.pack("<I", slot),
+                struct.pack("<Q", value))
+    yield b
+
+
+def _pod(b, addr, ifindex=LO):
+  """`addr` a pod's, behind the veth `ifindex`, as fwd writes it."""
+  value = struct.pack("<III6s6s", ifindex, 1234, 0, SMAC, DMAC)
+  if ":" in addr:
+    b.map_put("fwl_ep_addr6", socket.inet_pton(socket.AF_INET6, addr),
+              value)
+  else:
+    b.map_put("fwl_ep_addr4", socket.inet_aton(addr), value)
+
+
+@_SKIP_NO_BPF
+class TestIntoAPodsVeth:
+  """An endpoints zone's flow: f-l7's frame is the pod's, on the pod's
+  veth, and enters it, where the address map puts the pod."""
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_the_pods_own_veth_takes_it_without_the_link_bit(
+      self, veth_guard, c, s):
+    _pod(veth_guard, c)
+    _hold(veth_guard, c, s, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run_mark(veth_guard, _seg(c, s)) == (INTO, MARK)
+    _hold(veth_guard, c, s, state=l7_abi.L7_ALLOW,
+          ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run_mark(veth_guard, _seg(c, s)) == (INTO, MARK)
+    # A held QUIC flow's datagram, by its UDP entry.
+    _hold(veth_guard, c, s, ifindex=LO | l7_abi.HOP_INGRESS, proto=UDP)
+    assert _run_mark(veth_guard, _dg(c, s)) == (INTO, MARK)
+    assert _refused(veth_guard) == 0
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_not_where_the_source_is_no_pod_behind_it(self, veth_guard, c, s):
+    _hold(veth_guard, c, s, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(veth_guard, _seg(c, s)) == SHOT
+    assert _last(veth_guard).reason == "no_inject"
+    # The pod is behind another veth.
+    _pod(veth_guard, c, ifindex=7)
+    assert _run(veth_guard, _seg(c, s)) == SHOT
+    assert _last(veth_guard).reason == "no_inject"
+    assert _refused(veth_guard) == 2
+
+  def test_the_strict_checks_stand(self, veth_guard):
+    """The record's port and MACs, a held flow, as anywhere."""
+    _pod(veth_guard, C4)
+    _hold(veth_guard, ifindex=7 | l7_abi.HOP_INGRESS)
+    assert _run(veth_guard, _seg()) == SHOT
+    assert _last(veth_guard).reason == "no_link"
+    _hold(veth_guard, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(veth_guard, DMAC + b"\x02\xde\xad\xbe\xef\x01" +
+                _seg()[12:]) == SHOT
+    assert _last(veth_guard).reason == "other_macs"
+    _hold(veth_guard, state=l7_abi.L7_NONE, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(veth_guard, _seg()) == SHOT
+    assert _last(veth_guard).reason == "not_held"
+    _hold(veth_guard, state=l7_abi.L7_DENY, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(veth_guard, _seg(flags="PA")) == SHOT
+    assert _run(veth_guard, _seg(flags="R")) == INTO
+
+  def test_a_zone_port_is_still_admitted_by_its_mode(self, veth_guard):
+    veth_guard.native(LO)
+    _hold(veth_guard, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run_mark(veth_guard, _seg()) == (INTO, MARK)
 
 
 @_SKIP_NO_BPF

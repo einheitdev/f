@@ -13576,6 +13576,9 @@ def _emit_zone_source(
   # The Layer 7 park: its maps, its helpers (after every map they
   # read), the check before the rules and the park among them.
   l7_pre = ""
+  # An endpoints zone's park that records the way in of its flows, for
+  # f-l7's packet socket (`l7park.tc_records_links`).
+  l7_link = target.is_tc and l7park.tc_records_links(zp, endpoints or [])
   if l7_active or l7_egress_reply:
     maps_block += _maybe_pin(l7park.shared_decls(target.is_tc),
                              pinned_shared)
@@ -13585,7 +13588,7 @@ def _emit_zone_source(
     if park is not None and not target.is_tc:
       route_helpers = l7park.note_redirects(route_helpers)
     route_helpers = (l7park.early(target.is_tc, l7_udp) + "\n"
-                     + route_helpers + l7park.late(target.is_tc))
+                     + route_helpers + l7park.late(target.is_tc, l7_link))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
                             counters=names.counters())
             if park is not None else None)
@@ -13717,7 +13720,8 @@ int fwl_prog(struct xdp_md *ctx) {{
   if park is not None:
     # Last: a Fast Open SYN the rules forwarded goes up to the tc
     # companion, after the counter and a reject have seen it.
-    program_text = l7park.wrap(program_text, sealed=not target.is_tc)
+    program_text = l7park.wrap(program_text, sealed=not target.is_tc,
+                               injected=l7_link)
   pt_helpers = pt.helpers_for(
     nat_helpers + route_helpers + helper_defs + program_text)
   src = f"""{_HEADER}{tc_decl}
@@ -14212,7 +14216,8 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   # only where some zone's XDP program records the links held flows
   # leave by (l7_guard.py).
   if l7park.records_links(program):
-    files[l7_guard.SOURCE] = emit_l7_guard()
+    files[l7_guard.SOURCE] = emit_l7_guard(
+      endpoints=l7park.tc_links(program))
   # `proxy to`: the namespace's sk_lookup program, which gives a
   # terminated flow's SYN to f-l7's listener (l7_lookup.py).
   if terminating:
@@ -14614,11 +14619,13 @@ def emit_l7_companion(zone: str, pinned: bool = True) -> str:
   return src
 
 
-def emit_l7_guard(pinned: bool = True) -> str:
+def emit_l7_guard(pinned: bool = True, endpoints: bool = False) -> str:
   """The link guard (`l7_guard.py`): the conntrack maps, the park's
   heartbeat, tally, link records and native ports, each the zone objects' own
   declaration, pinned (but where `pinned` is False, for the tests), and
-  the last refusal."""
+  the last refusal. `endpoints`: some endpoints zone's park records
+  links (`l7park.tc_links`), and the guard reads the endpoint address
+  maps to admit a pod's veth."""
   pin = functools.partial(_maybe_pin, pinned=pinned)
   src = (
     f"{_HEADER}\n"
@@ -14626,7 +14633,7 @@ def emit_l7_guard(pinned: bool = True) -> str:
     f"{l7_abi.C_STRUCTS}\n"
     f"{pin(_CONNTRACK_DECL)}\n"
     f"{pin(_CONNTRACK6_DECL)}\n"
-    f"{l7_guard.decls(pin)}\n"
+    f"{l7_guard.decls(pin, _EP_ADDR_DECL if endpoints else '')}\n"
     f"{l7_guard.PROGRAM_C}\n"
     f'char _license[] SEC("license") = "GPL";\n'
   )

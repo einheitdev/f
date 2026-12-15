@@ -32,8 +32,15 @@ import pytest
 from fwl import bpf_runner, emitter, l7_abi, l7_bench, l7park
 from fwl.interpreter import XdpAction
 from tests.unit.test_l7_companion import FLOOD, REDIRECT, ROUTED, with_park
-from tests.unit.test_l7_tc import _pods
+from tests.unit.test_l7_tc import NODE, _analyze, _pods
 
+
+def _node():
+  """A node whose pods' zone checks sources (fwl's default)."""
+  return _analyze(NODE)
+
+_SKIP_NO_BPF = pytest.mark.skipif(
+  not bpf_runner._can_load_bpf(), reason="needs CAP_BPF to run BPF")
 _SKIP_NO_NETNS = pytest.mark.skipif(
   not (bpf_runner._can_load_bpf() and bpf_runner.can_build_netns()),
   reason="needs CAP_BPF, CAP_SYS_ADMIN and CAP_NET_ADMIN")
@@ -115,7 +122,7 @@ class TestWhereItIsWritten:
     # A pending flow's ACK, and a guarded flow's segments past the
     # guard or without data; not the SYN, which a spoofed flood sends
     # by the thousand.
-    assert park.count("fwl_l7_want_hop(&p);") == 3
+    assert park.count("fwl_l7_want_hop(ctx, &p);") == 3
     syn = park[park.index("// A SYN."):park.index("if (!v) {\n    // Evicted")]
     assert "fwl_l7_want_hop" not in syn
     pend = park[park.index("if (!p.paylen) {\n    fwl_l7_want_hop"):]
@@ -150,7 +157,7 @@ class TestWhereItIsWritten:
     note = src[src.index("static __always_inline void fwl_l7_note("):]
     assert "if (!s || !(s->tfo || s->hop)) return;" in note
 
-  def test_an_endpoints_zones_park_records_nothing(self):
+  def test_an_endpoints_zone_that_checks_no_source_records_nothing(self):
     files = emitter.emit_bundle(_pods())
     src = next(v for k, v in files.items()
                if k.endswith(".bpf.c") and "fwl_l7_park(" in v
@@ -162,6 +169,49 @@ class TestWhereItIsWritten:
     want = src[src.index("static __always_inline void fwl_l7_want_hop("):]
     want = want[:want.index("\n}\n")]
     assert "bpf_map" not in want
+    assert "fwl_l7_injected" not in src
+    assert not l7park.records_links(_pods())
+
+  def test_an_endpoints_zone_that_checks_sources_records_the_way_in(self):
+    """The pod's veth, flagged, with the MACs the segment arrived with,
+    where the address map puts the source behind that veth; written at
+    once, whatever the rules then do. The entry lets f-l7's frame by on
+    its mark. No map more than the source check's: the native ports
+    are still not declared."""
+    prog = _node()
+    assert l7park.records_links(prog) and l7park.tc_links(prog)
+    src = emitter.emit_bundle(prog)["pods.tc_ingress.bpf.c"]
+    assert "fwl_l7_hop_of" not in src
+    assert f"{l7_abi.INJECT_MAP} SEC" not in src
+    want = src[src.index("static __always_inline void fwl_l7_want_hop("):]
+    want = want[:want.index("\n}\n")]
+    assert "bpf_map_lookup_elem(&fwl_ep_addr4, &p->saddr[0])" in want
+    assert "bpf_map_lookup_elem(&fwl_ep_addr6, p->saddr)" in want
+    assert "ep->ifindex != in" in want
+    assert "bpf_skb_load_bytes(ctx, 0, s->hop_val.dmac, 12)" in want
+    assert "s->hop_val.ifindex = in | FWL_L7_HOP_INGRESS;" in want
+    assert "bpf_map_update_elem(&fwl_l7_hop" in want
+    assert "bpf_map_delete_elem(&fwl_l7_hop" in want
+    assert ("  if (fwl_l7_injected(ctx)) return TC_ACT_OK;\n"
+            "  return fwl_l7_after(ctx, fwl_prog_l7(ctx));") in src
+    inj = src[src.index("static __always_inline int fwl_l7_injected("):]
+    inj = inj[:inj.index("\n}\n")]
+    assert "if (!mark) return 0;" in inj
+    assert "FWL_L7_CFG_MARK" in inj and "FWL_L7_ST_SEALED" in inj
+
+  def test_an_endpoints_zones_held_datagram_records_it_too(self):
+    """A QUIC flow has no handshake: its held datagram's copy records
+    the way in, pending or guarded."""
+    udp = l7park.TC_HELPERS_LINK[
+      l7park.TC_HELPERS_LINK.index(
+        "static __always_inline int fwl_l7_park_udp("):]
+    udp = udp[:udp.index("\n}\n")]
+    assert udp.count("fwl_l7_want_hop(ctx, p);\n") == 2
+    for copy in udp.split("fwl_l7_copy(")[1:]:
+      assert "FWL_L7_KIND" in copy
+    before = udp.split("fwl_l7_copy(")
+    for part in before[:-1]:
+      assert part.rstrip().endswith("fwl_l7_want_hop(ctx, p);")
 
 
 # --- The BPF, in a namespace of its own ---------------------------------
@@ -395,6 +445,86 @@ class TestRecorded:
     assert _in_netns(run) == (XdpAction.REDIRECT, None)
 
 
+# --- An endpoints zone: the pod's veth, the way in -------------------------
+
+# BPF_PROG_TEST_RUN runs a tc program on loopback: the device the pods'
+# @tc_ingress runs on, for the source check and the record alike.
+VETH = 1
+PODC4, PODC6 = "10.244.0.10", "fd00:244::10"
+L7_MARK = 0x2000
+
+
+def _veth_bench():
+  """The node's pods @tc_ingress (its zone checks sources), the pod's
+  addresses behind the veth, f-l7's mark written, f-l7 alive."""
+  from tests.unit.test_l7_tc import _emit  # noqa: PLC0415
+  b = l7_bench.L7Bench(_emit(_node(), "pods", "tc_ingress"))
+  value = struct.pack("<III6s6s", VETH, 1234, 0, b"\x02" * 6, b"\x04" * 6)
+  b.map_put("fwl_ep_addr4", socket.inet_aton(PODC4), value)
+  b.map_put("fwl_ep_addr6", socket.inet_pton(socket.AF_INET6, PODC6), value)
+  b.map_put(l7_abi.CFG_MAP, struct.pack("<I", l7_abi.CFG_MARK),
+            struct.pack("<Q", L7_MARK))
+  b.heartbeat(l7_bench.now_ns())
+  return b
+
+
+@_SKIP_NO_BPF
+class TestRecordedAtAVeth:
+  @pytest.mark.parametrize("client,server", [(PODC4, S4), (PODC6, S6)])
+  def test_the_ack_records_the_veth_flagged_with_its_macs(self, client,
+                                                          server):
+    """What f-l7's frame is to look like: the pod's own segment entering
+    the pod's veth. The SYN records nothing."""
+    with _veth_bench() as b:
+      b.run_skb(l7_bench.frame(client, server, 40000, 443, seq=1,
+                               flags="S"))
+      after_syn = _hop(b, client, server, 40000)
+      ack = l7_bench.frame(client, server, 40000, 443, seq=2, ack=9,
+                           flags="A")
+      act, _, _ = b.run_skb(ack)
+      hop = _hop(b, client, server, 40000)
+    assert after_syn is None and act == XdpAction.PASS
+    assert hop == (VETH | l7_abi.HOP_INGRESS, ack[:6].hex(":"),
+                   ack[6:12].hex(":"))
+
+  def test_a_held_copy_leaves_the_record(self):
+    with _veth_bench() as b:
+      b.run_skb(l7_bench.frame(PODC4, S4, 40000, 443, seq=1, flags="S"))
+      b.run_skb(l7_bench.frame(PODC4, S4, 40000, 443, seq=2, ack=9,
+                               flags="A"))
+      first = _hop(b, PODC4, S4, 40000)
+      act, _, _ = b.run_skb(l7_bench.frame(PODC4, S4, 40000, 443, seq=2,
+                                           ack=9, flags="PA",
+                                           payload=HELLO))
+      after = _hop(b, PODC4, S4, 40000)
+    assert first is not None
+    assert act == XdpAction.DROP and after == first
+
+  @pytest.mark.parametrize("client,server", [(PODC4, S4), (PODC6, S6)])
+  def test_f_l7s_frame_is_let_by_untouched(self, client, server):
+    """The same held bytes, as the guard turns f-l7's frame into the
+    veth's ingress: with f-l7's mark it goes to the node's stack as it
+    is (counted `sealed`), no copy, no state changed; without it, it is
+    the pod's and held. Another mark is not f-l7's."""
+    with _veth_bench() as b:
+      b.run_skb(l7_bench.frame(client, server, 40000, 443, seq=1,
+                               flags="S"))
+      data = l7_bench.frame(client, server, 40000, 443, seq=2, ack=9,
+                            flags="PA", payload=HELLO)
+      before = b.ct(client, server, 40000, 443)
+      stats0 = b.stats()
+      act, out, mark = b.run_skb(data, mark=L7_MARK)
+      events = b.events()
+      after = b.ct(client, server, 40000, 443)
+      sealed = b.stats()["sealed"] - stats0["sealed"]
+      other, _, _ = b.run_skb(data, mark=0x4000)
+      held, _, _ = b.run_skb(data)
+    assert (act, out, mark) == (XdpAction.PASS, data, L7_MARK)
+    assert events == [] and sealed == 1
+    assert after == before
+    assert other == XdpAction.DROP and held == XdpAction.DROP
+
+
 # --- QUIC: a held datagram's link -----------------------------------------
 
 # A QUIC v1 Initial's first bytes (long header, type 0): a datagram the
@@ -433,7 +563,7 @@ class TestQuicText:
     assert "fwl_l7_copy(" not in udp
     hold = src[src.index("static __always_inline int fwl_l7_hold("):]
     hold = hold[:hold.index("\n}\n")]
-    assert "fwl_l7_want_hop(p);" in hold and "s->held = len;" in hold
+    assert "fwl_l7_want_hop(ctx, p);" in hold and "s->held = len;" in hold
     assert "bpf_ringbuf_output" not in hold
     after = src[src.index("static __always_inline int fwl_l7_after("):]
     after = after[:after.index("\n}\n")]

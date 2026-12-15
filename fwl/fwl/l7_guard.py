@@ -37,6 +37,17 @@ trailer is, which IP never reads), and the zone's program lets a frame
 ending in the seal by, the seal cut off (`l7park.SEALED_HELPER`). No
 seal written: refused (`no_inject`) too.
 
+An endpoints zone's park (a Kubernetes node's pods) records the way in
+the same way, the pod's veth flagged `HOP_INGRESS`
+(`l7park.tc_records_links`). There the port is admitted not by
+`l7_abi.INJECT_MAP` but by the address maps the zone's source check
+reads (`fwl_ep_addr4`, `fwl_ep_addr6`, which fwd writes when it attaches
+a pod): the frame's source must be the pod behind that very veth, as
+the source check would have it. The zone's program lets the frame by
+before everything, by `l7.mark` (`l7park.INJECTED_HELPER`), which no
+frame from a pod can carry: a veth clears the mark of what crosses
+from the pod's namespace. No seal is needed.
+
 Anything else is dropped, counted in the park's tally (`link_refused`)
 and kept as the last refusal (`fwl_l7_refusal`), which fwd logs and
 records as a drop event.
@@ -212,6 +223,24 @@ static __always_inline int fwl_l7_term_pin(struct __sk_buff *skb) {
   return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TERMINATED);
 }
 
+#ifdef FWL_L7_GUARD_EP
+// Whether `port` is the veth of the pod the frame is from, by the
+// address maps an endpoints zone's source check reads.
+static __always_inline int fwl_l7_ep_port(const struct fwl_l7_seen *s,
+                                          __u32 port) {
+  struct fwl_ep_addr *ep;
+  if (s->family == 4) {
+    __be32 k4 = s->t.saddr[0];
+    ep = bpf_map_lookup_elem(&fwl_ep_addr4, &k4);
+  } else {
+    struct fwl_ep_key6 k6;
+    __builtin_memcpy(k6.addr, s->t.saddr, 16);
+    ep = bpf_map_lookup_elem(&fwl_ep_addr6, &k6);
+  }
+  return ep && ep->ifindex == port;
+}
+#endif
+
 // tcx (Linux 6.6), where fwd attaches it before every other program.
 SEC("tcx/egress")
 int fwl_l7_link_guard(struct __sk_buff *skb) {
@@ -320,6 +349,16 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   // program lets it pass as it does a raw socket's packet.
   __u32 port = skb->ifindex;
   __u8 *mode = bpf_map_lookup_elem(&fwl_l7_inject, &port);
+#ifdef FWL_L7_GUARD_EP
+  // A pod's veth: the frame's source is the pod behind it. Its zone's
+  // program lets it by on the mark it keeps (`fwl_l7_injected`).
+  if (!mode) {
+    if (!fwl_l7_ep_port(&s, port))
+      return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
+    skb->mark &= ~(__u32)*link;
+    return bpf_redirect(port, BPF_F_INGRESS);
+  }
+#endif
   if (!mode) return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
   if (*mode == FWL_L7_INJECT_GENERIC) {
     __u32 z = 0;
@@ -342,12 +381,17 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
 """
 
 
-def decls(pin) -> str:
+def decls(pin, ep_addr: str = "") -> str:
   """The maps, each as the zone objects declare it (`pin` is the
-  emitter's `_maybe_pin`)."""
-  return "\n".join([
+  emitter's `_maybe_pin`). `ep_addr`: the endpoint address maps'
+  declaration, for a bundle whose endpoints zones record links
+  (`l7park.tc_links`), which turns on the veth check."""
+  blocks = [
     pin(l7park.CFG_DECL), pin(l7park.STATS_DECL), pin(l7park.HOP_DECL),
-    pin(l7park.INJECT_DECL), pin(l7park.SEAL_DECL), pin(REFUSAL_DECL)])
+    pin(l7park.INJECT_DECL), pin(l7park.SEAL_DECL), pin(REFUSAL_DECL)]
+  if ep_addr:
+    blocks = ["#define FWL_L7_GUARD_EP 1\n", pin(ep_addr)] + blocks
+  return "\n".join(blocks)
 
 
 def manifest() -> dict:

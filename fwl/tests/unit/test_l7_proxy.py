@@ -628,13 +628,15 @@ class TestOnwardManifest:
       "proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.b\"\n"
       "allow\n"))
     assert m["terminate"]["onward"] == {"masquerade": ["cl"],
-                                        "masquerade6": ["cl6"]}
+                                        "masquerade6": ["cl6"],
+                                        "zones": ["up"], "zones6": ["up"]}
 
   def test_none_where_nothing_masquerades(self):
     m = l7park.manifest(_analyze(
       UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
       "proxy to squid if pkt.dst_port == 443\nallow\n"))
-    assert m["terminate"]["onward"] == {"masquerade": [], "masquerade6": []}
+    assert m["terminate"]["onward"] == {"masquerade": [], "masquerade6": [],
+                                        "zones": [], "zones6": []}
 
   def test_a_gateway_has_none(self):
     m = l7park.manifest(_analyze(
