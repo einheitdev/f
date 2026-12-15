@@ -13726,10 +13726,12 @@ def _l7_prewrite(zp, park, rules_text, hold, term, counter_slots,
                  zone_name, names):
   """`proxy to` below a source rewrite (`ast.L7Park.prewrite`): the
   rules' text with the terminate step before the block's first
-  rewrite, and each rewrite from there to the park noting the source
-  it would give a terminated flow instead of rewriting it
-  (`l7park.noted_rewrite`); and whether a `masquerade` is among them
-  (which reads the zone's address, `l7park.MASQ_SOURCE_HELPER`)."""
+  rewrite (keeping the datapath tail's pick for a terminated SYN, as
+  the park's terminate step does), and each rewrite from there to the
+  park noting the source it would give a terminated flow instead of
+  rewriting it (`l7park.noted_rewrite`); and whether a `masquerade` is
+  among them (which reads the zone's address,
+  `l7park.MASQ_SOURCE_HELPER`)."""
   out = list(rules_text)
   masq = False
   for i in range(park.prewrite, park.position):
@@ -13746,7 +13748,8 @@ def _l7_prewrite(zp, park, rules_text, hold, term, counter_slots,
             if r.condition is not None else None)
     out[i] = l7park.noted_rewrite(out[i], cond, source)
   out[park.prewrite] = l7park.term_wire_call(
-    hold, term, log_abi.zone_id(zone_name), park.fail_open
+    hold, term, log_abi.zone_id(zone_name), park.fail_open,
+    tail=_l7_tail_pick(zp, park, counter_slots, zone_name, names)
   ) + out[park.prewrite]
   return out, masq
 

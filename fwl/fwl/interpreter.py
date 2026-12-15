@@ -2979,7 +2979,7 @@ def _l7_term_wire(program, packet: dict[str, Any], ctx: "_Ctx",
     ctx.ct.l7_value(key), _l7_segment(packet), _L7_NOW, env.heartbeat(),
     program.l7_park.fail_open,
     zone_id=log_abi.zone_id(program.hook.interface),
-    local=_l7_to_box(key, env))
+    local=_l7_to_box(key, env), tail=l7_tail_pick(program, packet, ctx))
   if done is None:
     return None
   out, new = done

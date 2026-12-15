@@ -547,6 +547,74 @@ class TestVacuityBelowARewrite:
     assert _status(r, "bpf") == "fail"
 
 
+class TestTailPickBelowARewrite:
+  """`proxy to` below a masquerade beside the datapath tail: the
+  terminate step at the masquerade keeps the tail's pick, as the park's
+  does, and defects that drop it must turn the case red."""
+
+  CASE = "seq_proxy_below_a_masquerade_keeps_the_tail_pick.pkt"
+  POLICY = UPSTREAMS + """\
+zone lan = [lan0]
+zone wan = [wan0]
+@xdp(lan)
+masquerade if pkt.src_ip in [10.0.0.0/24]
+proxy to squid if pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
+drop if pkt.dst_ip in geoip(RU)
+redirect to wan
+@xdp(wan)
+drop
+"""
+
+  @staticmethod
+  def _call(src: str) -> str:
+    call = src[src.index("fwl_l7_tw = fwl_l7_term_wire("):]
+    return call[:call.index(";")]
+
+  def test_the_case_passes_as_it_is(self):
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "pass"
+
+  def test_the_emitted_step_is_given_the_pick(self):
+    src = emitter.emit_bundle(_analyze(self.POLICY))["lan.bpf.c"]
+    # The tail's drop (entry 2) where the GeoIP range holds, else its
+    # redirect (3), as the park computes it.
+    assert self._call(src).endswith("? 2u : 3u)")
+    assert "v->l7_copies = (__u8)tail;" in src
+
+  def test_without_a_tail_the_step_is_given_none(self):
+    src = emitter.emit_bundle(_analyze(self.POLICY.replace(
+      "drop if pkt.dst_ip in geoip(RU)\n", "")))["lan.bpf.c"]
+    assert self._call(src).endswith(", 0u)")
+
+  def test_the_model_keeps_it(self):
+    out, e = l7_model.terminate_wire(
+      None, _seg(l7_model.SYN, 999), 10_000_000_000,
+      10_000_000_000 - 1000, False, zone_id=1, tail=3)
+    assert out.stat == "terminate" and e.l7_copies == 3
+
+  def test_a_model_that_keeps_no_pick_fails(self, monkeypatch):
+    real = l7_model.terminate_wire
+
+    def blind(*a, **k):
+      k["tail"] = 0
+      return real(*a, **k)
+    monkeypatch.setattr(l7_model, "terminate_wire", blind)
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "fail"
+
+  def test_a_step_given_no_pick_fails_in_bpf(self, monkeypatch):
+    real = l7park.term_wire_call
+
+    def blind(*a, **k):
+      k["tail"] = None
+      return real(*a, **k)
+    monkeypatch.setattr(l7park, "term_wire_call", blind)
+    r = runner.run_case(_case(self.CASE), bpf=True)
+    if _status(r, "bpf") == "skip":
+      pytest.skip("the BPF oracle needs root")
+    assert _status(r, "bpf") == "fail"
+
+
 class TestOnwardManifest:
   """What fwd's broker reads before it connects an endpoints zone's
   connection onward from the node (`l7park.onward_manifest`)."""

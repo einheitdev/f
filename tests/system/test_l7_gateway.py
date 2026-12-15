@@ -155,7 +155,10 @@ Scenarios, each with its control (`--only` picks):
             masquerade's address with its reply key held in fwd's NAT
             table; a port nothing terminates is masqueraded as before;
             IPv6 in the same block leaves from the client's address;
-            200 connections, none lost.
+            200 connections, none lost. With a datapath tail after
+            the last rule by name (a table rules write), a name HAProxy
+            does not take is decided by the tail's pick, kept at the
+            masquerade: onward, then reset once the tail drops it.
   proxies   Envoy (the official image's root file system,
             `--envoy-rootfs`) and Squid (Debian's, `--squid-rootfs`) in
             the DMZ, by name on one port: each reads the client's
@@ -545,6 +548,32 @@ drop
 """
 # Its drop rule's index in the lan block.
 PROXY_MASQ_DROP_RULE = 2
+# The same below the masquerade, with a datapath tail after the last
+# rule by name: a table only rules write (no file f-l7 could read), of
+# the destinations a client touched port 2323 on. A connection on a
+# terminated port that HAProxy does not take is decided by the tail's
+# pick, which the terminate step at the masquerade keeps for f-l7
+# (FWL_V04_SPEC.md § Handing a connection to a proxy, "The datapath
+# tail's pick is kept").
+PROXY_MASQ_TAIL_POLICY = f"""\
+upstream tls {{ address = {DMZ_SERVER} port = {HAPROXY_TLS} }}
+table trapped {{ kind = ipv4 max = 1024 ttl = 3600 }}
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if pkt.dst_ip == 10.0.0.1
+remember pkt.dst_ip in trapped if pkt.proto == tcp and pkt.dst_port == 2323
+masquerade if pkt.src_ip in [10.0.0.0/24]
+proxy to tls if pkt.dst_port == 443 and tls.sni ends_with ".proxied.example"
+drop if pkt.dst_ip in trapped
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.2.0/24]
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
 HAPROXY_CFG = f"""\
 global
   log stdout format raw local0
@@ -3972,6 +4001,39 @@ def proxymasq_checks(b, log):
         c1.get("term_proxied", 0) > c0.get("term_proxied", 0),
         {k: c1.get(k) for k in ("term_onward", "term_proxied",
                                 "term_connect_failed")})
+  proxymasq_tail_checks(b, log)
+
+
+def proxymasq_tail_checks(b, log):
+  """Below the masquerade with a datapath tail: a terminated connection
+  the proxy does not take is decided by the tail's pick, kept by the
+  terminate step at the masquerade (it kept none, and f-l7 reset every
+  such connection)."""
+  if not use_policy(b, PROXY_MASQ_TAIL_POLICY, "proxymasq_tail"):
+    return
+  rc, body, _ = b.curl("https://a.proxied.example/", "a.proxied.example",
+                       443)
+  tls = haproxy_lines(log, "tls")
+  check("tail: a proxied name still goes through HAProxy",
+        rc == 0 and "sni=a.proxied.example" in body and tls and
+        tls[-1].get("authority") == "a.proxied.example",
+        f"curl {rc} {body!r} {tls[-1:]}")
+  rc, body, took = b.curl("https://www.good.example/", "www.good.example",
+                          443)
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("tail: another name the tail forwards is connected onward, from "
+        "the masquerade's address", rc == 0 and recs and
+        recs[-1].get("peer") == WAN1,
+        f"curl {rc} in {took:.3f}s {body!r} {recs[-1:]}")
+  # Touch port 2323 of the server: the tail now drops its address.
+  b.client.run(f"curl -s --max-time 1 http://{SERVER4}:2323/")
+  n = len([x for x in b.server_records()
+           if x.get("sni") == "www.good.example"])
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443)
+  seen = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("tail: once the address is in the table the tail's drop decides, "
+        "reset at once", rc == 35 and took < 1.0 and len(seen) == n,
+        f"curl {rc} in {took:.3f}s, {len(seen) - n} reached the server")
 
 
 SCENARIOS = {
