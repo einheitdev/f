@@ -81,7 +81,10 @@ Scenarios, each with its control (`--only` picks):
             reflection), decided by name; and the DMZ reaches its own
             segment's forward by the public address (a destination and
             a source NAT on one connection, the reply undone through
-            both), decided by name; both mappings listed by fwd.
+            both), decided by name; both mappings listed by fwd; and
+            the hairpin as `set forward ... hairpin` writes it (a
+            redirect for the server's answer to the box, not the
+            subnet), with its control (without that rule, no answer).
   ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
             hop limit one less on every segment), decided by name.
   kernelfwd the kernel forwards (`allow`), netfilter masquerades out of
@@ -123,7 +126,9 @@ Scenarios, each with its control (`--only` picks):
             blocked name to through the box, IPv4 and IPv6, an ECH outer
             name too; client B, which did not, not; a forwarded answer
             (B asking the server itself) learns nothing; the answer's
-            TTL; `table list`. Skipped without /usr/sbin/dnsmasq.
+            TTL; `table list`; `show verdict`'s interpreter given fd's
+            listing as `state.dns` (A's ECH connection dropped by its
+            DNS, B's not). Skipped without /usr/sbin/dnsmasq.
   proxy     `proxy to` (LAYER7_REDESIGN.md § 12), with a real HAProxy
             (Debian's, from a container's root file system, run in the
             DMZ's namespace; `--haproxy-rootfs`): a port handed whole
