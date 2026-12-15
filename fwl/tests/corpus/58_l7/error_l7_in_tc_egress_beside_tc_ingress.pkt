@@ -1,0 +1,14 @@
+name: "an L7 field in @tc_egress of a zone that holds at its @tc_ingress is refused"
+# A park at @tc_egress holds the box's own flows; one zone has one
+# ruleset for f-l7, so it holds at one hook.
+source_fw: |
+  endpoints pods
+  @tc_ingress(pods)
+  drop if pkt.dst_port == 443 and tls.sni == "b.example"
+  allow
+  @tc_egress(pods)
+  drop if pkt.dst_port == 443 and tls.sni == "a.example"
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

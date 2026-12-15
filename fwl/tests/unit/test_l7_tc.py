@@ -271,13 +271,18 @@ class TestTheBundle:
 
 
 class TestRefusals:
-  def test_a_park_on_a_tc_egress_block(self):
+  def test_a_park_on_a_tc_egress_block_holds_the_boxs_own(self):
+    # Only a packet with a socket is held, and what the park drops is
+    # consumed (a redirect to no interface), not shot.
     p = _pods()
     zp = next(z for z in p.programs if z.hook.kind == "tc_egress")
     park = next(z for z in p.programs if z.l7_park).l7_park
-    bad = dataclasses.replace(zp, l7_park=park)
-    with pytest.raises(Exception, match="@tc_ingress blocks only"):
-      emitter.emit(dataclasses.replace(p, programs=[bad]))
+    src = emitter.emit(dataclasses.replace(
+      p, programs=[dataclasses.replace(zp, l7_park=park)]))
+    assert "fwl_l7_own(ctx) && (" in src
+    assert "fwl_l7a == TC_ACT_SHOT ? fwl_l7_consume() : fwl_l7a" in src
+    assert "return bpf_redirect(0, 0);" in src
+    assert "FWL_L7_FLAG_LOCAL" in src
 
 
 class TestTheModel:

@@ -1,9 +1,0 @@
-name: "an L7 field in @tc_egress is refused"
-source_fw: |
-  endpoints pods
-  @tc_egress(pods)
-  drop if pkt.dst_port == 443 and tls.sni == "a.example"
-test_packet:
-  builder: tcp(syn=true)
-expected:
-  compiles: false

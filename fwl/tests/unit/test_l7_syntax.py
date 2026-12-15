@@ -214,12 +214,37 @@ class TestRefused:
                    '"a.internal"\nredirect to wan\n', zones=zones)
     assert "redirect to dmz, redirect to wan" in msg
 
-  def test_tc_egress(self):
+  def test_tc_egress_beside_a_park_at_tc_ingress(self):
     with pytest.raises(FwlException) as exc:
       analyzer.analyze(parser.parse(
-        "endpoints pods\n@tc_egress(pods)\n"
+        "endpoints pods\n@tc_ingress(pods)\n"
+        'drop if pkt.dst_port == 443 and tls.sni == "b.example"\nallow\n'
+        "@tc_egress(pods)\n"
         'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
-    assert "@tc_egress" in exc.value.error.message
+    assert "holds flows at its @tc_ingress too" in exc.value.error.message
+
+  @pytest.mark.parametrize("decl,why", [
+    ("endpoints t { tunnel = nodes }\n"
+     "table nodes { kind = cidr4 max = 4 value = ipv4 source = \"/n\" }\n",
+     "is a tunnel's"),
+  ])
+  def test_tc_egress_of_a_tunnel(self, decl, why):
+    zone = decl.split()[1]
+    with pytest.raises(FwlException) as exc:
+      analyzer.analyze(parser.parse(
+        decl + f"@tc_egress({zone})\n"
+        'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    assert why in exc.value.error.message
+
+  def test_tc_egress_holds_the_boxs_own(self):
+    # The park for the box's own sockets, the zone given its @tc_ingress
+    # for the server-facing check.
+    p = analyzer.analyze(parser.parse(
+      "endpoints uplink { source_check = off }\n@tc_egress(uplink)\n"
+      'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    hooks = {z.hook.kind: z for z in p.programs}
+    assert hooks["tc_egress"].l7_park is not None
+    assert hooks["tc_ingress"].l7_park is None
 
   def test_tc_ingress_of_an_endpoints_zone_holds(self):
     # Milestone 5: the park at the pods' @tc_ingress, and the zone
