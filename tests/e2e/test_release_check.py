@@ -19,9 +19,10 @@ def test_the_previous_release_is_the_latest_tag_before():
   with pytest.raises(ValueError):
     rc.previous_release(TAGS, "0.1.0")
 
-def _args(jobs=(), helm="", ref=""):
+def _args(jobs=(), helm="", ref="", proxy_image=""):
   return argparse.Namespace(
     kind="/t/kind", kubectl="/t/kubectl", helm=helm,
+    proxy_image=proxy_image,
     image="docker.io/library/f:rc",
     compiler_image="docker.io/library/f-compiler:rc", from_version="0.12.0",
     ref=ref, cache="/c", prefix="e2erel", work="/w", jobs=list(jobs))
@@ -115,3 +116,20 @@ def test_the_ingress_job_runs_kind_ingress_and_deletes_its_cluster():
   assert step[1].endswith("tests/e2e/kind_ingress.py")
   assert step[-1] == "--delete"
   assert "--set" not in step
+
+def test_the_proxy_jobs_run_kind_l7_proxy_only_with_a_proxy_image():
+  names = [j.name for j in rc.jobs(_args())]
+  assert not any(n.startswith("l7-proxy") for n in names)
+  with pytest.raises(ValueError):
+    rc.jobs(_args(jobs=["l7-proxy"]))
+  jobs = {j.name: j for j in rc.jobs(_args(proxy_image="haproxy:rc"))}
+  assert {"l7", "l7-proxy", "l7-proxy-tunwg"} <= set(jobs)
+  (native,) = jobs["l7-proxy"].steps
+  assert native[1].endswith("tests/e2e/kind_l7_proxy.py")
+  assert native[native.index("--proxy-image") + 1] == "haproxy:rc"
+  assert "docker.io/library/f:rc" in native
+  assert native[-1] == "--delete" and "--routing" not in native
+  (tunwg,) = jobs["l7-proxy-tunwg"].steps
+  assert tunwg[tunwg.index("--routing") + 1] == "tunnel"
+  assert tunwg[tunwg.index("--encryption") + 1] == "wireguard"
+  assert jobs["l7-proxy"].cleanup[-1] == "e2erel-l7-proxy"

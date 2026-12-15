@@ -1,0 +1,43 @@
+name: "proxy to by name beside the datapath tail: a terminated connection keeps the tail's pick for f-l7"
+# docs/FWL_V04_SPEC.md § The datapath tail (rule 10). What the agent
+# writes for a FirewallPolicy's `proxy to` by name beside an
+# FQDNPolicy's tls (agent/f_agent/translate.py, `_sni_lines`): a
+# connection the proxy does not take and no name admits is decided by
+# the rules after the last rule by name, which read an identity f-l7
+# cannot. A parked flow's copies carry the park's pick; a terminated
+# one has no copies, so the terminate step keeps the pick for its SYN
+# in the TERMINATE entry (`l7_copies`), where f-l7 reads it when it
+# accepts the connection.
+source_fw: |
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table ipc { kind = cidr4 value = ident max = 16 source = "/var/lib/f/tables/ipc.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  proxy to squid if pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
+  allow if pkt.dst_port == 443 and tls.sni == "www.good.example"
+  allow if ident(pkt.dst_ip, ipc) == 7
+  drop
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  ipc: ["203.0.113.0/24=7"]
+hook: tc_ingress
+sequence:
+  - name: "a SYN to an address the tail admits: TERMINATE, the tail's allow kept"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate, tail: 4 }
+  - name: "its hello goes up, the pick unchanged"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42000, sni="www.example.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate, tail: 4 }
+  - name: "a SYN to an address the tail does not admit: TERMINATE, the tail's drop kept"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate, tail: 5 }

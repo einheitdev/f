@@ -12,6 +12,7 @@ import textwrap
 import pytest
 
 from f_agent import firewall
+from f_agent import fqdn
 from f_agent import model
 from f_agent import translate
 
@@ -49,6 +50,29 @@ EGRESS_TESTS = [
      {"name": "its hello goes up",
       "builder": _hello("10.244.1.11", 41000, "www.example.com"),
       "expected": {"bpf_action": "allow", "l7": {"state": "terminate"}}}]},
+]
+
+# A `proxy to` by name: only names under .corp.example to the proxy,
+# the rest of 443 onward from the node; 10.0.0.0/8 exempted.
+BY_NAME = textwrap.dedent("""\
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  """) + (
+    "proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and "
+    "tls.sni ends_with \".corp.example\"\n")
+
+BY_NAME_TESTS = [
+  {"name": "443 is terminated, f-l7 decides the name", "hook": "tc_ingress",
+   "sequence": [
+     {"name": "the SYN", "builder": _syn("10.244.1.11", 41000),
+      "expected": {"bpf_action": "allow", "l7": {"state": "terminate"}}},
+     {"name": "an exempted destination is not",
+      "builder": _syn("10.244.1.11", 41001, dst="10.1.2.3"),
+      "expected": {"bpf_action": "allow", "l7": {"state": "none"}}}]},
 ]
 
 def egress(name="egress-proxy", **over):
@@ -164,19 +188,8 @@ class TestCheck:
     ("""\
      endpoints pods
      @tc_ingress(pods)
-     proxy to squid if pkt.dst_port == 443 and tls.sni == "a.example"
-     """, "reads the protocol and the destination ports alone"),
-    ("""\
-     endpoints pods
-     @tc_ingress(pods)
-     proxy to squid if pkt.dst_ip in [192.0.2.0/24] and pkt.dst_port == 443
-     """, "reads the protocol and the destination ports alone"),
-    ("""\
-     endpoints pods
-     @tc_ingress(pods)
-     allow if pkt.dst_ip in [10.0.0.0/8]
-     proxy to squid if pkt.dst_port == 443
-     """, "this allow comes before a `proxy to`"),
+     proxy to squid if pkt.src_ip in [10.244.0.0/16] and pkt.dst_port == 443
+     """, "the agent selects the pods"),
     ("""\
      endpoints pods
      @tc_egress(pods)
@@ -200,6 +213,31 @@ class TestCheck:
       proxy to squid if pkt.dst_port == 443
       """), tests=[]))
     assert e.proxies()[0].emitted.startswith("proxy to ")
+
+  def test_a_name_and_a_destination_are_read(self):
+    e = tf.checked(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+    pre = e.prefix
+    rule = e.l7_lines("pods", "tc_ingress")
+    # The allow above is carried into the rules by name, as for drops
+    # by name: f-l7 reads it, and the datapath does not terminate what
+    # it exempts.
+    assert rule[-1] == (
+      f"proxy to {pre}_squid if pkt.src_ip in {pre}_l7src and not "
+      "(pkt.dst_ip in [ 10.0.0.0/8 ]) and (pkt.proto == tcp and "
+      "pkt.dst_port == 443 and tls.sni ends_with \".corp.example\")")
+    # Without Layer 7 the head drops what it could hand over, its name
+    # unread.
+    head = e.lines("pods", "tc_ingress", l7=False)
+    assert head[-1].endswith("and (pkt.proto == tcp and pkt.dst_port == "
+                             "443)")
+    assert "tls.sni" not in head[-1]
+
+  def test_the_packet_part_of_a_condition(self):
+    toks = list(parser._PARSER.lex(
+      'pkt.dst_port == 443 and (tls.sni == "a" or tls.sni == "b") and '
+      'not pkt.dst_ip in [ 1.2.3.0/24 , 5.6.7.8 ]'))
+    assert " ".join(str(t) for t in firewall.packet_tokens(toks)) == (
+      "pkt.dst_port == 443 and not pkt.dst_ip in [ 1.2.3.0/24 , 5.6.7.8 ]")
 
 class TestTranslate:
   """What a node writes for it."""
@@ -345,4 +383,153 @@ def test_the_nodes_text_terminates_the_selected_pods(tmp_path, dual,
   ]
   path = tmp_path / "sshd.pkt"
   path.write_text(_case(p, sshd, "10.244.1.10", steps))
+  _run(path)
+
+def _beside_tls(dual=False, routing="native"):
+  """The node's plan with BY_NAME on web, an FQDNPolicy's tls on web
+  (*.example.com, where the SNI suffices), and a NetworkPolicy
+  admitting web to 198.51.100.0/24 on 443."""
+  netpol = model.Policy("shop", "web-out", {
+    "podSelector": {"matchLabels": {"app": "web"}},
+    "policyTypes": ["Egress"],
+    "egress": [{"to": [{"ipBlock": {"cidr": "198.51.100.0/24"}}],
+                "ports": [{"protocol": "TCP", "port": 443}]}]})
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  c.policies[netpol.key] = netpol
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  c.fqdn_policies["shop/out"] = fqdn.FQDNPolicy("shop", "out", {
+    "podSelector": {"matchLabels": {"app": "web"}},
+    "tls": {"sniSuffices": True},
+    "egress": [{"names": ["*.example.com"],
+                "ports": [{"protocol": "TCP", "port": 443}]}]})
+  return tf.plan(c, l7=True, routing=routing, drop_events=100)
+
+def _tail_rules(p):
+  """(the first rule of the pods' datapath tail, the block's last rule),
+  as indices in the pods' @tc_ingress block."""
+  prog = analyzer.analyze(parser.parse(p.text))
+  zp = next(z for z in prog.programs
+            if z.zone_name == "pods" and z.hook.kind == "tc_ingress")
+  assert zp.l7_park.tail is not None
+  return zp.l7_park.tail, len(zp.rules) - 1
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+def test_by_name_beside_tls_a_terminated_connection_keeps_its_admission(
+    tmp_path, dual, routing):
+  # A `proxy to` by name beside an FQDNPolicy's tls: web's 443 is
+  # terminated, and what the proxy does not take is decided as without
+  # it, by the FQDNPolicy's names and then by what the sender's policy
+  # admits, which the terminate step keeps in the entry for f-l7 (the
+  # datapath tail's pick).
+  p = _beside_tls(dual, routing)
+  assert p.firewall_partial == {}
+  web, sshd = p.pod_idents["shop/web"], p.pod_idents["shop/sshd"]
+  admitted, last = _tail_rules(p)
+  fqdn_dst, np_dst = "203.0.113.9", "198.51.100.7"
+  steps = [
+    ("a SYN where only the FQDNPolicy's names admit web: terminated, the "
+     "tail's drop kept", _syn("10.244.1.11", 41000, fqdn_dst), "allow",
+     f"{{ state: terminate, tail: {last} }}"),
+    ("a SYN where the NetworkPolicy admits web: terminated, the tail's "
+     "admission kept", _syn("10.244.1.11", 41001, np_dst), "allow",
+     f"{{ state: terminate, tail: {admitted} }}"),
+    ("an exempted destination: parked for the FQDNPolicy's names, as "
+     "without the policy, from web's own address",
+     _syn("10.244.1.11", 41002, "10.1.2.3"), "allow", "{ state: pending }"),
+  ]
+  path = tmp_path / "web.pkt"
+  path.write_text(_case(p, web, "10.244.1.11", steps))
+  _run(path)
+  # sshd is no policy's: held by the FQDNPolicy's port, not terminated.
+  steps = [
+    ("sshd's SYN is parked, not terminated",
+     _syn("10.244.1.10", 41010, fqdn_dst), "allow", "{ state: pending }"),
+  ]
+  path = tmp_path / "sshd.pkt"
+  path.write_text(_case(p, sshd, "10.244.1.10", steps))
+  _run(path)
+
+# --- Where a `proxy to` by name may connect onward from -----------------------
+
+def test_the_onward_guard_is_what_the_node_masquerades():
+  cfg = translate.Config(node_name="n1")
+  g = translate.onward_guard(cfg, dual=True)
+  assert "not pkt.dst_ip in cluster" in g
+  assert "not pkt.dst_ip6 in cluster6" in g
+  assert "169.254.0.0/16" in g and "127.0.0.0/8" in g
+  assert "fe80::/10" in g and "::ffff:0.0.0.0/96" in g
+  assert "cluster6" not in translate.onward_guard(cfg, dual=False)
+  v6_off = translate.Config(node_name="n1", masquerade6=False)
+  assert "dst_ip6" not in translate.onward_guard(v6_off, dual=True)
+  off = translate.Config(node_name="n1", masquerade=False, masquerade6=False)
+  assert translate.onward_guard(off, dual=True) == ""
+
+def test_only_a_proxy_by_name_is_bounded_by_it():
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  p = tf.plan(c, l7=True)
+  by_name = _proxies(p.text)
+  assert len(by_name) == 1 and "not pkt.dst_ip in cluster" in by_name[0]
+  analyzer.analyze(parser.parse(p.text))
+  # By port alone: every connection it terminates goes to the proxy,
+  # none onward from the node, so nothing bounds it (milestone 3).
+  plain = _proxies(tf.plan(cluster(egress()), l7=True).text)
+  assert plain and all("cluster" not in x for x in plain)
+
+def test_a_family_the_node_does_not_masquerade_is_said():
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  p = tf.plan(c, l7=True, masquerade=False)
+  why = p.firewall_partial["egress-proxy"]
+  assert "hands over no IPv4 connection" in why
+  # Still handed over where it can be: here nowhere, so its rule
+  # terminates nothing.
+  (rule,) = _proxies(p.text)
+  assert firewall.NO_ONWARD in rule
+  analyzer.analyze(parser.parse(p.text))
+  # By port alone it is in force as before.
+  assert tf.plan(cluster(egress()), l7=True,
+                 masquerade=False).firewall_partial == {}
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+def test_a_proxy_by_name_terminates_nothing_the_node_would_not_masquerade(
+    tmp_path, dual, routing):
+  # The coordinator's two bypasses: a pod B the rule's port reaches, and
+  # the node's own services (kubelet on a node address, the metadata
+  # service). Neither is terminated: decided as without the policy,
+  # from web's own address. Only an address the node masquerades for
+  # is.
+  # BY_NAME without its allow: nothing of the policy's own exempts the
+  # cluster's addresses.
+  policy = BY_NAME.replace("allow if pkt.dst_ip in [10.0.0.0/8]\n", "")
+  assert "10.0.0.0/8" not in policy
+  c = cluster(egress(policy=policy, tests=[]))
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  p = tf.plan(c, l7=True, routing=routing, drop_events=100)
+  assert p.firewall_partial == {}
+  web = p.pod_idents["shop/web"]
+  steps = [
+    ("outside the cluster: terminated", _syn("10.244.1.11", 41000),
+     "allow", "{ state: terminate }"),
+    ("a pod on this node: not terminated, held for the drop by name",
+     _syn("10.244.1.11", 41001, dst="10.244.1.10"), "allow",
+     "{ state: pending }"),
+    ("a pod on the other node: likewise",
+     _syn("10.244.1.11", 41002, dst="10.244.2.10"), "allow",
+     "{ state: pending }"),
+    ("the other node's address: not terminated, held for the drop by "
+     "name", _syn("10.244.1.11", 41003, dst="172.18.0.3"), "allow",
+     "{ state: pending }"),
+    ("the metadata service", _syn("10.244.1.11", 41004,
+                                  dst="169.254.169.254"), "allow",
+     "{ state: pending }"),
+    ("loopback's range", _syn("10.244.1.11", 41005, dst="127.0.0.9"),
+     "allow", "{ state: pending }"),
+  ]
+  path = tmp_path / "web.pkt"
+  path.write_text(_case(p, web, "10.244.1.11", steps))
   _run(path)

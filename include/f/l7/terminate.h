@@ -16,7 +16,8 @@
 /// entry for its tuple, whose zone the ruleset has), counted against
 /// the park's per-source and global pending caps, and decided by the
 /// zone's rules from its first L7 rule on (`Evaluate`) with the facts
-/// its opening bytes give (`ExtractFacts`), read until a hello or a
+/// its opening bytes give (`ExtractFacts`) and the datapath tail's pick
+/// the entry keeps (`l7_copies`), read until a hello or a
 /// request head is whole, the client half-closes, or the hello deadline
 /// (reset, as the park resets). A connection the rules decide without
 /// L7 fields (`DecideEarly`) is acted on at once: dropped, or connected
@@ -25,9 +26,10 @@
 ///
 /// - drop or reject: the client is reset, and fwd told of the drop;
 /// - allow or redirect: connected onward to the original destination,
-///   from the client's own address, by a socket fwd makes (`Dialer`,
-///   f/l7/broker.h), then relayed; the zone a redirect names is the
-///   box's routes', which pick the way out;
+///   from the client's own address, or the node's for an endpoints
+///   zone's connection (a Kubernetes node's pods), by a socket fwd
+///   makes (`Dialer`, f/l7/broker.h), then relayed; the zone a redirect
+///   names is the box's routes', which pick the way out;
 /// - proxy to: connected to the upstream, the PROXY v2 header first
 ///   (f/l7/proxy_v2.h), then relayed.
 ///
@@ -162,6 +164,10 @@ class Terminator {
     Phase phase = Phase::kPeek;
     Tuple flow;
     uint32_t zone_id = 0;
+    /// The datapath tail's pick the terminate step kept for the SYN
+    /// (the entry's `l7_copies`): what decides the connection where the
+    /// rules before the tail do not, as a parked flow's copy carries it.
+    uint16_t tail = 0;
     bool pended = false;
     uint64_t deadline_ns = 0;
     /// What the rules said before the bytes (`DecideEarly`).
@@ -191,6 +197,10 @@ class Terminator {
   /// where its zone records names (`l7_names = all`).
   void Named(const Conn& c, const Decision& d, const Facts& facts,
              const ZoneRules& zone, uint64_t now);
+  /// A drop event at fwd for a connection reset by `d`'s rule, or for
+  /// one `d` allowed whose onward leg fwd refused.
+  void Refused(const Conn& c, const Decision& d, const Facts& facts,
+               uint64_t now);
   void Connected(Conn& c);
   /// Reads `from`, writes `to`; what `to` cannot take waits in
   /// `pending`. False when the connection was ended.

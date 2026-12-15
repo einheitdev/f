@@ -1,0 +1,25 @@
+name: "proxy to at a Kubernetes node's pods below an allow by name: the port is terminated, f-l7 decides both"
+# An allow by name above the proxy is decided by f-l7 on the
+# terminated connection: a connection it allows is connected onward
+# from the node's address, the rest are handed to the proxy.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_port == 443 and tls.sni == "www.example.com"
+  proxy to squid if pkt.dst_port == 443
+  allow
+hook: tc_ingress
+sequence:
+  - name: "the SYN: TERMINATE, up"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "its hello goes up"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, sni="www.example.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminated: 1 }, state: terminate }

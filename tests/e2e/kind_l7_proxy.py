@@ -54,6 +54,44 @@ the bytes on to the web server. Printing a transcript:
       and its rule, and P1's resets name the `proxy to` they stood in
       for.
 
+Then `proxy-out` by name and by destination (POLICY_BY_NAME,
+`policy_by_destination`), the rest of 443 going on unproxied:
+
+  P9. by name (`tls.sni ends_with ".proxied.test"`): from a plain pod on
+      each node, both families, www.proxied.test (at the web server's
+      address) reaches the web server through HAProxy, which logs the
+      pod's address and the name; www.allowed.test reaches it directly,
+      connected onward by fd from the node (f-l7's `terminated.onward`
+      grows on each node) and never in HAProxy's log; evil.allowed.test
+      is still reset by the drop above; the server pod on the last node
+      is reached by name across the nodes, onward from the node;
+  P10. by destination (the second web server's addresses): the second
+      server is reached through HAProxy, the first directly and not
+      terminated at all (`terminated.onward` unchanged, nothing in
+      HAProxy's log);
+  P11. beside an FQDNPolicy's `tls` (`requireSNIMatch`, the plain pods
+      to www.allowed.test on 443) and a NetworkPolicy admitting them to
+      the server pod and the second web server on 443, by name again:
+      www.proxied.test goes to HAProxy (the proxy decides before the
+      names), www.allowed.test goes on from the node as the FQDNPolicy
+      admits it, another name is reset as the FQDNPolicy refuses it,
+      the second web server, which only the NetworkPolicy admits, is
+      reached under any name, onward from the node (the datapath
+      tail's pick, kept in the terminated connection's entry), and the
+      server pod is reached under any name too, not terminated at all
+      (a pod: from the pod's own address), on both nodes and families;
+  P12. by name, the server pod's ingress NetworkPolicy admitting only
+      the tls pods: from a plain pod beside it and one on the other
+      node, both families, neither a name the rule does not proxy nor
+      one it does reaches the server (refused before anything is
+      terminated: the pod's own address, which the policy refuses),
+      while a tls pod still does, and nothing goes onward from a node;
+  P13. by name, a node's own address on the rule's port (a
+      host-network pod on the last node listening on 443, which answers
+      with the address it was reached from): from a plain pod on each
+      node, both families, it sees the pod's own address, never a
+      node's, and nothing goes onward from a node.
+
 Never touches the machine's own network (as kind_l7.py). `--delete`
 removes the cluster and the web servers.
 """
@@ -81,6 +119,142 @@ POLICY_TEXT = (
   "allow if conntrack(pkt).state in [established, related] and not l7\n"
   "drop if pkt.dst_port == 443 and tls.sni == \"evil.allowed.test\"\n"
   "proxy to squid if pkt.proto == tcp and pkt.dst_port == 443\n")
+
+# P9 and P11: only names under .proxied.test to the proxy.
+POLICY_BY_NAME = (
+  "endpoints pods\n"
+  "@tc_ingress(pods)\n"
+  "allow if conntrack(pkt).state in [established, related] and not l7\n"
+  "drop if pkt.dst_port == 443 and tls.sni == \"evil.allowed.test\"\n"
+  "proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and "
+  "tls.sni ends_with \".proxied.test\"\n")
+
+# P11: the plain pods to www.allowed.test on 443, by the name the
+# connection says.
+FQDN_TLS = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+  "metadata": {"name": "plain-tls", "namespace": "demo"},
+  "spec": {
+    "podSelector": {"matchLabels": {"role": "plain"}},
+    "tls": {"requireSNIMatch": True},
+    "egress": [{"names": ["www.allowed.test"],
+                "ports": [{"protocol": "TCP", "port": 443}]}]}}
+
+# P11: the plain pods to DNS and to the server pod on 443.
+def to_srv(web2):
+  """P11: the plain pods to DNS, the server pod and the second web
+  server (`web2`: its addresses) on 443."""
+  doc = json.loads(json.dumps(TO_SRV))
+  to = doc["spec"]["egress"][1]["to"]
+  to.append({"ipBlock": {"cidr": f"{web2[0]}/32"}})
+  if web2[1]:
+    to.append({"ipBlock": {"cidr": f"{web2[1]}/128"}})
+  return doc
+
+TO_SRV = {
+  "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+  "metadata": {"name": "plain-to-srv", "namespace": "demo"},
+  "spec": {"podSelector": {"matchLabels": {"role": "plain"}},
+           "policyTypes": ["Egress"],
+           "egress": [
+             {"ports": [{"protocol": "UDP", "port": 53},
+                        {"protocol": "TCP", "port": 53}]},
+             {"to": [{"podSelector": {"matchLabels": {"role": "server"}}}],
+              "ports": [{"protocol": "TCP", "port": 443}]}]}}
+
+# P12: the server pod admits the tls pods alone on 443.
+SRV_IN = {
+  "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+  "metadata": {"name": "srv-in", "namespace": "demo"},
+  "spec": {"podSelector": {"matchLabels": {"role": "server"}},
+           "policyTypes": ["Ingress"],
+           "ingress": [
+             {"from": [{"podSelector": {"matchLabels": {"role": "tls"}}}],
+              "ports": [{"protocol": "TCP", "port": 443}]}]}}
+
+# P13: a host-network listener on 443 that answers each connection with
+# the address it came from.
+PEER_SERVER = r"""
+import socket, threading
+def serve(c, a):
+  try:
+    c.settimeout(5)
+    c.recv(65536)
+    c.sendall((a[0].split('%')[0].removeprefix('::ffff:') + '\n').encode())
+  finally:
+    c.close()
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(('::', 443))
+s.listen(64)
+while True:
+  c, a = s.accept()
+  threading.Thread(target=serve, args=(c, a), daemon=True).start()
+"""
+
+# P13's client: kind_l7's, printing what the server answered.
+PEER_CLIENT = l7.CLIENT.split("try:\n  got = ")[0] + (
+  "try:\n"
+  "  print('GOT', s.recv(200).decode().strip())\n"
+  "except OSError as e:\n"
+  "  print('ERR', type(e).__name__)\n")
+
+def peer_pod(node, image):
+  """P13's host-network listener on `node`."""
+  return {"apiVersion": "v1", "kind": "Pod",
+          "metadata": {"name": "peer", "namespace": "demo",
+                       "labels": {"role": "peer"}},
+          "spec": {"nodeName": node, "hostNetwork": True,
+                   "tolerations": [{"operator": "Exists"}],
+                   "containers": [{"name": "c", "image": image,
+                                   "imagePullPolicy": "Never",
+                                   "command": ["python3", "-c",
+                                               PEER_SERVER]}]}}
+
+def peer_seen(run, pod, host, family, sni):
+  """The address P13's listener says it was reached from, or the
+  client's word for what went wrong."""
+  ok, out = dual.in_pod(run, pod, "python3", "-c", PEER_CLIENT, host,
+                        str(family), sni)
+  words = (out or "").split()
+  if not ok or len(words) < 2:
+    return f"ERROR {out!r}"
+  return words[1] if words[0] == "GOT" else " ".join(words)
+
+def node_addresses(run, node):
+  """{family: the node's InternalIP of that family}."""
+  out = {}
+  for a in run.kj("get", "node", node)["status"]["addresses"]:
+    if a["type"] == "InternalIP":
+      out[6 if ":" in a["address"] else 4] = a["address"]
+  return out
+
+def policy_by_destination(w4, w6):
+  """P10: only the second web server's addresses to the proxy."""
+  dsts = [f"pkt.dst_ip in [{w4}]"]
+  if w6:
+    dsts.append(f"pkt.dst_ip6 in [{w6}]")
+  return ("endpoints pods\n"
+          "@tc_ingress(pods)\n"
+          "allow if conntrack(pkt).state in [established, related] and "
+          "not l7\n"
+          "proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and "
+          f"({' or '.join(dsts)})\n")
+
+def with_policy(text):
+  """FIREWALL with `text` as its program."""
+  doc = json.loads(json.dumps(FIREWALL))
+  doc["spec"]["policy"] = text
+  return doc
+
+def onward(run):
+  """{node: f-l7's connections connected onward there}."""
+  out = {}
+  for node, p in l7.f_pods(run).items():
+    term = l7.fd_l7(run, p["metadata"]["name"]).get("terminated") or {}
+    out[node] = term.get("onward") or 0
+  return out
 
 FIREWALL = {
   "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
@@ -378,6 +552,194 @@ def scenario(run, results, docker, web, nodes, has6, proxy_image):
             for ln in reset),
     f"lines {evil[:1] + reset[:1]}")
 
+def by_name_scenario(run, results, web, nodes, has6, image):
+  """P9-P13."""
+  fams = (4, 6) if has6 else (4,)
+  plains = [f"plain-{i}" for i in range(len(nodes))]
+  addrs = dual.pod_ips(run, "demo", "role=plain")
+  w4, w6 = web["l7-web"]
+  dst = {4: w4, 6: w6}
+
+  l7.apply_and_wait(run, with_policy(POLICY_BY_NAME),
+                    "proxy-out by name in force")
+  base.wait("proxy-out by name enforced on every node", lambda: all(
+    s == "enforced" for s in proxy_state(run).values()), timeout=300,
+    every=3)
+  before_log = len(haproxy_lines(run))
+  before = onward(run)
+  cases = []
+  for pod in plains:
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} proxied name", l7.hello(
+          run, pod, "www.allowed.test", f, "www.proxied.test"), "OK"),
+        (f"{pod} IPv{f} other name", l7.hello(
+          run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} evil", l7.hello(
+          run, pod, "www.allowed.test", f, "evil.allowed.test"), "RST"),
+      ]
+  cases.append(("plain-0 -> srv by name", l7.hello(
+    run, "plain-0", "in.allowed.test", 4, "in.allowed.test"), "OK"))
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after = onward(run)
+  missing = [(pod, f) for pod in plains for f in fams
+             if not seen(logged, addrs[pod][str(f)], dst[f],
+                         "www.proxied.test")]
+  leaked = [r for r in logged if r.get("authority") in (
+    "www.allowed.test", "evil.allowed.test", "in.allowed.test")]
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  name = ("P9. by name: the proxied name through HAProxy, the rest onward "
+          "from the node, the drop above it still a reset")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and not missing and not leaked
+    and all(grew.get(n, 0) >= len(fams) for n in nodes),
+    f"not in HAProxy's log {missing}; HAProxy saw others {leaked}; "
+    f"onward per node {grew}; {detail}")
+
+  w2 = web["l7-web2"]
+  l7.apply_and_wait(run, with_policy(policy_by_destination(*w2)),
+                    "proxy-out by destination in force")
+  base.wait("proxy-out by destination enforced on every node", lambda: all(
+    s == "enforced" for s in proxy_state(run).values()), timeout=300,
+    every=3)
+  before_log = len(haproxy_lines(run))
+  before = onward(run)
+  cases = []
+  for pod in plains:
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} -> web2", l7.hello(
+          run, pod, w2[0] if f == 4 else w2[1], f, "www.allowed.test"),
+         "OK"),
+        (f"{pod} IPv{f} -> web", l7.hello(
+          run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"),
+      ]
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after = onward(run)
+  to_web2 = [(pod, f) for pod in plains for f in fams
+             if not any(r.get("src") == addrs[pod][str(f)]
+                        and r.get("dst") == (w2[0] if f == 4 else w2[1])
+                        for r in logged)]
+  to_web = [r for r in logged if r.get("dst") in (w4, w6)]
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  name = ("P10. by destination: the named server through HAProxy, the "
+          "other not terminated")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and not to_web2 and not to_web
+    and all(v == 0 for v in grew.values()),
+    f"web2 not in HAProxy's log {to_web2}; HAProxy saw web {to_web}; "
+    f"onward per node {grew}; {detail}")
+
+  l7.apply_and_wait(run, FQDN_TLS, "plain-tls in force")
+  l7.apply_and_wait(run, to_srv(w2), "plain-to-srv in force")
+  l7.apply_and_wait(run, with_policy(POLICY_BY_NAME),
+                    "proxy-out by name beside tls in force")
+  base.wait("proxy-out enforced beside tls on every node", lambda: all(
+    s == "enforced" for s in proxy_state(run).values()), timeout=300,
+    every=3)
+  before_log = len(haproxy_lines(run))
+  before = onward(run)
+  cases = []
+  for pod in plains:
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} proxied name", l7.hello(
+          run, pod, "www.allowed.test", f, "www.proxied.test"), "OK"),
+        (f"{pod} IPv{f} the FQDNPolicy's name", l7.hello(
+          run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} another name", l7.hello(
+          run, pod, "www.allowed.test", f, "other.allowed.test"), "RST"),
+        (f"{pod} IPv{f} -> web2, the NetworkPolicy's", l7.hello(
+          run, pod, w2[0] if f == 4 else w2[1], f, "other.allowed.test"),
+         "OK"),
+        (f"{pod} IPv{f} -> srv, a pod", l7.hello(
+          run, pod, "in.allowed.test", f, "other.allowed.test"), "OK"),
+      ]
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after = onward(run)
+  missing = [(pod, f) for pod in plains for f in fams
+             if not seen(logged, addrs[pod][str(f)], dst[f],
+                         "www.proxied.test")]
+  leaked = [r for r in logged if r.get("authority") != "www.proxied.test"]
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  name = ("P11. beside an FQDNPolicy's tls: the proxy first, then the "
+          "FQDNPolicy's names decide the rest")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and not missing and not leaked
+    and all(grew.get(n, 0) >= 2 * len(fams) for n in nodes),
+    f"not in HAProxy's log {missing}; HAProxy saw others {leaked}; "
+    f"onward per node {grew}; {detail}")
+  run.k("delete", "fqdnpolicy", "-n", "demo", "plain-tls", check=False)
+  run.k("delete", "networkpolicy", "-n", "demo", "plain-to-srv",
+        check=False)
+  time.sleep(5)
+
+  # P12: the server pod's policy refuses the plain pods. Neither a name
+  # the rule leaves alone nor one it would proxy opens it: the
+  # connection is not terminated (the server is a pod), and is refused
+  # as without the FirewallPolicy.
+  l7.apply_and_wait(run, SRV_IN, "srv-in in force")
+  before_log = len(haproxy_lines(run))
+  before = onward(run)
+  cases = []
+  for pod in plains:
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} -> srv, another name", l7.hello(
+          run, pod, "in.allowed.test", f, "in.allowed.test"), "NOCONN"),
+        (f"{pod} IPv{f} -> srv, a proxied name", l7.hello(
+          run, pod, "in.allowed.test", f, "www.proxied.test"), "NOCONN"),
+      ]
+  for f in fams:
+    cases.append((f"tls-0 IPv{f} -> srv", l7.hello(
+      run, "tls-0", "in.allowed.test", f, "in.allowed.test"), "OK"))
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after = onward(run)
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  name = ("P12. by name, a pod whose NetworkPolicy refuses the client is "
+          "not opened by a name the rule does not proxy, nor by one it does")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (ok and not logged and all(v == 0 for v in grew.values()),
+                   f"HAProxy saw {logged}; onward per node {grew}; {detail}")
+  run.k("delete", "networkpolicy", "-n", "demo", "srv-in", check=False)
+
+  # P13: a node's own address on the rule's port keeps the pod's address.
+  run.k("apply", "-f", "-", stdin=json.dumps(peer_pod(nodes[-1], image)))
+  base.wait("the host-network listener", lambda: run.kj(
+    "get", "pod", "-n", "demo", "peer")["status"].get("phase") ==
+    "Running", timeout=180)
+  time.sleep(3)
+  target = node_addresses(run, nodes[-1])
+  before = onward(run)
+  answered, bad = {}, []
+  for pod in plains:
+    for f in fams:
+      if f not in target:
+        continue
+      got = peer_seen(run, pod, target[f], f, "x.allowed.test")
+      answered[f"{pod} IPv{f}"] = got
+      if got != addrs[pod][str(f)]:
+        bad.append((pod, f, got))
+  after = onward(run)
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  results["P13. by name, a node's own address on the rule's port sees the "
+          "pod's own address, never a node's"] = (
+    bool(answered) and not bad and all(v == 0 for v in grew.values()),
+    f"node {nodes[-1]} at {target}; seen {answered}; wrong {bad}; onward "
+    f"per node {grew}")
+  run.k("delete", "pod", "-n", "demo", "peer", "--wait=false", check=False)
+
 def main():
   """Create or reuse the cluster, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -441,6 +803,7 @@ def main():
     l7.corefile(run, web, (srv.get("4"), srv.get("6")))
     scenario(run, results, args.docker, web, nodes, has6,
              args.proxy_image.split("/")[-1])
+    by_name_scenario(run, results, web, nodes, has6, args.compiler_image)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -451,7 +814,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 8
+  ok = len(results) == 13
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

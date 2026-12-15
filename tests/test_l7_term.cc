@@ -188,6 +188,13 @@ struct FakeKernel {
       proxied.push_back(up);
       return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     };
+    ops.from_node = [this](const l7::Tuple& flow) -> std::expected<int, int> {
+      if (from_node_error != 0) {
+        return std::unexpected(from_node_error);
+      }
+      from_node.push_back(flow);
+      return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    };
     return ops;
   }
   std::vector<l7::Tuple> bound;
@@ -195,6 +202,8 @@ struct FakeKernel {
   std::vector<l7::Tuple> connected;
   std::vector<int> connect_errors;
   std::vector<l7::ProxyAddr> proxied;
+  std::vector<l7::Tuple> from_node;
+  int from_node_error = 0;
   int next_port = 33000;
   int destroyed = 0;
 };
@@ -243,38 +252,188 @@ TEST(L7TermBroker, TheOnwardLegIsConnectedByFwdToTheFlowsOwnDestination) {
   EXPECT_EQ(k.connected[0].dport, 443);
 }
 
-TEST(L7TermBroker, AnEndpointsZonesConnectionGetsNoOnwardLeg) {
+TEST(L7TermBroker, AnEndpointsZonesConnectionGoesOnFromTheNode) {
   FakeKernel k;
   auto ops = k.Ops();
   auto entry = Entry();
   entry.l7_base = 0x8EC19E4D;
   auto st = State(entry);
-  st.no_onward = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  st.from_node = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  st.onward_allowed = [](const l7::Tuple&) { return true; };
   st.upstream = [](const l7::ProxyAddr&) { return true; };
   l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 6, .flow = Flow()};
   int fd = -1;
-  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
-  EXPECT_EQ(no.error, EPERM);
-  EXPECT_EQ(fd, -1);
-  EXPECT_TRUE(k.bound.empty());
-  EXPECT_TRUE(k.connected.empty());
-  // Its leg to the proxy stands.
-  req.op = l7::BrokerOp::kProxy;
   auto yes = AnswerBroker(req, st, ops, 0x1000, &fd);
   EXPECT_EQ(yes.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  // To the flow's own destination, from the node: nothing is bound to
+  // the pod's address, nothing is marked, nothing is claimed.
+  ASSERT_EQ(k.from_node.size(), 1U);
+  EXPECT_EQ(k.from_node[0].daddr, Flow().daddr);
+  EXPECT_EQ(k.from_node[0].dport, 443);
+  EXPECT_TRUE(k.bound.empty());
+  EXPECT_TRUE(k.marks.empty());
+  EXPECT_TRUE(k.connected.empty());
+  // A connect that fails at once is the reply's errno.
+  k.from_node_error = ENETUNREACH;
+  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(no.error, ENETUNREACH);
+  EXPECT_EQ(fd, -1);
+  // Another zone's flow is the gateway's: from the client's address.
+  st.from_node = [](uint32_t) { return false; };
+  auto gw = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(gw.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  EXPECT_EQ(k.bound.size(), 1U);
+  // Its leg to the proxy stands.
+  st.from_node = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  req.op = l7::BrokerOp::kProxy;
+  auto up = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(up.error, 0);
   ASSERT_GE(fd, 0);
   ::close(fd);
   EXPECT_EQ(k.proxied.size(), 1U);
 }
 
-TEST(L7TermBroker, TheZonesWithoutOnwardLegsAreTheParksAtTc) {
+TEST(L7TermBroker, ALegFromTheNodeGoesOnlyWhereTheNodeWouldMasquerade) {
+  // Defence in depth beside the agent's exclusions: fwd itself refuses
+  // an onward leg from the node to a destination its masquerade would
+  // not have given the node's address (a pod, a node, the cluster's
+  // ranges, a link-local service), and counts it.
+  FakeKernel k;
+  auto ops = k.Ops();
+  auto entry = Entry();
+  entry.l7_base = 7;
+  auto st = State(entry);
+  st.from_node = [](uint32_t zone) { return zone == 7; };
+  l7::Tuple asked;
+  st.onward_allowed = [&asked](const l7::Tuple& flow) {
+    asked = flow;
+    return false;
+  };
+  int refused = 0;
+  st.refused_onward = [&refused] { ++refused; };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 9, .flow = Flow()};
+  int fd = -1;
+  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(no.error, EPERM);
+  EXPECT_EQ(fd, -1);
+  EXPECT_EQ(refused, 1);
+  EXPECT_EQ(asked.daddr, Flow().daddr);
+  EXPECT_TRUE(k.from_node.empty());
+  EXPECT_TRUE(k.bound.empty());
+  // No check given: refused all the same.
+  st.onward_allowed = nullptr;
+  EXPECT_EQ(AnswerBroker(req, st, ops, 0x1000, &fd).error, EPERM);
+  EXPECT_EQ(refused, 2);
+  EXPECT_TRUE(k.from_node.empty());
+}
+
+auto To(std::array<uint8_t, 16> daddr, uint8_t family) -> l7::Tuple {
+  l7::Tuple t = Flow();
+  t.family = family;
+  t.daddr = daddr;
+  return t;
+}
+
+TEST(L7TermOnward, NeverFromTheNodeToTheNodesOwnServices) {
+  using A = std::array<uint8_t, 16>;
+  for (A a : {A{169, 254, 169, 254}, A{127, 0, 0, 1}, A{0, 0, 0, 0},
+              A{224, 0, 0, 251}, A{255, 255, 255, 255}, A{239, 1, 2, 3}}) {
+    EXPECT_TRUE(OnwardNeverFromNode(To(a, l7::kFamilyIpv4)))
+        << static_cast<int>(a[0]);
+  }
+  for (A a : {A{203, 0, 113, 9}, A{10, 244, 1, 2}, A{8, 8, 8, 8},
+              A{169, 253, 0, 1}}) {
+    EXPECT_FALSE(OnwardNeverFromNode(To(a, l7::kFamilyIpv4)))
+        << static_cast<int>(a[0]);
+  }
+  A loop6{};
+  loop6[15] = 1;
+  A mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 0, 0, 1};
+  for (A a : {A{}, loop6, mapped, A{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 1},
+              A{0xFE, 0xBF, 0xFF}, A{0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 1}}) {
+    EXPECT_TRUE(OnwardNeverFromNode(To(a, l7::kFamilyIpv6)));
+  }
+  for (A a : {A{0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9},
+              A{0xFC, 0x00, 0xF8, 0x53}, A{0xFE, 0xC0}}) {
+    EXPECT_FALSE(OnwardNeverFromNode(To(a, l7::kFamilyIpv6)));
+  }
+}
+
+TEST(L7TermOnward, OnlyAMasqueradedDestinationOutsideTheClustersRanges) {
+  // Fake maps: fd 11 the cluster's IPv4 ranges (10.244.0.0/16 and the
+  // node 172.18.0.2), fd 12 IPv6's, fd 21 the box's own address.
+  OnwardLookups lk;
+  lk.in_trie = [](int fd, int family, const std::array<uint8_t, 16>& a) {
+    if (fd == 11 && family == l7::kFamilyIpv4) {
+      return (a[0] == 10 && a[1] == 244) ||
+             (a[0] == 172 && a[1] == 18 && a[2] == 0 && a[3] == 2);
+    }
+    return fd == 12 && a[0] == 0xFD;
+  };
+  lk.in_local = [](int fd, int, const std::array<uint8_t, 16>& a) {
+    return fd == 21 && a[0] == 172 && a[3] == 3;
+  };
+  OnwardRanges r;
+  r.masq4 = true;
+  r.keep4 = {11};
+  r.local4 = 21;
+  using A = std::array<uint8_t, 16>;
+  auto v4 = [](A a) { return To(a, l7::kFamilyIpv4); };
+  EXPECT_TRUE(OnwardAllowed(v4({203, 0, 113, 9}), r, lk));
+  // A pod, a node, the box itself, the metadata service.
+  EXPECT_FALSE(OnwardAllowed(v4({10, 244, 1, 7}), r, lk));
+  EXPECT_FALSE(OnwardAllowed(v4({172, 18, 0, 2}), r, lk));
+  EXPECT_FALSE(OnwardAllowed(v4({172, 18, 0, 3}), r, lk));
+  EXPECT_FALSE(OnwardAllowed(v4({169, 254, 169, 254}), r, lk));
+  // IPv6 is masqueraded nowhere here: refused, whatever the address.
+  A v6addr{0x20, 0x01, 0x0D, 0xB8};
+  EXPECT_FALSE(OnwardAllowed(To(v6addr, l7::kFamilyIpv6), r, lk));
+  r.masq6 = true;
+  r.keep6 = {12};
+  EXPECT_TRUE(OnwardAllowed(To(v6addr, l7::kFamilyIpv6), r, lk));
+  EXPECT_FALSE(OnwardAllowed(To(A{0xFD, 0}, l7::kFamilyIpv6), r, lk));
+  // A masquerade table fwd has no map for refuses its family.
+  r.keep4 = {11, -1};
+  EXPECT_FALSE(OnwardAllowed(v4({203, 0, 113, 9}), r, lk));
+  // No masquerade at all: nothing.
+  EXPECT_FALSE(OnwardAllowed(v4({203, 0, 113, 9}), OnwardRanges{}, lk));
+}
+
+TEST(L7TermOnward, TheRangesAreTheBundlesOwnMasqueradeTables) {
+  auto m = nlohmann::json::parse(R"({"terminate": {"onward": {
+      "masquerade": ["cluster"], "masquerade6": []}}})");
+  auto r = OnwardRangesOf(
+      m, [](const std::string& t) { return t == "cluster" ? 5 : -1; }, 8,
+      9);
+  EXPECT_TRUE(r.masq4);
+  EXPECT_FALSE(r.masq6);
+  EXPECT_EQ(r.keep4, std::vector<int>{5});
+  EXPECT_TRUE(r.keep6.empty());
+  EXPECT_EQ(r.local4, 8);
+  EXPECT_EQ(r.local6, 9);
+  // A table the bundle does not hold: -1, which refuses.
+  auto missing = OnwardRangesOf(
+      m, [](const std::string&) { return -1; }, -1, -1);
+  EXPECT_EQ(missing.keep4, std::vector<int>{-1});
+  // A manifest without the section: nothing masqueraded.
+  auto none = OnwardRangesOf(nlohmann::json::object(), nullptr, -1, -1);
+  EXPECT_FALSE(none.masq4 || none.masq6);
+}
+
+TEST(L7TermBroker, TheZonesWhoseLegsLeaveFromTheNodeAreTheParksAtTc) {
   auto m = nlohmann::json::parse(R"({"zones": {
       "lan": {"zone_id": 1, "fail": "closed"},
       "pods": {"zone_id": 2399247949, "fail": "closed",
                "hook": "tc_ingress"}}})");
-  EXPECT_EQ(NoOnwardZones(m), (std::vector<uint32_t>{2399247949U}));
-  EXPECT_TRUE(NoOnwardZones(nlohmann::json()).empty());
-  EXPECT_TRUE(NoOnwardZones(nlohmann::json::parse(R"({"zones": 3})"))
+  EXPECT_EQ(FromNodeZones(m), (std::vector<uint32_t>{2399247949U}));
+  EXPECT_TRUE(FromNodeZones(nlohmann::json()).empty());
+  EXPECT_TRUE(FromNodeZones(nlohmann::json::parse(R"({"zones": 3})"))
                   .empty());
 }
 

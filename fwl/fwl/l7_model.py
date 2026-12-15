@@ -186,8 +186,8 @@ def park_udp(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
 
 
 def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
-              fail_open: bool,
-              zone_id: int = 0) -> tuple[Outcome, CtValue | None] | None:
+              fail_open: bool, zone_id: int = 0,
+              tail: int = 0) -> tuple[Outcome, CtValue | None] | None:
   """`fwl_l7_terminate`: a TCP segment to a port the block terminates
   for `proxy to` (LAYER7_REDESIGN.md § 12). None where the park goes on
   as for any held segment: a SYN on a live allowed flow's tuple, a SYN
@@ -196,7 +196,10 @@ def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   (`up` TERMINATE, the program's XDP_PASS), a SYN making or resetting
   the entry TERMINATE, but a SYN while f-l7 is gone in a zone that
   fails closed, which is dropped. A TERMINATE entry's `l7_base` is the
-  zone's id, which f-l7 reads to know whose rules decide."""
+  zone's id, which f-l7 reads to know whose rules decide, and its
+  `l7_copies` the datapath tail's pick for the SYN (`tail`, 0 without
+  a tail), which f-l7 decides by where the rules before the tail do
+  not."""
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
     if (entry is not None and entry.l7_state == l7_abi.L7_ALLOW
@@ -210,7 +213,7 @@ def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       last_seen_ns=now, packets=1, state=0x81)
     return Outcome(False, stat="terminate", up=l7_abi.META_TERMINATE), r(
       e, last_seen_ns=now, state=0x81, l7_base=zone_id, l7_guard=0,
-      l7_released=0, l7_copies=0, l7_rule=l7_abi.RULE_NONE,
+      l7_released=0, l7_copies=tail & 0xFF, l7_rule=l7_abi.RULE_NONE,
       l7_state=l7_abi.L7_TERMINATE)
   if entry is not None and entry.l7_state != l7_abi.L7_TERMINATE:
     return None
@@ -240,7 +243,7 @@ def terminate_wire(entry: CtValue | None, seg: Segment, now: int,
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
          local: bool = False, term: bool = False,
-         zone_id: int = 0) -> tuple[Outcome, CtValue | None]:
+         zone_id: int = 0, tail: int = 0) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
   one whose header the parse could not reach (UNREACHABLE). `tc`: the
   park at an endpoints zone's @tc_ingress, which resets both ends of a
@@ -250,7 +253,7 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   `local`: the segment is to one of the box's own addresses, which the
   park leaves unheld (`fwl_l7_to_box`), its entry untouched. `term`:
   the block's terminate predicate holds for the segment too
-  (`terminate`)."""
+  (`terminate`, which keeps `tail`, the datapath tail's pick)."""
   if seg.parsed == UNREACHABLE:
     return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
@@ -264,7 +267,7 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   if seg.parsed == UDP:
     return park_udp(entry, seg, now, heartbeat, fail_open)
   if term:
-    done = terminate(entry, seg, now, heartbeat, fail_open, zone_id)
+    done = terminate(entry, seg, now, heartbeat, fail_open, zone_id, tail)
     if done is not None:
       return done
   r = dataclasses.replace

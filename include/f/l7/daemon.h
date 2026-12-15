@@ -245,6 +245,9 @@ struct Counters {
   std::atomic<uint64_t> term_onward{0};
   std::atomic<uint64_t> term_proxied{0};
   std::atomic<uint64_t> term_connect_failed{0};
+  /// An onward leg fwd refused for its destination (an endpoints zone's
+  /// destination the node would not have masqueraded for).
+  std::atomic<uint64_t> term_onward_refused{0};
   std::atomic<uint64_t> term_tw_destroyed{0};
   std::atomic<uint64_t> term_closed{0};
   std::atomic<uint64_t> term_reset{0};

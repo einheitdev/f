@@ -473,6 +473,126 @@ auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int> {
   return fd;
 }
 
+namespace {
+
+/// Whether the first `bits` bits of `a` are `prefix`'s.
+auto InPrefix(const std::array<uint8_t, 16>& a,
+              std::initializer_list<uint8_t> prefix, int bits) -> bool {
+  int i = 0;
+  for (uint8_t b : prefix) {
+    int take = std::min(8, bits - (i * 8));
+    if (take <= 0) {
+      break;
+    }
+    auto mask = static_cast<uint8_t>(0xFF << (8 - take));
+    if ((a[static_cast<size_t>(i)] & mask) != (b & mask)) {
+      return false;
+    }
+    ++i;
+  }
+  return true;
+}
+
+}  // namespace
+
+auto OnwardNeverFromNode(const l7::Tuple& flow) -> bool {
+  const auto& d = flow.daddr;
+  if (flow.family == l7::kFamilyIpv4) {
+    // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/3 (multicast,
+    // the reserved block and the broadcast address).
+    return InPrefix(d, {0}, 8) || InPrefix(d, {127}, 8) ||
+           InPrefix(d, {169, 254}, 16) || InPrefix(d, {224}, 3);
+  }
+  if (flow.family != l7::kFamilyIpv6) {
+    return true;
+  }
+  std::array<uint8_t, 16> any{};
+  std::array<uint8_t, 16> loop{};
+  loop[15] = 1;
+  // ::, ::1, ::ffff:0:0/96, fe80::/10, ff00::/8.
+  return d == any || d == loop ||
+         InPrefix(d, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}, 96) ||
+         InPrefix(d, {0xFE, 0x80}, 10) || InPrefix(d, {0xFF}, 8);
+}
+
+auto KernelOnwardLookups() -> OnwardLookups {
+  OnwardLookups lk;
+  lk.in_trie = [](int fd, int family, const std::array<uint8_t, 16>& a) {
+    // A cidr table's key: {__u32 prefixlen; the address}.
+    std::array<uint8_t, 4 + 16> key{};
+    uint32_t len = family == l7::kFamilyIpv4 ? 32 : 128;
+    std::memcpy(key.data(), &len, sizeof(len));
+    std::memcpy(key.data() + 4, a.data(), family == l7::kFamilyIpv4 ? 4 : 16);
+    std::array<uint8_t, 64> value{};
+    return bpf_map_lookup_elem(fd, key.data(), value.data()) == 0;
+  };
+  lk.in_local = [](int fd, int family, const std::array<uint8_t, 16>& a) {
+    std::array<uint8_t, 16> key{};
+    std::memcpy(key.data(), a.data(), family == l7::kFamilyIpv4 ? 4 : 16);
+    std::array<uint8_t, 64> value{};
+    return bpf_map_lookup_elem(fd, key.data(), value.data()) == 0;
+  };
+  return lk;
+}
+
+auto OnwardAllowed(const l7::Tuple& flow, const OnwardRanges& r,
+                   const OnwardLookups& lk) -> bool {
+  if (OnwardNeverFromNode(flow)) {
+    return false;
+  }
+  bool v4 = flow.family == l7::kFamilyIpv4;
+  if (!(v4 ? r.masq4 : r.masq6) || !lk.in_trie || !lk.in_local) {
+    return false;
+  }
+  const auto& keep = v4 ? r.keep4 : r.keep6;
+  for (int fd : keep) {
+    if (fd < 0 || lk.in_trie(fd, flow.family, flow.daddr)) {
+      return false;
+    }
+  }
+  int local = v4 ? r.local4 : r.local6;
+  return local < 0 || !lk.in_local(local, flow.family, flow.daddr);
+}
+
+auto OnwardRangesOf(const nlohmann::json& manifest,
+                    const std::function<int(const std::string&)>& fd_of,
+                    int local4, int local6) -> OnwardRanges {
+  OnwardRanges r;
+  r.local4 = local4;
+  r.local6 = local6;
+  if (!manifest.is_object() || !manifest.contains("terminate")) {
+    return r;
+  }
+  const auto& t = manifest["terminate"];
+  if (!t.is_object() || !t.contains("onward") || !t["onward"].is_object()) {
+    return r;
+  }
+  const auto& o = t["onward"];
+  for (auto [key, masq, keep] :
+       {std::tuple{"masquerade", &r.masq4, &r.keep4},
+        std::tuple{"masquerade6", &r.masq6, &r.keep6}}) {
+    if (!o.contains(key) || !o[key].is_array()) {
+      continue;
+    }
+    for (const auto& name : o[key]) {
+      if (!name.is_string()) {
+        continue;
+      }
+      *masq = true;
+      keep->push_back(fd_of ? fd_of(name.get<std::string>()) : -1);
+    }
+  }
+  return r;
+}
+
+auto OpenFromNode(const l7::Tuple& flow) -> std::expected<int, int> {
+  l7::ProxyAddr to;
+  to.family = flow.family;
+  to.addr = flow.daddr;
+  to.port = flow.dport;
+  return OpenProxy(to);
+}
+
 auto MapClaim(int ct4_fd, int nat_fd)
     -> std::pair<std::function<bool(const l7::Tuple&, uint32_t)>,
                  std::function<void(const l7::Tuple&)>> {
@@ -571,7 +691,7 @@ auto UpstreamsOf(const nlohmann::json& ruleset)
   return out;
 }
 
-auto NoOnwardZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
+auto FromNodeZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
   std::vector<uint32_t> out;
   if (!manifest.is_object() || !manifest.contains("zones") ||
       !manifest["zones"].is_object()) {
@@ -728,11 +848,29 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
     }
     return reply;
   }
-  // Not for an endpoints zone's connection, which f-l7 hands to a
-  // proxy or resets: its onward leg would leave from the pod's address
-  // and its replies would be forwarded to the pod.
-  if (state.no_onward && state.no_onward(entry->l7_base)) {
-    reply.error = EPERM;
+  // An endpoints zone's connection (a Kubernetes node's pods): from the
+  // node's own address, to the destination the entry is keyed by. From
+  // the pod's, the replies would be forwarded to the pod and never
+  // reach f-l7; the node's address is what a destination the node
+  // masquerades for sees anyway.
+  if (state.from_node && state.from_node(entry->l7_base)) {
+    // Only where the node's masquerade would have given the destination
+    // the node's address anyway: never a pod, a node, the cluster's own
+    // ranges or a link-local service, which would see the node where
+    // they see the pod.
+    if (!state.onward_allowed || !state.onward_allowed(req.flow)) {
+      if (state.refused_onward) {
+        state.refused_onward();
+      }
+      reply.error = EPERM;
+      return reply;
+    }
+    auto s = ops.from_node(req.flow);
+    if (s) {
+      *fd = *s;
+    } else {
+      reply.error = s.error();
+    }
     return reply;
   }
   // To the destination the entry is keyed by, and no other: fwd
@@ -784,9 +922,42 @@ void L7Broker::SetUpstreams(std::vector<l7::ProxyAddr> upstreams) {
   upstreams_ = std::move(upstreams);
 }
 
-void L7Broker::SetNoOnward(std::vector<uint32_t> zones) {
+void L7Broker::SetFromNode(std::vector<uint32_t> zones) {
   std::lock_guard lock(mu_);
-  no_onward_ = std::move(zones);
+  from_node_ = std::move(zones);
+}
+
+void L7Broker::SetOnward(const OnwardRanges& ranges) {
+  std::lock_guard lock(mu_);
+  auto close_all = [](OnwardRanges* r) {
+    for (auto* v : {&r->keep4, &r->keep6}) {
+      for (int fd : *v) {
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    }
+    for (int fd : {r->local4, r->local6}) {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  };
+  close_all(&onward_);
+  auto dup = [](int fd) {
+    return fd >= 0 ? ::fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+  };
+  onward_ = OnwardRanges{};
+  onward_.masq4 = ranges.masq4;
+  onward_.masq6 = ranges.masq6;
+  for (int fd : ranges.keep4) {
+    onward_.keep4.push_back(dup(fd));
+  }
+  for (int fd : ranges.keep6) {
+    onward_.keep6.push_back(dup(fd));
+  }
+  onward_.local4 = dup(ranges.local4);
+  onward_.local6 = dup(ranges.local6);
 }
 
 void L7Broker::Run() {
@@ -817,10 +988,14 @@ void L7Broker::Run() {
                upstreams_.end();
       };
       std::tie(state.claim, state.unclaim) = MapClaim(ct4_, nat_);
-      state.no_onward = [this](uint32_t zone) {
-        return std::find(no_onward_.begin(), no_onward_.end(), zone) !=
-               no_onward_.end();
+      state.from_node = [this](uint32_t zone) {
+        return std::find(from_node_.begin(), from_node_.end(), zone) !=
+               from_node_.end();
       };
+      state.onward_allowed = [this](const l7::Tuple& flow) {
+        return OnwardAllowed(flow, onward_, KernelOnwardLookups());
+      };
+      state.refused_onward = [this] { refused_onward_.fetch_add(1); };
       reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }
     (reply.error == 0 ? served_ : refused_).fetch_add(1);

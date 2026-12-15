@@ -16,6 +16,9 @@ when every job passed.
              translation (F_VERIFY_INCREMENTAL=1), and no comparison
              may differ; `conf-dsr` runs kind_dsr.py after the suites
   cni ...    each kind_*.py script; `ops-helm*` only with --helm
+  l7-proxy*  kind_l7_proxy.py (`proxy to` in a cluster, beside kind_l7),
+             natively and through the tunnel with WireGuard; only with
+             --proxy-image, an image with Debian's haproxy
   upgrade*   kind_upgrade.py from --from (default: the latest release
              tag before VERSION), natively and with WireGuard
   firewall   kind_firewall.py
@@ -96,6 +99,13 @@ HELM_SCRIPTS = {
   "ops-helm-kp": ["--kube-proxy"],
 }
 
+# kind_l7_proxy.py's shapes: name -> extra arguments. They need a proxy
+# image (`--proxy-image`), and run only when given one.
+PROXY_SCRIPTS = {
+  "l7-proxy": [],
+  "l7-proxy-tunwg": ["--routing", "tunnel", "--encryption", "wireguard"],
+}
+
 # The scripts that take `--set`, which a run's `--set`s are given to.
 SETTABLE = frozenset({"kind_services.py", "kind_loadbalancer.py",
                       "kind_masq.py"})
@@ -166,6 +176,9 @@ def script_job(args, job, work):
   if job in HELM_SCRIPTS:
     argv = common(args, "kind_ops.py", name, work) + [
       "--helm", args.helm, *HELM_SCRIPTS[job]]
+  elif job in PROXY_SCRIPTS:
+    argv = common(args, "kind_l7_proxy.py", name, work) + [
+      "--proxy-image", args.proxy_image, *PROXY_SCRIPTS[job]]
   elif job.startswith("upgrade"):
     argv = common(args, "kind_upgrade.py", name, work) + [
       "--from", args.from_version]
@@ -186,21 +199,24 @@ def script_job(args, job, work):
   return Job(job, [argv + ["--delete"]],
              [args.kind, "delete", "cluster", "--name", name])
 
-def job_names(helm):
+def job_names(helm, proxy_image=""):
   """Every job, in the order they start."""
   names = list(SHAPES) + list(SCRIPTS)
+  if proxy_image:
+    names += list(PROXY_SCRIPTS)
   if helm:
     names += list(HELM_SCRIPTS)
   return names + ["upgrade", "upgrade-wg", "quickstart"]
 
 def jobs(args):
   """The jobs asked for, built."""
-  known = job_names(args.helm)
+  known = job_names(args.helm, getattr(args, "proxy_image", ""))
   asked = args.jobs or known
   unknown = [j for j in asked if j not in known]
   if unknown:
     raise ValueError(f"unknown jobs {unknown} (with --helm: "
-                     f"{list(HELM_SCRIPTS)}); known: {known}")
+                     f"{list(HELM_SCRIPTS)}; with --proxy-image: "
+                     f"{list(PROXY_SCRIPTS)}); known: {known}")
   out = []
   for job in asked:
     work = pathlib.Path(args.work) / job
@@ -299,6 +315,9 @@ def main(argv=None):
   ap.add_argument("--kubectl", required=True)
   ap.add_argument("--helm", default="",
                   help="helm, for the ops-helm* jobs (else left out)")
+  ap.add_argument("--proxy-image", default="",
+                  help="an image with Debian's haproxy, in docker, for "
+                  "the l7-proxy* jobs (else left out)")
   ap.add_argument("--image", default="docker.io/library/f:dev")
   ap.add_argument("--compiler-image",
                   default="docker.io/library/f-compiler:dev")

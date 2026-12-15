@@ -169,10 +169,26 @@ FW_PROXY = textwrap.dedent("""\
   proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443]
   """)
 
-def fw_proxy():
-  """FW_PROXY, checked."""
+# The same by name and by destination: only names under .example.com
+# handed over, the rest connected onward from the node's address, two
+# ranges exempted (carried into the rule, so the datapath terminates
+# none of them). The terminate predicate reads what FW_PROXY's does:
+# the destination lists are literals.
+FW_PROXY_NAME = textwrap.dedent("""\
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_ip in [10.0.0.0/8, 172.16.0.0/12]
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  """) + (
+    "proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443] "
+    "and (tls.sni ends_with \".example.com\" or http.host ends_with "
+    "\".example.com\")\n")
+
+def fw_proxy(policy=FW_PROXY):
+  """FW_PROXY (or `policy`), checked."""
   c = firewall.check(firewall.FirewallPolicy("egress-proxy", {
-    "podSelector": {}, "policy": FW_PROXY,
+    "podSelector": {}, "policy": policy,
     "upstreams": {"squid": {"address": "10.96.0.50", "port": 3128}}}))
   assert c.ok, firewall.format_check(c)
   return c.embedded
@@ -257,10 +273,20 @@ def all_shapes():
       yield f"{name}-sni-proxy", render(shape, SNI_SLOTS, fw=[p], proxy=[p])
       yield (f"{name}-sni-fwl7-proxy-reset",
              render(shape, SNI_SLOTS, fw=[fw_l7(), p]))
+      # By name beside tls the cluster's ranges, which it never
+      # terminates, are two more maps: past the 64 on this shape, so
+      # the agent writes the reset (`-sni-proxyname-reset`).
+      n = fw_proxy(FW_PROXY_NAME)
+      yield (f"{name}-sni-proxyname-reset",
+             render(shape, SNI_SLOTS, fw=[n]))
+      yield (f"{name}-sni-fwl7-proxyname-reset",
+             render(shape, SNI_SLOTS, fw=[fw_l7(), n]))
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
     p = fw_proxy()
     yield f"{name}-proxy", render(shape, fw=[p], proxy=[p])
     yield f"{name}-fwl7-proxy", render(shape, fw=[fw_l7(), p], proxy=[p])
+    n = fw_proxy(FW_PROXY_NAME)
+    yield f"{name}-proxyname", render(shape, fw=[n], proxy=[n])
   for name, shape in covering():
     yield name, render(shape)
 
@@ -371,7 +397,9 @@ def test_the_widest_pods_hooks_keep_a_margin(measured):
   names = {n for w, _ in widest()
            for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7",
                      f"{w}-sni-fwl7", f"{w}-proxy", f"{w}-fwl7-proxy",
-                     f"{w}-sni-proxy", f"{w}-sni-fwl7-proxy-reset")}
+                     f"{w}-sni-proxy", f"{w}-sni-fwl7-proxy-reset",
+                     f"{w}-proxyname", f"{w}-sni-proxyname-reset",
+                     f"{w}-sni-fwl7-proxyname-reset")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
       assert chain.bytes <= LIMIT - 32, (shape, obj, kernel, str(chain))
@@ -550,3 +578,23 @@ def test_proxy_to_beside_every_policy_by_name_is_past_the_maps():
     assert translate.pods_ingress_maps(over) > MAPS_MAX, name
     reset = render(shape, SNI_SLOTS, fw=[e, p])
     assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
+
+def test_a_proxy_by_name_costs_the_clusters_ranges_more(measured):
+  # A `proxy to` by name terminates by its packet part (the sources'
+  # tables as one by port, destination literals, which are no map) and
+  # never what the node does not masquerade, read from the masquerade's
+  # own tables (`cluster`, `cluster6`): two maps more than by port on a
+  # dual-stack node. Beside tls on the widest shape that is past the
+  # 64, and the agent writes the reset, as beside fwl7 too.
+  e, n = fw_l7(), fw_proxy(FW_PROXY_NAME)
+  for name, shape in widest():
+    by_name = measured.maps[f"{name}-proxyname"]["pods.tc_ingress"]
+    by_port = measured.maps[f"{name}-proxy"]["pods.tc_ingress"]
+    assert by_name == by_port + 2, (name, by_port, by_name)
+    if not shape["fqdn_on"]:
+      continue
+    for fws in ([n], [e, n]):
+      over = render(shape, SNI_SLOTS, fw=fws, proxy=[n])
+      assert translate.pods_ingress_maps(over) > MAPS_MAX, name
+      reset = render(shape, SNI_SLOTS, fw=fws)
+      assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
