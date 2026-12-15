@@ -448,7 +448,9 @@ assert HAIRPIN_POLICY != COMPAT_POLICY
 # the public address first (the de-NAT pass gives it back to the
 # client), then a dnat, an snat to the public address and a redirect
 # back into the DMZ. Nothing in it names the box's own DMZ address, so
-# the box's own connections to the server are the box's.
+# the box's own connections to the server are the box's: the block's
+# rule for the box's own address (as a box's policy has one) takes
+# their answers.
 SET_FORWARD_HAIRPIN_POLICY = COMPAT_POLICY.replace(
     """@xdp(dmz)
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
@@ -462,6 +464,7 @@ snat to {WAN1} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
+allow if pkt.dst_ip == {DMZ_BOX}
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
 assert SET_FORWARD_HAIRPIN_POLICY != COMPAT_POLICY
@@ -482,6 +485,7 @@ redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 redirect to dmz if pkt.proto == tcp and pkt.src_ip == {DMZ_SERVER} and
   pkt.src_port == 443 and pkt.dst_ip == {DMZ_BOX}
+allow if pkt.dst_ip == {DMZ_BOX}
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
 assert EARLIER_HAIRPIN_POLICY != COMPAT_POLICY
