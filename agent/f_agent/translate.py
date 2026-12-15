@@ -81,7 +81,10 @@ whose reverse translation gives it its client back.
 
 **Identities.** Reserved: 0 world (an address nothing covers), 1 host
 (this node's addresses), 2 remote-node (other nodes' addresses), 3 init
-(a pod f-cni attached that the agent has not labelled). Pods get one
+(a pod f-cni attached that the agent has not labelled), 4 cluster (an
+address in the cluster's ranges no pod or node holds, written only for
+a `proxy to` by name: `onward_ranges`; no selector holds it, so it is
+decided as world is). Pods get one
 identity per IdentityKey from 256 up, ipBlock prefixes one each from
 0x01000000 up. `init` is isolated in both directions, so a pod is
 policed from its first packet: until the agent relabels it, it can
@@ -1260,21 +1263,51 @@ ONWARD_NEVER6 = "::/127, ::ffff:0.0.0.0/96, fe80::/10, ff00::/8"
 def onward_guard(config, dual):
   """The destinations a connection f-l7 terminated may be connected
   onward to from the node: those the uplink's masquerade gives the
-  node's address anyway, of each family it masquerades (`cluster`,
-  `cluster6`: every node's pod range and address and `cluster-cidrs`
-  are left untranslated), less ONWARD_NEVER. A pod, a node, the
-  cluster's ranges, a link-local service and a family the node does not
-  masquerade would see the node where they see the pod: a `proxy to`
-  by name does not terminate a connection to them (firewall.py,
-  `Embedded.l7_lines`). "" where no family is masqueraded."""
+  node's address anyway, of each family it masquerades, less
+  ONWARD_NEVER. A pod, a node, the cluster's ranges, a link-local
+  service and a family the node does not masquerade would see the node
+  where they see the pod: a `proxy to` by name does not terminate a
+  connection to them (firewall.py, `Embedded.l7_lines`). "" where no
+  family is masqueraded.
+
+  The cluster is read from the ipcache (`ipcache`, `ipcache6`), a map
+  the pods' program loads anyway, where the masquerade's own `cluster`
+  tables would cost it two more (past the kernel's 64 beside an
+  FQDNPolicy's tls on the widest shape). The ipcache holds every pod's
+  and node's address; where this guard is written it also holds every
+  range of `cluster` and `cluster6` (`onward_ranges`), so it covers at
+  least what the masquerade leaves untranslated. f-l7 reads the same
+  table from its file: the datapath and f-l7 agree on every address."""
   parts = []
   if config.masquerade:
     parts.append("(pkt.dst_ip in [0.0.0.0/0] and not pkt.dst_ip in "
-                 f"cluster and not pkt.dst_ip in [{ONWARD_NEVER4}])")
+                 f"ipcache and not pkt.dst_ip in [{ONWARD_NEVER4}])")
   if dual and config.masq6:
     parts.append("(pkt.dst_ip6 in [::/0] and not pkt.dst_ip6 in "
-                 f"cluster6 and not pkt.dst_ip6 in [{ONWARD_NEVER6}])")
+                 f"ipcache6 and not pkt.dst_ip6 in [{ONWARD_NEVER6}])")
   return " or ".join(parts)
+
+def onward_ranges(cluster, config, dual, tables):
+  """Adds to `tables`' ipcache and ipcache6 every range of the cluster
+  the masquerade leaves untranslated (`cluster_ranges`,
+  `cluster_ranges6`: each node's pod range and addresses, the
+  `cluster-cidrs`), of each family it masquerades, as identity
+  `cluster` (identity.CLUSTER): what `onward_guard` reads. A range
+  already a key there (a node's address, a pod's) keeps its entry, which
+  covers it as well; a longer entry inside a range (a pod's) keeps its
+  identity, the longest prefix being what `ident()` reads. No selector
+  holds `cluster`, so every policy reads such an address as it read it
+  before, as world."""
+  for name, on, ranges in (
+      ("ipcache", config.masquerade, cluster_ranges),
+      ("ipcache6", dual and config.masq6, cluster_ranges6)):
+    if not on or name not in tables:
+      continue
+    have = {ipaddress.ip_network(e.split("=", 1)[0], strict=False)
+            for e in tables[name]}
+    for r in sorted(ranges(cluster, config.cluster_cidrs)):
+      if ipaddress.ip_network(r) not in have:
+        tables[name].add(f"{r}={ids.CLUSTER}")
 
 def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None):
   """The FirewallPolicies' rules by name, in order of name, for the end
@@ -1981,6 +2014,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
           f"would hand over")
       fw_proxy = {}
       text = text_of(fw_proxy)
+  if any(fw.name in fw_proxy and fw.named_proxies() for fw in fw_here):
+    # A `proxy to` by name reads the cluster from the ipcache.
+    onward_ranges(cluster, config, dual, tables)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

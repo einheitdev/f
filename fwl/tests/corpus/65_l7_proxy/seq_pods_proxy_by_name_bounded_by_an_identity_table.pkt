@@ -1,0 +1,70 @@
+name: "proxy to by name at a Kubernetes node's pods, bounded by the ipcache read with in"
+# What f-agent writes for a FirewallPolicy's `proxy to` by name
+# (docs/kubernetes-internals.md, "Handing connections to a proxy"): the
+# rule never terminates a destination the cluster knows, read from the
+# ipcache the program loads for its policy anyway (`in` on a `value =
+# ident` table: any covering entry, the identity unread). A pod's
+# address, a node's and a range of the cluster (identity 4, `cluster`)
+# are parked for the drop by name and keep the pod's address; f-l7
+# reads the same table by its keys, so the proxy rule does not take
+# them by name either, and the allow after it does. Only an address
+# outside it is terminated.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni ends_with ".example.com" and (pkt.dst_ip in [0.0.0.0/0] and not pkt.dst_ip in ipcache and not pkt.dst_ip in [169.254.0.0/16])
+  allow
+hook: tc_ingress
+table_data:
+  ipcache: ["10.244.1.11/32=300", "10.244.2.10/32=301", "172.18.0.3/32=2", "10.244.2.0/24=4", "10.96.0.0/12=4"]
+sequence:
+  - name: "a SYN outside the cluster: TERMINATE, up"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "a SYN to a pod: parked for the name rules"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="10.244.2.10", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its name is the proxy's, but the destination is the cluster's: copied, and the allow after the proxy decides"
+    builder: tls(src_ip="10.244.1.11", dst_ip="10.244.2.10", src_port=41001, sni="api.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 3 }
+  - name: "a SYN to an address of a pod range no pod holds: parked"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="10.244.2.99", src_port=41002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a SYN to a range with no endpoint (cluster-cidrs): parked"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="10.100.7.7", src_port=41003, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a SYN to another node's address: parked"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="172.18.0.3", src_port=41004, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a SYN to the metadata service: parked"
+    builder: tcp(src_ip="10.244.1.11", dst_ip="169.254.169.254", src_port=41005, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and a drop by name above the proxy still drops a parked one"
+    builder: tls(src_ip="10.244.1.11", dst_ip="169.254.169.254", src_port=41005, sni="evil.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }

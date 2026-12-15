@@ -13,6 +13,7 @@ import pytest
 
 from f_agent import firewall
 from f_agent import fqdn
+from f_agent import identity as ids
 from f_agent import model
 from f_agent import translate
 
@@ -317,6 +318,9 @@ class TestTranslate:
 # --- The node's text, through fwl's oracles ---------------------------------
 
 def _case(p, endpoint, src, steps):
+  """A .pkt case of the node's text at the pods' @tc_ingress for the
+  endpoint at `src` (an address, or a list of them)."""
+  srcs = [src] if isinstance(src, str) else list(src)
   words = set(_block(p.text).replace("(", " ").replace(")", " ")
               .replace(",", " ").split())
   tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
@@ -333,7 +337,7 @@ source_fw: |
 hook: tc_ingress
 ingress_zone: pods
 endpoint_ident: {endpoint}
-endpoint_addrs: ["{src}"]
+endpoint_addrs: {json.dumps(srcs)}
 table_data:
 {tdata}
 sequence:
@@ -457,26 +461,83 @@ def test_by_name_beside_tls_a_terminated_connection_keeps_its_admission(
 def test_the_onward_guard_is_what_the_node_masquerades():
   cfg = translate.Config(node_name="n1")
   g = translate.onward_guard(cfg, dual=True)
-  assert "not pkt.dst_ip in cluster" in g
-  assert "not pkt.dst_ip6 in cluster6" in g
+  # The cluster as the ipcache holds it: a map the pods' program loads
+  # anyway, where the masquerade's own tables would be two more.
+  assert "not pkt.dst_ip in ipcache" in g
+  assert "not pkt.dst_ip6 in ipcache6" in g
+  assert "cluster" not in g
   assert "169.254.0.0/16" in g and "127.0.0.0/8" in g
   assert "fe80::/10" in g and "::ffff:0.0.0.0/96" in g
-  assert "cluster6" not in translate.onward_guard(cfg, dual=False)
+  assert "ipcache6" not in translate.onward_guard(cfg, dual=False)
   v6_off = translate.Config(node_name="n1", masquerade6=False)
   assert "dst_ip6" not in translate.onward_guard(v6_off, dual=True)
   off = translate.Config(node_name="n1", masquerade=False, masquerade6=False)
   assert translate.onward_guard(off, dual=True) == ""
 
+def _ranges(entries):
+  """{prefix: identity} of a table's `prefix=identity` entries."""
+  return dict((k, int(v)) for k, v in (e.split("=") for e in entries))
+
+def test_the_ipcache_holds_every_range_the_masquerade_leaves_alone():
+  # Where a `proxy to` by name is in force: every range of `cluster` and
+  # `cluster6` (each node's pod range and addresses, `cluster-cidrs`)
+  # is in the ipcache, so the guard excludes at least what the
+  # masquerade does; a pod or node keeps its own identity.
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+  c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  c.nodes["n2"].internal_ips6 = ("fc00::3",)
+  cidrs = ("10.96.0.0/12", "fd00:96::/108", "192.168.50.7/32")
+  p = tf.plan(c, l7=True, cluster_cidrs=cidrs)
+  assert p.firewall_partial == {}
+  v4, v6 = _ranges(p.tables["ipcache"]), _ranges(p.tables["ipcache6"])
+  for r in p.tables["cluster"]:
+    assert r in v4, r
+  for r in p.tables["cluster6"]:
+    assert r in v6, r
+  assert v4["10.244.2.0/24"] == v4["10.96.0.0/12"] == ids.CLUSTER
+  assert v4["192.168.50.7/32"] == ids.CLUSTER
+  assert v6["fd00:10:244:2::/64"] == v6["fd00:96::/108"] == ids.CLUSTER
+  # A node's address keeps its own entry, and a pod's.
+  assert v4["172.18.0.3/32"] == ids.REMOTE_NODE
+  assert v4["172.18.0.2/32"] == ids.HOST
+  assert v6["fc00::3/128"] == ids.REMOTE_NODE
+  assert v4["10.244.1.11/32"] == p.pod_idents["shop/web"]
+  # No selector holds `cluster`: every policy reads it as world.
+  for name, role in p.roles.items():
+    if role in ("iso", "selector"):
+      assert str(ids.CLUSTER) not in p.tables[name], name
+  for name in ("pol_in", "pol_eg"):
+    assert not any(e.split("/")[1] == str(ids.CLUSTER)
+                   for e in p.tables[name])
+  # Without a `proxy to` by name the ipcache is what it always was.
+  for other in (cluster(egress()), tf.cluster()):
+    q = tf.plan(other, l7=True, cluster_cidrs=cidrs)
+    assert all(e.split("=")[1] != str(ids.CLUSTER)
+               for e in q.tables["ipcache"])
+  # Nor where it cannot hand connections over (no Layer 7).
+  q = tf.plan(c, cluster_cidrs=cidrs)
+  assert all(e.split("=")[1] != str(ids.CLUSTER)
+             for e in q.tables["ipcache"])
+
+def test_a_family_not_masqueraded_gets_no_ranges():
+  c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
+  c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+  c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  p = tf.plan(c, l7=True, masquerade6=False)
+  assert ids.CLUSTER in _ranges(p.tables["ipcache"]).values()
+  assert ids.CLUSTER not in _ranges(p.tables["ipcache6"]).values()
+
 def test_only_a_proxy_by_name_is_bounded_by_it():
   c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
   p = tf.plan(c, l7=True)
   by_name = _proxies(p.text)
-  assert len(by_name) == 1 and "not pkt.dst_ip in cluster" in by_name[0]
+  assert len(by_name) == 1 and "not pkt.dst_ip in ipcache" in by_name[0]
   analyzer.analyze(parser.parse(p.text))
   # By port alone: every connection it terminates goes to the proxy,
   # none onward from the node, so nothing bounds it (milestone 3).
   plain = _proxies(tf.plan(cluster(egress()), l7=True).text)
-  assert plain and all("cluster" not in x for x in plain)
+  assert plain and all("ipcache" not in x for x in plain)
 
 def test_a_family_the_node_does_not_masquerade_is_said():
   c = cluster(egress(policy=BY_NAME, tests=BY_NAME_TESTS))
@@ -492,6 +553,10 @@ def test_a_family_the_node_does_not_masquerade_is_said():
   assert tf.plan(cluster(egress()), l7=True,
                  masquerade=False).firewall_partial == {}
 
+def _syn6(src, sport, dst="2001:db8::9", dport=443):
+  return (f'tcp6(src_ip="{src}", dst_ip="{dst}", src_port={sport}, '
+          f'dst_port={dport}, syn=true, seq=1000)')
+
 @pytest.mark.parametrize("dual", [False, True])
 @pytest.mark.parametrize("routing", ["native", "tunnel"])
 def test_a_proxy_by_name_terminates_nothing_the_node_would_not_masquerade(
@@ -500,16 +565,29 @@ def test_a_proxy_by_name_terminates_nothing_the_node_would_not_masquerade(
   # the node's own services (kubelet on a node address, the metadata
   # service). Neither is terminated: decided as without the policy,
   # from web's own address. Only an address the node masquerades for
-  # is.
+  # is. Nor is an address the ipcache knows no pod or node at, inside
+  # a pod range or `cluster-cidrs`: the masquerade leaves those alone
+  # too.
   # BY_NAME without its allow: nothing of the policy's own exempts the
   # cluster's addresses.
   policy = BY_NAME.replace("allow if pkt.dst_ip in [10.0.0.0/8]\n", "")
   assert "10.0.0.0/8" not in policy
   c = cluster(egress(policy=policy, tests=[]))
+  addrs = ["10.244.1.11"]
   if dual:
     c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
     c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
-  p = tf.plan(c, l7=True, routing=routing, drop_events=100)
+    c.nodes["n2"].internal_ips6 = ("fc00::3",)
+    c.pods["shop/web"].ip6 = "fd00:10:244:1::11"
+    c.pods["other/sshd"].ip6 = "fd00:10:244:2::10"
+    addrs.append("fd00:10:244:1::11")
+  # A pod outside every pod range (another IPAM's): the ipcache holds
+  # it, so it is not terminated either.
+  c.pods["other/odd"] = model.Pod("other", "odd", labels={"app": "odd"},
+                                  ip="192.168.77.5", node="n2",
+                                  phase="Running")
+  p = tf.plan(c, l7=True, routing=routing, drop_events=100,
+              cluster_cidrs=("10.96.0.0/12", "fd00:96::/108"))
   assert p.firewall_partial == {}
   web = p.pod_idents["shop/web"]
   steps = [
@@ -529,7 +607,35 @@ def test_a_proxy_by_name_terminates_nothing_the_node_would_not_masquerade(
      "{ state: pending }"),
     ("loopback's range", _syn("10.244.1.11", 41005, dst="127.0.0.9"),
      "allow", "{ state: pending }"),
+    ("an address of the other node's pod range no pod holds",
+     _syn("10.244.1.11", 41006, dst="10.244.2.99"), "allow",
+     "{ state: pending }"),
+    ("an address of cluster-cidrs with no endpoint",
+     _syn("10.244.1.11", 41007, dst="10.96.7.7"), "allow",
+     "{ state: pending }"),
+    ("a pod outside every pod range",
+     _syn("10.244.1.11", 41008, dst="192.168.77.5"), "allow",
+     "{ state: pending }"),
   ]
+  if dual:
+    src6 = "fd00:10:244:1::11"
+    steps += [
+      ("IPv6 outside the cluster: terminated", _syn6(src6, 42000),
+       "allow", "{ state: terminate }"),
+      ("an IPv6 pod on the other node", _syn6(src6, 42001,
+                                              dst="fd00:10:244:2::10"),
+       "allow", "{ state: pending }"),
+      ("an IPv6 address of a pod range no pod holds",
+       _syn6(src6, 42002, dst="fd00:10:244:2::99"), "allow",
+       "{ state: pending }"),
+      ("the other node's IPv6 address", _syn6(src6, 42003, dst="fc00::3"),
+       "allow", "{ state: pending }"),
+      ("an IPv6 address of cluster-cidrs", _syn6(src6, 42004,
+                                                 dst="fd00:96::7"),
+       "allow", "{ state: pending }"),
+      ("IPv6 link-local", _syn6(src6, 42005, dst="fe80::1"), "allow",
+       "{ state: pending }"),
+    ]
   path = tmp_path / "web.pkt"
-  path.write_text(_case(p, web, "10.244.1.11", steps))
+  path.write_text(_case(p, web, addrs, steps))
   _run(path)

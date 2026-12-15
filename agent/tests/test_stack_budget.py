@@ -47,6 +47,13 @@ name. Each object is also held to the verifier's 64 maps a program
 (`maps_used`): the widest pods' @tc_ingress uses 61 with FW_L7, as
 with eight FQDNPolicy name sets, and 59 with one rule by name; its
 rules by name read no map, its head its selector and fed table.
+
+A `proxy to` by name (`FW_PROXY_NAME`) measured on 2026-12-15: with
+its bound on the cluster read from the masquerade's `cluster` and
+`cluster6`, the widest pods' @tc_ingress beside eight FQDNPolicy name
+sets used 66 maps (the agent wrote f-l7's reset); read from the ipcache
+the hook loads anyway, 64, as by port, and with `fwl7` too 65 (reset,
+63). The stack is 448 / 416 on every such shape, before and after.
 """
 
 import concurrent.futures
@@ -273,12 +280,13 @@ def all_shapes():
       yield f"{name}-sni-proxy", render(shape, SNI_SLOTS, fw=[p], proxy=[p])
       yield (f"{name}-sni-fwl7-proxy-reset",
              render(shape, SNI_SLOTS, fw=[fw_l7(), p]))
-      # By name beside tls the cluster's ranges, which it never
-      # terminates, are two more maps: past the 64 on this shape, so
-      # the agent writes the reset (`-sni-proxyname-reset`).
+      # By name beside tls: the cluster's ranges, which it never
+      # terminates, are read from the ipcache the hook loads anyway, so
+      # it costs what by port does. With fwl7 too it is past the 64, as
+      # by port is, and the agent writes the reset.
       n = fw_proxy(FW_PROXY_NAME)
-      yield (f"{name}-sni-proxyname-reset",
-             render(shape, SNI_SLOTS, fw=[n]))
+      yield (f"{name}-sni-proxyname",
+             render(shape, SNI_SLOTS, fw=[n], proxy=[n]))
       yield (f"{name}-sni-fwl7-proxyname-reset",
              render(shape, SNI_SLOTS, fw=[fw_l7(), n]))
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
@@ -398,7 +406,7 @@ def test_the_widest_pods_hooks_keep_a_margin(measured):
            for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7",
                      f"{w}-sni-fwl7", f"{w}-proxy", f"{w}-fwl7-proxy",
                      f"{w}-sni-proxy", f"{w}-sni-fwl7-proxy-reset",
-                     f"{w}-proxyname", f"{w}-sni-proxyname-reset",
+                     f"{w}-proxyname", f"{w}-sni-proxyname",
                      f"{w}-sni-fwl7-proxyname-reset")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
@@ -579,22 +587,32 @@ def test_proxy_to_beside_every_policy_by_name_is_past_the_maps():
     reset = render(shape, SNI_SLOTS, fw=[e, p])
     assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
 
-def test_a_proxy_by_name_costs_the_clusters_ranges_more(measured):
+def test_a_proxy_by_name_costs_what_one_by_port_does(measured):
   # A `proxy to` by name terminates by its packet part (the sources'
   # tables as one by port, destination literals, which are no map) and
-  # never what the node does not masquerade, read from the masquerade's
-  # own tables (`cluster`, `cluster6`): two maps more than by port on a
-  # dual-stack node. Beside tls on the widest shape that is past the
-  # 64, and the agent writes the reset, as beside fwl7 too.
+  # never what the node does not masquerade, read from the ipcache
+  # (`ipcache`, `ipcache6`), which the hook reads for every NetworkPolicy
+  # check anyway: no map more than by port. The masquerade's own tables
+  # (`cluster`, `cluster6`) would be two more, past the 64 beside tls
+  # on this shape (66). Beside tls it fits; with the fwl7 policy too it
+  # is past the 64 as by port is, and the agent writes the reset.
   e, n = fw_l7(), fw_proxy(FW_PROXY_NAME)
   for name, shape in widest():
     by_name = measured.maps[f"{name}-proxyname"]["pods.tc_ingress"]
     by_port = measured.maps[f"{name}-proxy"]["pods.tc_ingress"]
-    assert by_name == by_port + 2, (name, by_port, by_name)
+    assert by_name == by_port, (name, by_port, by_name)
+    prog = analyzer.analyze(parser.parse(render(shape, fw=[n], proxy=[n])))
+    src = emitter.emit_bundle(prog)["pods.tc_ingress.bpf.c"]
+    ids = analyzer.table_map_id(prog)
+    for t in ("cluster", "cluster6"):
+      if t in ids:
+        assert f"fwl_tbl_{ids[t]} " not in src, (name, t)
     if not shape["fqdn_on"]:
       continue
-    for fws in ([n], [e, n]):
-      over = render(shape, SNI_SLOTS, fw=fws, proxy=[n])
-      assert translate.pods_ingress_maps(over) > MAPS_MAX, name
-      reset = render(shape, SNI_SLOTS, fw=fws)
-      assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
+    fits = measured.maps[f"{name}-sni-proxyname"]["pods.tc_ingress"]
+    assert fits == measured.maps[f"{name}-sni-proxy"]["pods.tc_ingress"]
+    assert fits <= MAPS_MAX, (name, fits)
+    over = render(shape, SNI_SLOTS, fw=[e, n], proxy=[n])
+    assert translate.pods_ingress_maps(over) > MAPS_MAX, name
+    reset = render(shape, SNI_SLOTS, fw=[e, n])
+    assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name

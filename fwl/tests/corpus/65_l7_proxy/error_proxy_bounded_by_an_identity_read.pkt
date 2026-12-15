@@ -1,0 +1,25 @@
+name: "a proxy to bounded by ident(...) is refused: f-l7 reads no identity"
+# The rules from the first L7 rule on are decided by f-l7, which reads a
+# table's keys from its file and never an identity (rule 5). A bound on
+# the ipcache is written `not pkt.dst_ip in ipcache`, which both read
+# alike (seq_pods_proxy_by_name_bounded_by_an_identity_table).
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+  upstream squid { address = 10.96.0.50 port = 3128 }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni ends_with ".example.com" and ident(pkt.dst_ip, ipcache) == 0
+  allow
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+expected:
+  compiles: false
+  compile_error_pattern: "f-l7 cannot evaluate"

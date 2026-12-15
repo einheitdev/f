@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "f/l7/facts.h"
@@ -263,6 +264,39 @@ class FqdnTable {
   std::optional<uint32_t> any_;
 };
 
+/// An address table in memory: its prefixes by family and length, so
+/// a lookup costs one hash probe a distinct length present, whatever
+/// the table's size. A `proxy to` by name reads the ipcache, every
+/// pod's address in the cluster (docs/kubernetes-internals.md,
+/// "Handing connections to a proxy").
+class PrefixTable {
+ public:
+  /// Adds `p` (its bits past `len` ignored).
+  void Add(const Prefix& p);
+  /// Some prefix covers the address of `family`.
+  [[nodiscard]] auto Covers(uint8_t family,
+                            const decltype(Tuple::saddr)& addr) const -> bool;
+  [[nodiscard]] auto Size() const -> size_t { return keys_.size(); }
+
+ private:
+  struct Key {
+    decltype(Tuple::saddr) addr{};
+    uint8_t family = 0;
+    uint8_t len = 0;
+    auto operator==(const Key&) const -> bool = default;
+  };
+  struct KeyHash {
+    auto operator()(const Key& k) const -> size_t;
+  };
+  /// `addr` with every bit past `len` cleared.
+  static auto Masked(uint8_t family, const decltype(Tuple::saddr)& addr,
+                     uint8_t len) -> Key;
+  std::unordered_set<Key, KeyHash> keys_;
+  /// The lengths present, IPv4's and IPv6's.
+  std::set<uint8_t> lens4_;
+  std::set<uint8_t> lens6_;
+};
+
 /// Every table of a ruleset, in memory.
 class MemoryTables : public Tables {
  public:
@@ -270,7 +304,7 @@ class MemoryTables : public Tables {
 
   auto Ports(uint32_t id) -> std::set<uint16_t>& { return ports_[id]; }
 
-  auto Prefixes(uint32_t id) -> std::vector<Prefix>& { return prefixes_[id]; }
+  auto Prefixes(uint32_t id) -> PrefixTable& { return prefixes_[id]; }
 
   /// Table `id` emptied, whatever its kind: before its entries are read
   /// again from a runtime write.
@@ -290,7 +324,7 @@ class MemoryTables : public Tables {
  private:
   std::map<uint32_t, FqdnTable> fqdn_;
   std::map<uint32_t, std::set<uint16_t>> ports_;
-  std::map<uint32_t, std::vector<Prefix>> prefixes_;
+  std::map<uint32_t, PrefixTable> prefixes_;
 };
 
 /// The prefix covers the address of `family`.

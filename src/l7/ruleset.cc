@@ -951,7 +951,7 @@ auto AddEntry(const TableInfo& info, std::string_view key,
           (exact && p->len != full)) {
         return false;
       }
-      tables->Prefixes(info.id).push_back(*p);
+      tables->Prefixes(info.id).Add(*p);
       return true;
     }
   }

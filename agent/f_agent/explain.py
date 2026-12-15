@@ -162,7 +162,9 @@ class Provenance:
     reserved = {ids.WORLD: "world (an address no table covers)",
                 ids.HOST: "this node (host)",
                 ids.REMOTE_NODE: "another node (remote-node)",
-                ids.INIT: "init (a pod not yet labelled by the agent)"}
+                ids.INIT: "init (a pod not yet labelled by the agent)",
+                ids.CLUSTER: "cluster (an address in the cluster's ranges "
+                             "no pod or node holds)"}
     if ident in reserved:
       return f"{reserved[ident]} [{ident}]"
     if ident in self.pods:
@@ -743,10 +745,12 @@ def _provenance(view, cluster):
     for e in view.tables.get(name, ()):
       k, _, v = str(e).replace(" ", "=").partition("=")
       try:
-        by_addr[ipaddress.ip_network(k, strict=False)
-                .network_address.compressed] = int(v)
+        net = ipaddress.ip_network(k, strict=False)
       except ValueError:
         continue
+      # A range (`cluster`, translate.onward_ranges) names no pod.
+      if net.prefixlen == net.max_prefixlen:
+        by_addr[net.network_address.compressed] = int(v)
   idents, pods = {}, {}
   for pod in cluster.pods.values():
     for a in (pod.ip, pod.ip6):
@@ -1738,10 +1742,12 @@ def _fill_idents(view, cluster):
             + list(view.tables.get("ipcache6", ()))):
     k, _, v = str(e).replace(" ", "=").partition("=")
     try:
-      by_addr[ipaddress.ip_network(k, strict=False)
-              .network_address.compressed] = int(v)
+      net = ipaddress.ip_network(k, strict=False)
     except ValueError:
       continue
+    # A range (`cluster`, translate.onward_ranges) names no pod.
+    if net.prefixlen == net.max_prefixlen:
+      by_addr[net.network_address.compressed] = int(v)
   for pod in cluster.pods.values():
     if pod.node != view.name or pod.key in view.pod_idents:
       continue

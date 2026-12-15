@@ -131,3 +131,16 @@ def test_p11s_network_policy_admits_the_second_web_server():
   assert kp.TO_SRV["spec"]["egress"][1]["to"] == [
     {"podSelector": {"matchLabels": {"role": "server"}}}]
   assert len(kp.to_srv(("172.18.0.10", ""))["spec"]["egress"][1]["to"]) == 2
+
+def test_p14s_unused_addresses_are_the_ranges_250th():
+  assert kp.unused_of(["10.244.1.0/24", "fd00:10:244:1::/64"]) == {
+    4: "10.244.1.250", 6: "fd00:10:244:1::fa"}
+  assert kp.unused_of([]) == {}
+
+def test_the_accepted_count_is_read_per_node(monkeypatch):
+  pods = {"n1": {"metadata": {"name": "f-a"}},
+          "n2": {"metadata": {"name": "f-b"}}}
+  monkeypatch.setattr(kp.l7, "f_pods", lambda run: pods)
+  out = {"f-a": {"terminated": {"accepted": 5}}, "f-b": {}}
+  monkeypatch.setattr(kp.l7, "fd_l7", lambda run, pod: out[pod])
+  assert kp.accepted(None) == {"n1": 5, "n2": 0}

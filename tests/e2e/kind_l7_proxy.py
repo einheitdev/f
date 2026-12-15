@@ -90,13 +90,20 @@ Then `proxy-out` by name and by destination (POLICY_BY_NAME,
       host-network pod on the last node listening on 443, which answers
       with the address it was reached from): from a plain pod on each
       node, both families, it sees the pod's own address, never a
-      node's, and nothing goes onward from a node.
+      node's, and nothing goes onward from a node;
+  P14. by name, an address of the other node's pod range that no pod
+      holds (the range's 250th): from a plain pod on each node, both
+      families, a proxied name and another are not terminated (no
+      connection at all, where a terminated one would be accepted by
+      the node), f-l7 accepts nothing, HAProxy sees nothing and nothing
+      goes onward: the ipcache holds the ranges as well as the pods.
 
 Never touches the machine's own network (as kind_l7.py). `--delete`
 removes the cluster and the web servers.
 """
 
 import argparse
+import ipaddress
 import json
 import pathlib
 import subprocess
@@ -553,7 +560,7 @@ def scenario(run, results, docker, web, nodes, has6, proxy_image):
     f"lines {evil[:1] + reset[:1]}")
 
 def by_name_scenario(run, results, web, nodes, has6, image):
-  """P9-P13."""
+  """P9-P14."""
   fams = (4, 6) if has6 else (4,)
   plains = [f"plain-{i}" for i in range(len(nodes))]
   addrs = dual.pod_ips(run, "demo", "role=plain")
@@ -740,6 +747,63 @@ def by_name_scenario(run, results, web, nodes, has6, image):
     f"per node {grew}")
   run.k("delete", "pod", "-n", "demo", "peer", "--wait=false", check=False)
 
+  # P14: an address of a pod range no pod holds is the cluster's too.
+  unused = unused_pod_addresses(run, nodes)
+  before_log = len(haproxy_lines(run))
+  before, taken = onward(run), accepted(run)
+  cases = []
+  for i, pod in enumerate(plains):
+    # The other node's range: across the nodes.
+    far = unused.get(nodes[(i + 1) % len(nodes)], {})
+    for f in fams:
+      if f not in far:
+        continue
+      for sni in ("www.proxied.test", "www.allowed.test"):
+        cases.append((f"{pod} IPv{f} -> {far[f]} {sni}", l7.hello(
+          run, pod, far[f], f, sni), "NOCONN"))
+  time.sleep(1)
+  logged = haproxy_lines(run)[before_log:]
+  after, took = onward(run), accepted(run)
+  grew = {n: after.get(n, 0) - before.get(n, 0) for n in after}
+  more = {n: took.get(n, 0) - taken.get(n, 0) for n in took}
+  name = ("P14. by name, an address of a pod range no pod holds is not "
+          "terminated, by either name")
+  l7.judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and bool(cases) and not logged
+    and all(v == 0 for v in grew.values())
+    and all(v == 0 for v in more.values()),
+    f"HAProxy saw {logged}; onward per node {grew}; accepted per node "
+    f"{more}; {detail}")
+
+def unused_pod_addresses(run, nodes):
+  """{node: {family: an address of its pod range no pod holds}}: the
+  range's 250th address (::fa), which no pod of this cluster has."""
+  out = {}
+  for item in run.kj("get", "nodes")["items"]:
+    name = item["metadata"]["name"]
+    if name not in nodes:
+      continue
+    out[name] = unused_of(item["spec"].get("podCIDRs") or ())
+  return out
+
+def unused_of(cidrs):
+  """{family: each range's 250th address}."""
+  out = {}
+  for cidr in cidrs:
+    net = ipaddress.ip_network(cidr)
+    out[net.version] = str(net.network_address + 250)
+  return out
+
+def accepted(run):
+  """{node: the connections f-l7 terminated there}."""
+  out = {}
+  for node, p in l7.f_pods(run).items():
+    term = l7.fd_l7(run, p["metadata"]["name"]).get("terminated") or {}
+    out[node] = term.get("accepted") or 0
+  return out
+
 def main():
   """Create or reuse the cluster, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -814,7 +878,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 13
+  ok = len(results) == 14
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
