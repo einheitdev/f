@@ -54,6 +54,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Fixed
 
+- **`einheit-f update apply` waits for dpkg's lock instead of failing.** An update that started while apt-daily or unattended-upgrades held the lock failed at once and rolled back; every `apt-get` the updater runs that takes the lock now waits up to five minutes for it (`DPkg::Lock::Timeout=300`).
 - **A gateway port whose XDP `fd` takes off is no longer one f-l7's frames are turned into.** When `fd` stops (or takes a port out of the policy), it now also takes the port out of `fwl_l7_inject`; until now an entry could outlive the program, and with the link guard (which outlives `fd`) still sealing f-l7's frames for a port marked generic, they reached the stack with the seal on (harmless to IP, but forwarded with the trailer on a bridge port).
 - **Console: Policy, Names no longer answers 500 just after a policy is applied.** Between a policy load and f-l7's first report fd says null for the connections it has not counted yet, which the page read as a number.
 - **Kubernetes: a FirewallPolicy whose rule on `tls.*` names no protocol, with a rule above it that reads `l7`** wrote `pkt.proto in [tcp, udp]` into the node's text, which fwl's guard analysis refused, so the node could not compile its policy; it is written `(pkt.proto == tcp or pkt.proto == udp)`.
