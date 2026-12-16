@@ -110,6 +110,7 @@ def test_listeners_f_does_not_serve_say_why():
     {"group": gwapi.GROUP, "kind": "TLSRoute"}]
   assert cond(by["term"]["conditions"], "Accepted")["reason"] == (
     "UnsupportedValue")
+  assert by["term"]["supportedKinds"] == []
   assert cond(by["http"]["conditions"], "Accepted")["reason"] == (
     "UnsupportedProtocol")
   assert by["http"]["supportedKinds"] == []

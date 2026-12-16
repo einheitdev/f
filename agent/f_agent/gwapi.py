@@ -214,7 +214,9 @@ def validate_listeners(listeners):
       continue
   for s in out:
     li = s.listener
-    if li.protocol != "TLS" or s.conflicted:
+    # Only a listener f serves takes a kind of route: a TLS listener in
+    # Terminate mode says none, as an HTTP one does.
+    if li.protocol != "TLS" or li.mode != "Passthrough" or s.conflicted:
       continue
     if li.kinds is None:
       s.supported_kinds = [(GROUP, ROUTE_KIND)]

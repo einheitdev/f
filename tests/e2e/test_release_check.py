@@ -133,3 +133,11 @@ def test_the_proxy_jobs_run_kind_l7_proxy_only_with_a_proxy_image():
   assert tunwg[tunwg.index("--routing") + 1] == "tunnel"
   assert tunwg[tunwg.index("--encryption") + 1] == "wireguard"
   assert jobs["l7-proxy"].cleanup[-1] == "e2erel-l7-proxy"
+
+def test_the_gateway_jobs_run_kind_gateway_in_both_routings():
+  native, tunnel = rc.jobs(_args(jobs=["gateway", "gateway-tun"]))
+  assert native.steps[0][1].endswith("tests/e2e/kind_gateway.py")
+  assert "--routing" not in native.steps[0]
+  step = tunnel.steps[0]
+  assert step[step.index("--routing") + 1] == "tunnel"
+  assert step[-1] == "--delete"

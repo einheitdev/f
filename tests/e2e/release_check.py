@@ -27,6 +27,8 @@ when every job passed.
   ingress    kind_ingress.py: ingress-nginx and Envoy Gateway behind
              addresses of f's own, with the NetworkPolicies and
              FirewallPolicies of deploy/examples/ingress
+  gateway*   kind_gateway.py: Gateway API TLSRoute passthrough served by
+             f itself, natively and through the tunnel
   quickstart kind_quickstart.py: docs/quickstart-kind.md as written,
              with the images standing in for the release's
 
@@ -91,6 +93,8 @@ SCRIPTS = {
   "firewall": ("kind_firewall.py", []),
   "lbpool": ("kind_lbpool.py", []),
   "ingress": ("kind_ingress.py", []),
+  "gateway": ("kind_gateway.py", []),
+  "gateway-tun": ("kind_gateway.py", ["--routing", "tunnel"]),
 }
 
 HELM_SCRIPTS = {
