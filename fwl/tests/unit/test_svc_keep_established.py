@@ -50,6 +50,17 @@ def _run(path: Path) -> dict[str, str]:
   return _statuses(fwl_runner.run_case(pkt.load(path)))
 
 
+def _run_on_bpf(path: Path) -> dict[str, str]:
+  """`_run`, skipped where the BPF oracle cannot seed the case: a flow
+  older than this host has been up (the ended flow's 25 hours, on a
+  freshly booted machine) is skipped by that oracle, which then can
+  neither pass nor fail."""
+  young = fwl_runner._seed_before_boot(pkt.load(path))
+  if young:
+    pytest.skip(young)
+  return _run(path)
+
+
 def _rev(state=(), age=1.0, addr=FRONT, port=80, moved_from=0,
          lifetime=True):
   bits = 0
@@ -235,7 +246,7 @@ class TestTheCorpusIsNotVacuous:
   def test_a_broken_ipv4_rule_fails_on_bpf(self, monkeypatch, stem, cut,
                                            paste):
     self._plant(monkeypatch, "_SVC_XLATE_TEMPLATE", cut, paste)
-    statuses = _run(_case("33_services", stem))
+    statuses = _run_on_bpf(_case("33_services", stem))
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 
@@ -255,7 +266,7 @@ class TestTheCorpusIsNotVacuous:
   def test_a_broken_ipv6_rule_fails_on_bpf(self, monkeypatch, stem, cut,
                                            paste):
     self._plant(monkeypatch, "_SVC6_XLATE_TEMPLATE", cut, paste)
-    statuses = _run(_case("38_services6", stem))
+    statuses = _run_on_bpf(_case("38_services6", stem))
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 
@@ -270,7 +281,7 @@ class TestTheCorpusIsNotVacuous:
   def test_a_broken_dsr_rule_fails_on_bpf(self, monkeypatch, stem, paste):
     self._plant(monkeypatch, "_DSR_IN_TEMPLATE",
                 "!(live && proto == IPPROTO_TCP)", paste)
-    statuses = _run(_case("50_dsr", stem))
+    statuses = _run_on_bpf(_case("50_dsr", stem))
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 
@@ -284,7 +295,7 @@ class TestTheCorpusIsNotVacuous:
                 "                    fwl_svc_alive(number, fw->ip, fw->port),"
                 " tcp, now)",
                 "fwl_svc_alive(number, fw->ip, fw->port)", module=accel)
-    statuses = _run(_case(
+    statuses = _run_on_bpf(_case(
       "53_xdp_nodeport",
       "seq_an_established_connection_keeps_its_remote_backend_at_xdp"))
     assert statuses["bpf"] == "pass", statuses
