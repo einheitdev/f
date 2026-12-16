@@ -182,7 +182,7 @@ def park_udp(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     if fail_open:
       return out(False, "unavailable_bypass"), r(
         e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
-        l7_state=l7_abi.L7_ALLOW)
+        l7_released=int(fail_open), l7_state=l7_abi.L7_ALLOW)
     return out(True, "unavailable_drop"), e
   if e.l7_copies < l7_abi.COPIES_UDP:
     return (out(True, "copy", l7_abi.KIND_PENDING),
@@ -252,7 +252,10 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          zone_id: int = 0, tail: int = 0,
          out: bool = False) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
-  one whose header the parse could not reach (UNREACHABLE). `tc`: the
+  one whose header the parse could not reach (UNREACHABLE). `fail_open`
+  is the fail mode as the park is told it: false for closed, else the
+  bypass entry's tag (True, 1, from a caller with no tag), which a
+  bypassed entry is written with beside RULE_BYPASS. `tc`: the
   park at an endpoints zone's @tc_ingress, which resets both ends of a
   fail-closed flow itself (the RSTs' own tally, which depends on the
   routes the FIB finds, is not modelled) and strips a Fast Open SYN
@@ -326,7 +329,7 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     if fail_open:
       return Outcome(False, stat="unavailable_bypass"), r(
         e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
-        l7_state=l7_abi.L7_ALLOW)
+        l7_released=int(fail_open), l7_state=l7_abi.L7_ALLOW)
     if tc:
       return Outcome(True, stat="unavailable_drop",
                      resets=out and seg.plain), e

@@ -6,7 +6,8 @@
 For every block that holds flows: its zone id, its fail mode, its
 names setting, the rules from its first L7 rule on and its default as
 conditions over the facts and the wire tuple, and the tables they read.
-The index of an entry in `rules` is the `l7_rule` f-l7 writes.
+The index of an entry in `rules` is the `l7_rule` f-l7 writes, and its
+`tag` what it writes beside it (`l7_released`).
 
 `report` is the analyzer's rule 6 made visible: per zone, the ports
 held, the rules f-l7 decides and the fail mode.
@@ -246,6 +247,19 @@ def stamp(program: ast.Program) -> int:
   return int.from_bytes(digest[:3], "little") or 1
 
 
+def _identity(zp: ast.ZoneProgram, i: int | None, reach: bool) -> dict:
+  """An entry's `key` (64 bits, hex) and `tag` (16 bits): the way it
+  forwards a flow it allows, across compiles
+  (`l7_rules.entry_identity`), for a flow decided by it and forwarded
+  after a reload (FWL_V04_SPEC.md § Layer 7, "A decided flow across a
+  reload"). None for an entry no flow reaches (`reach` false)."""
+  if not reach:
+    return {}
+  identity = l7_rules.entry_identity(zp, i)
+  return {"key": f"{l7_rules.entry_key(identity):016x}",
+          "tag": l7_rules.entry_tag(identity)}
+
+
 def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
   """`ruleset` without its stamp."""
   zps = [zp for zp in program.programs
@@ -261,6 +275,7 @@ def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
     decls = program.endpoints if zp.hook.is_tc else program.zones
     decl = next((z for z in decls if z.name == zp.zone_name), None)
     rules = []
+    reach = l7_rules.reachable_entries(zp, park.position)
     for i, r in enumerate(zp.rules):
       if i < park.position:
         continue
@@ -279,6 +294,7 @@ def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
         entry["to"] = r.redirect_zone
       if r.action == ast.Action.PROXY:
         entry["upstream"] = r.upstream
+      entry.update(_identity(zp, i, reach[len(rules)]))
       rules.append(entry)
     action = (zp.default.action if zp.default is not None
               else ast.Action.ALLOW)
@@ -287,7 +303,7 @@ def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
       "rule": None, "line": line,
       "text": _text(lines, line, f"default {action.value}"),
       "action": action.value, "verdict": _verdict(action),
-      "when": {"all": []},
+      "when": {"all": []}, **_identity(zp, None, reach[-1]),
     })
     zones[zp.zone_name] = {
       "zone_id": log_abi.zone_id(zp.zone_name),

@@ -27,13 +27,15 @@ mount and pid namespaces of their own with a private bpffs
 (CONTRIBUTING.md, "Tests that need root").
 """
 import dataclasses
+import re
 import socket
 import struct
 import time
 
 import pytest
 
-from fwl import analyzer, ast, bpf_runner, emitter, l7_abi, l7_bench
+from fwl import analyzer, ast, bpf_runner, emitter, interpreter, l7_abi
+from fwl import l7_bench
 from fwl import l7_model, l7park, log_abi, parser, pkt
 from fwl import l7_companion_bench as cb
 from fwl import runner as fwl_runner
@@ -118,6 +120,15 @@ def _pods(egress: str = "allow\n", attrs: str = "") -> ast.Program:
   return _analyze(PODS.format(egress=egress, attrs=attrs))
 
 
+def _bypass_tag() -> int:
+  """The fail mode the pods' park is called with where they bypass: the
+  bypass entry's tag (`interpreter._l7_fail`), which the model writes
+  beside RULE_BYPASS as the park does."""
+  zp = next(z for z in _pods(attrs=" l7_unavailable = bypass").programs
+            if z.zone_name == "pods" and z.hook.kind == "tc_ingress")
+  return interpreter._l7_fail(zp)
+
+
 def _body(src: str, entry: str) -> str:
   at = src.find(f"int fwl_prog{l7park.BODY_SUFFIX}(")
   return src[at if at >= 0 else src.index(f"int {entry}("):
@@ -181,7 +192,13 @@ class TestWhereItGoes:
     src = _emit(_pods(attrs=" l7_unavailable = bypass"), "pods",
                 "tc_ingress")
     zid = log_abi.zone_id("pods")
-    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, 0, 0, &fwl_l7r)" in src
+    # The fail mode is the bypass entry's tag (non-zero: bypass), which
+    # the park writes beside FWL_L7_RULE_BYPASS.
+    m = re.search(rf"fwl_l7_park\(ctx, 0x{zid:08X}u, 0x([0-9A-F]{{4}}), 0, 0, "
+                  r"&fwl_l7r\)", src)
+    assert m and int(m.group(1), 16) != 0
+    assert (f"case FWL_L7_LABEL(FWL_L7_RULE_BYPASS, 0x{m.group(1)}):"
+            in src)
 
 
 class TestTheEgress:
@@ -487,7 +504,7 @@ class TestHold:
            stat="decided")
 
   def test_stale_bypass_allows_uninspected(self, pods_open):
-    f = TcFlow(pods_open, C4, S4, 40006, 443, fail_open=True)
+    f = TcFlow(pods_open, C4, S4, 40006, 443, fail_open=_bypass_tag())
     f.send("S", seq=1)
     f.send("PA", seq=2, payload=HELLO, action=XdpAction.PASS,
            stat="unavailable_bypass")
@@ -653,7 +670,7 @@ class TestQuic:
   def test_f_l7_gone_closed_and_bypass(self, pods, pods_open):
     f = UdpFlow(pods, C4, S4, 41003, 443)
     assert f.send(INITIAL)[3] == "unavailable_drop"
-    g = UdpFlow(pods_open, C4, S4, 41004, 443, fail_open=True)
+    g = UdpFlow(pods_open, C4, S4, 41004, 443, fail_open=_bypass_tag())
     act, _, e, stat = g.send(INITIAL)
     assert (act, stat, e.l7_rule) == (XdpAction.PASS, "unavailable_bypass",
                                       l7_abi.RULE_BYPASS)

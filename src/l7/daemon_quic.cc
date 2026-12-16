@@ -273,6 +273,16 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
   view.wire = flow.wire;
   view.tail = flow.tail;
   auto d = Evaluate(*zone, facts, view, policy->tables);
+  std::optional<Label> label;
+  if (d.state == State::kAllow) {
+    label = LabelFor(*policy, *zone, d.rule);
+    if (!label) {
+      // Allowed by a rule the ruleset in force, whose programs forward
+      // the flow now, does not have: refused, as they would drop it
+      // (f/l7/decided.h).
+      d.state = State::kPending;
+    }
+  }
   bool tell = !d.name.empty() &&
               (d.state != State::kAllow || zone->names == Names::kAll);
   if (tell && d.state == State::kAllow) {
@@ -304,7 +314,8 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
       CtMap* map = MapOf(flow.key.family);
       Verdict verdict;
       verdict.state = State::kAllow;
-      verdict.rule = d.rule;
+      verdict.rule = label->rule;
+      verdict.tag = label->tag;
       // The verdict before the datagrams: the server's answer must meet
       // an allowed flow.
       auto written =

@@ -165,6 +165,12 @@ auto CounterValues(const Counters& c)
       {"rulesets_offered", v(c.rulesets_offered)},
       {"ruleset_offer_errors", v(c.ruleset_offer_errors)},
       {"ruleset_stamp_clashes", v(c.ruleset_stamp_clashes)},
+      {"decided_carried", v(c.decided_carried)},
+      {"decided_rule_gone", v(c.decided_rule_gone)},
+      {"sweeps", v(c.sweeps)},
+      {"swept_moved", v(c.swept_moved)},
+      {"swept_gone", v(c.swept_gone)},
+      {"swept_unknown", v(c.swept_unknown)},
       {"retain_timeout", v(c.retain_timeout)},
       {"names_recorded", v(c.names_recorded)},
       {"names_suppressed", v(c.names_suppressed)},
@@ -210,7 +216,7 @@ void Shared::SetPolicy(std::shared_ptr<const Policy> policy,
   if (policy_ && policy && policy_->ruleset.stamp != stamp) {
     // A reload: the programs before it may have copies in the rings,
     // and flows they stamped, still to decide.
-    KeepLocked(std::move(policy_), now_ns);
+    KeepLocked(std::move(policy_), now_ns, false);
   }
   // The ruleset in force is the one of its stamp: none kept beside it
   // (a reload back to a ruleset kept, or the one offered ahead of it).
@@ -230,11 +236,11 @@ void Shared::Prepare(std::shared_ptr<const Policy> policy, uint64_t now_ns) {
     // In force already: a reload to the same ruleset.
     return;
   }
-  KeepLocked(std::move(policy), now_ns);
+  KeepLocked(std::move(policy), now_ns, true);
 }
 
 void Shared::KeepLocked(std::shared_ptr<const Policy> policy,
-                        uint64_t now_ns) {
+                        uint64_t now_ns, bool offered) {
   const auto& rs = policy->ruleset;
   std::erase_if(kept_, [&](const KeptPolicy& k) {
     if (k.policy->ruleset.stamp != rs.stamp) {
@@ -247,7 +253,7 @@ void Shared::KeepLocked(std::shared_ptr<const Policy> policy,
     }
     return true;
   });
-  kept_.push_back({std::move(policy), now_ns + limits_.keep_ns});
+  kept_.push_back({std::move(policy), now_ns + limits_.keep_ns, offered});
   if (kept_.size() > kRulesetsKept) {
     kept_.erase(kept_.begin(),
                 kept_.begin() + static_cast<ptrdiff_t>(kept_.size() -
@@ -282,6 +288,23 @@ auto Shared::Kept(uint64_t now_ns) -> size_t {
   std::lock_guard lock(mu_);
   ExpireLocked(now_ns);
   return kept_.size();
+}
+
+auto Shared::KeptByAge(uint64_t now_ns) -> KeptRulesets {
+  std::lock_guard lock(mu_);
+  ExpireLocked(now_ns);
+  KeptRulesets out;
+  for (const auto& k : kept_) {
+    (k.offered ? out.newer : out.older).push_back(k.policy);
+  }
+  return out;
+}
+
+auto Shared::IsOlder(const Policy* policy) -> bool {
+  std::lock_guard lock(mu_);
+  return std::ranges::any_of(kept_, [&](const KeptPolicy& k) {
+    return !k.offered && k.policy.get() == policy;
+  });
 }
 
 auto Shared::TakeName(uint32_t zone_id, uint64_t now_ns) -> bool {
@@ -716,21 +739,50 @@ void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
     named.name = d.name;
     drops_->Named(named);
   }
-  if (d.state == State::kAllow) {
-    Allow(flow, d.rule, now_ns);
-    return;
-  }
   notice.block_rule = d.block_rule;
   notice.name = d.name;
+  if (d.state == State::kAllow) {
+    auto label = LabelFor(*policy, *zone, d.rule);
+    if (label) {
+      Allow(flow, *label, now_ns);
+      return;
+    }
+    // Allowed by a rule the ruleset in force, whose programs forward
+    // the flow now, does not have: refused below, as the new programs
+    // would drop it (f/l7/decided.h).
+  }
   if (d.state != State::kDeny) {
     notice.refused = true;
   }
   Deny(flow, d.rule, notice);
 }
 
-// The rule is a byte and the time a u64: not swapped by mistake.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-void Worker::Allow(Flow& flow, uint8_t rule, uint64_t now_ns) {
+auto Worker::LabelFor(const Policy& policy, const ZoneRules& zone,
+                      uint8_t rule) -> std::optional<Label> {
+  auto own = LabelOf(zone, rule).value_or(Label{.rule = rule, .tag = 0});
+  if (!shared_->IsOlder(&policy)) {
+    // The ruleset in force, or one offered ahead whose program parked
+    // the copy: its entry is the one its program has.
+    return own;
+  }
+  auto in_force = shared_->GetPolicy();
+  if (!in_force) {
+    return own;
+  }
+  Counters& c = shared_->counters;
+  auto z = in_force->ruleset.zones.find(zone.zone_id);
+  auto carried = z == in_force->ruleset.zones.end()
+                     ? std::nullopt
+                     : Carry(zone, rule, z->second);
+  if (!carried) {
+    Bump(c.decided_rule_gone);
+  } else if (!(*carried == own)) {
+    Bump(c.decided_carried);
+  }
+  return carried;
+}
+
+void Worker::Allow(Flow& flow, Label label, uint64_t now_ns) {
   Counters& c = shared_->counters;
   FlowId id = IdOf(flow.key);
   size_t decided = std::min(flow.re.Contiguous(), kGuardMax);
@@ -739,7 +791,8 @@ void Worker::Allow(Flow& flow, uint8_t rule, uint64_t now_ns) {
   Verdict verdict;
   verdict.state = State::kAllow;
   verdict.guard = static_cast<uint16_t>(decided);
-  verdict.rule = rule;
+  verdict.rule = label.rule;
+  verdict.tag = label.tag;
   // The verdict before the bytes: a server's answer may come back
   // before the last send returns, and must meet an allowed flow.
   auto written = map == nullptr ? WriteResult::kGone
@@ -859,6 +912,8 @@ void Worker::LostHead(Flow& flow, uint64_t now_ns) {
     Verdict verdict;
     verdict.state = State::kAllow;
     verdict.rule = kRuleBypass;
+    // The bypass entry's tag, as the park writes it.
+    verdict.tag = LabelOf(*zone, kRuleBypass).value_or(Label{}).tag;
     auto written = map == nullptr
                        ? WriteResult::kGone
                        : WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);

@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "f/l7/bounds.h"
+#include "f/l7/decided.h"
 #include "f/l7/eval.h"
 #include "f/l7/quic.h"
 #include "f/l7/reassembly.h"
@@ -238,6 +239,21 @@ struct Counters {
   /// A ruleset that replaced a kept one of another source with the
   /// same stamp (24 bits: rare, and then the older one is let go).
   std::atomic<uint64_t> ruleset_stamp_clashes{0};
+  /// Flows allowed by a ruleset older than the one in force (a reload's
+  /// old programs' copies after the handoff), written with the first
+  /// entry of the one in force that forwards the way the deciding one
+  /// did, where that is another (`decided_carried`), or refused where
+  /// none does (`decided_rule_gone`). f/l7/decided.h.
+  std::atomic<uint64_t> decided_carried{0};
+  std::atomic<uint64_t> decided_rule_gone{0};
+  /// What the sweeps after a handoff did to allowed entries: rewritten
+  /// to an entry that forwards their way, failed closed because none
+  /// does, or because no ruleset f-l7 holds names their entry; and how
+  /// many sweeps ran (f/l7/decided.h, `SweepDecided`).
+  std::atomic<uint64_t> sweeps{0};
+  std::atomic<uint64_t> swept_moved{0};
+  std::atomic<uint64_t> swept_gone{0};
+  std::atomic<uint64_t> swept_unknown{0};
   std::atomic<uint64_t> retain_timeout{0};
   /// Allowed names told fwd as flow records, and those left out by
   /// the rate (`Limits::names_per_s`).
@@ -330,6 +346,18 @@ class Shared {
       -> std::shared_ptr<const Policy>;
   /// The rulesets kept beside the one in force, at `now_ns`.
   [[nodiscard]] auto Kept(uint64_t now_ns) -> size_t;
+  /// The kept rulesets, at `now_ns`: those in force before the one in
+  /// force now (`older`), and those offered ahead of a reload not yet
+  /// handed off (`newer`).
+  struct KeptRulesets {
+    std::vector<std::shared_ptr<const Policy>> older;
+    std::vector<std::shared_ptr<const Policy>> newer;
+  };
+  [[nodiscard]] auto KeptByAge(uint64_t now_ns) -> KeptRulesets;
+  /// Whether `policy` is a kept one that was in force before the one in
+  /// force now: a flow it decides is forwarded by the program of the
+  /// one in force.
+  [[nodiscard]] auto IsOlder(const Policy* policy) -> bool;
 
   enum class Pend : uint8_t { kOk, kSourceCap, kGlobalCap };
 
@@ -348,10 +376,13 @@ class Shared {
   struct KeptPolicy {
     std::shared_ptr<const Policy> policy;
     uint64_t until_ns = 0;
+    /// Offered ahead of a reload, not yet in force; else one that was.
+    bool offered = false;
   };
   /// Under `mu_`: `policy` kept (replacing one of its stamp), the
   /// expired and the oldest past `kRulesetsKept` let go.
-  void KeepLocked(std::shared_ptr<const Policy> policy, uint64_t now_ns);
+  void KeepLocked(std::shared_ptr<const Policy> policy, uint64_t now_ns,
+                  bool offered);
   void ExpireLocked(uint64_t now_ns);
 
   Limits limits_;
@@ -496,7 +527,14 @@ class Worker {
   /// refused as one with no rules.
   auto PolicyToDecide(uint32_t stamp, uint64_t deadline_ns, uint64_t now_ns,
                       bool* wait) -> std::shared_ptr<const Policy>;
-  void Allow(Flow& flow, uint8_t rule, uint64_t now_ns);
+  /// What an allowed flow's entry is written with (f/l7/decided.h): the
+  /// deciding entry `rule` of `zone` (of `policy`), or, where `policy`
+  /// is older than the one in force, the first entry of the one in force
+  /// with its key (that forwards the same way); nullopt where that one
+  /// has none.
+  auto LabelFor(const Policy& policy, const ZoneRules& zone, uint8_t rule)
+      -> std::optional<Label>;
+  void Allow(Flow& flow, Label label, uint64_t now_ns);
   void Deny(Flow& flow, uint8_t rule, const DropNotice& notice);
   void Release(Flow& flow, uint64_t now_ns);
   void LostHead(Flow& flow, uint64_t now_ns);

@@ -13703,7 +13703,7 @@ char _license[] SEC("license") = "GPL";
       for i, r in enumerate(zp.rules)
     ]
     if dispatching:
-      dispatch, pending = _l7_dispatch(
+      dispatch, pending, bypass_body, bypass_tag = _l7_dispatch(
         zp, park, names, counter_slots, ct_create, zone_name,
         redirect_create, rule_text, final_stmt)
       term = (_emit_condition(park.terminate, counter_slots, zone_name,
@@ -13723,7 +13723,8 @@ char _license[] SEC("license") = "GPL";
       rules_text.insert(park.position, up + l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
         pending, tail=_l7_tail_pick(zp, park, counter_slots, zone_name,
-                                    names), terminate=term, out=l7_out))
+                                    names), terminate=term, out=l7_out,
+        bypass=bypass_body, bypass_tag=bypass_tag))
     elif park is not None:
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, out=l7_out))
@@ -13819,12 +13820,21 @@ def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
                  redirect_create, rule_text, final_stmt):
   """What a held flow's segment meets after the park lets it through
   (LAYER7_PHASE1.md finding 2): the action of the rule f-l7 decided it
-  by, by `l7_rule`; and for an undecided flow's handshake, the rules
-  from the park on with every L7 rule that forwards reduced to its
-  packet part and every L7 rule that drops left out, so the handshake
-  goes the first way the flow could be allowed. Both end in a return.
+  by, by `l7_rule` and the entry's tag beside it (`l7_released`, the
+  park's label, FWL_V04_SPEC.md § Layer 7, "A decided flow across a
+  reload"); and for an undecided flow's handshake, the rules from the
+  park on with every L7 rule that forwards reduced to its packet part
+  and every L7 rule that drops left out, so the handshake goes the
+  first way the flow could be allowed. Both end in a return.
+
+  Returns (dispatch, pending, the bypass entry's body or None, its
+  tag): `dispatch` is (case labels, C body) per entry, each entry by
+  its label with its tag and by its index alone (an entry an f-l7 from
+  before the tags wrote).
   """
   dispatch = []
+  tags = l7_rules.ruleset_tags(zp, park.position)
+  bypass = None
   for k, (i, _action, _zone) in enumerate(
       l7_rules.ruleset_entries(zp, park.position)):
     if i is None:
@@ -13837,9 +13847,14 @@ def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
       bare = dataclasses.replace(zp.rules[i], condition=None, modifier=None)
       body = _emit_rule(names, bare, i, counter_slots, ct_create, zone_name,
                         redirect_create)
-    dispatch.append((str(k), body))
+    # An entry no flow reaches has no tag (0): its index alone.
+    tagged = [f"FWL_L7_LABEL({k}, 0x{tags[k]:04X})"] if tags[k] else []
+    dispatch.append((tagged + [str(k)], body))
     if park.bypass == k:
-      dispatch.append(("FWL_L7_RULE_BYPASS", body))
+      bypass = body
+      tagged = ([f"FWL_L7_LABEL(FWL_L7_RULE_BYPASS, 0x{tags[k]:04X})"]
+                if tags[k] else [])
+      dispatch.append((tagged + ["FWL_L7_RULE_BYPASS"], body))
   pending = []
   for i, r in enumerate(zp.rules):
     if i < park.position:
@@ -13854,7 +13869,8 @@ def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
             else ast.AndOp(operands=part, span=r.span))
     pending.append(rule_text(dataclasses.replace(r, condition=cond), i))
   pending.append(f"  {final_stmt}\n")
-  return dispatch, "".join(pending)
+  bypass_tag = tags[park.bypass] if park.bypass is not None else 0
+  return dispatch, "".join(pending), bypass, bypass_tag
 
 
 def _emit_final_stmt(zp: ast.ZoneProgram, ct_create: str) -> str:

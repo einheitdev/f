@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from fwl import analyzer, drop_abi, l7_abi, l7ruleset, log_abi, parser
+from fwl import analyzer, drop_abi, l7_abi, l7_rules, l7ruleset, log_abi
+from fwl import parser
 from fwl import cli
 from fwl.errors import FwlException
 
@@ -145,9 +146,14 @@ class TestWhatItSays:
     assert [r["rule"] for r in rules] == [1, 2, 3, 4, 5, 6, 7, None]
     assert [r["verdict"] for r in rules] == (
       ["deny"] * 5 + ["allow", "allow", "allow"])
+    # After the unconditional `redirect to wan`, the default decides no
+    # flow: it has no key and no tag.
     assert rules[-1] == {"rule": None, "line": 0, "text": "default allow",
                          "action": "allow", "verdict": "allow",
                          "when": {"all": []}}
+    identity = "lan\nredirect to wan"
+    assert rules[-2]["key"] == f"{l7_rules.entry_key(identity):016x}"
+    assert rules[-2]["tag"] == l7_rules.entry_tag(identity)
     assert rules[0]["text"] == (
       "drop if pkt.dst_port == 443 and tls.sni in blocked")
     assert rules[0]["line"] == 8
@@ -279,6 +285,94 @@ class TestTheStamp:
     assert "s->ev.stamp[2] = (__u8)(FWL_L7_STAMP >> 16);" in text
     assert (f"#define FWL_L7_STAMP 0x{l7ruleset.stamp(prog):06X}u"
             in text)
+
+
+class TestTheEntriesAcrossCompiles:
+  """Each entry's `key` and `tag`: the way it forwards a flow it allows,
+  whatever its place, so a flow decided by it before a reload is
+  forwarded that way after (FWL_V04_SPEC.md § Layer 7, "A decided flow
+  across a reload")."""
+
+  @staticmethod
+  def _entries(text):
+    return {r["text"]: r for r in _ruleset(text)["zones"]["lan"]["rules"]}
+
+  def test_a_rule_moved_keeps_its_key_and_tag(self):
+    before = self._entries(GATEWAY)
+    after = self._entries(GATEWAY.replace(
+      "masquerade\n", "masquerade\ndrop if pkt.dst_port == 443 and "
+      "tls.sni == \"x.example\"\n"))
+    for text, r in before.items():
+      if r["rule"] is not None:
+        assert after[text]["rule"] == r["rule"] + 1
+      assert ((after[text].get("key"), after[text].get("tag"))
+              == (r.get("key"), r.get("tag")))
+
+  def test_it_is_the_way_it_forwards_not_its_condition(self):
+    rules = _ruleset(GATEWAY)["zones"]["lan"]["rules"]
+    # Five drops, two redirects to wan, and the default no flow reaches.
+    assert len({r["key"] for r in rules[:5]}) == 1
+    assert rules[5]["key"] == rules[6]["key"] != rules[0]["key"]
+    assert "key" not in rules[7] and "tag" not in rules[7]
+    after = _ruleset(GATEWAY.replace('".Bad.example"', '".Worse.example"'))
+    assert [r.get("key") for r in rules] == [
+      r.get("key") for r in after["zones"]["lan"]["rules"]]
+
+  def test_an_entry_no_flow_reaches_has_none(self):
+    text = ("zone lan = [lan0]\nzone wan = [wan0]\n@xdp(lan)\n"
+            "drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+            "drop\nredirect to wan\n")
+    rules = _ruleset(text)["zones"]["lan"]["rules"]
+    assert ["key" in r for r in rules] == [True, True, False, False]
+    _validate(_ruleset(text))
+
+  def test_another_action_or_target_another_key(self):
+    text = "zone lan = [lan0]\nzone wan = [wan0]\nzone dmz = [dmz0]\n" \
+      "@xdp(lan)\n{} if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+    keys = {a: _ruleset(text.format(a))["zones"]["lan"]["rules"][0]["key"]
+            for a in ("allow", "drop", "redirect to wan", "redirect to dmz")}
+    assert len(set(keys.values())) == 4
+
+  def test_the_default_forwards_as_a_rule_of_its_action(self):
+    text = ("zone lan = [lan0]\n@xdp(lan)\ndrop if pkt.dst_port == 443 and "
+            "tls.sni == \"a.example\"\nallow if pkt.proto == tcp and "
+            "pkt.dst_port == 443\n")
+    rules = _ruleset(text)["zones"]["lan"]["rules"]
+    assert rules[1]["key"] == rules[2]["key"]
+
+  def test_the_zone_is_in_it(self):
+    a = _ruleset(GATEWAY)["zones"]["lan"]["rules"]
+    b = _ruleset(GATEWAY.replace("lan", "lan2"))["zones"]["lan2"]["rules"]
+    assert not ({r["key"] for r in a if "key" in r}
+                & {r["key"] for r in b if "key" in r})
+
+  def test_the_tag_is_the_dispatchs(self):
+    """The tags `l7.json` gives f-l7 are the ones the cases read."""
+    from fwl import emitter
+    prog = analyzer.analyze(parser.parse(GATEWAY))
+    text = emitter.emit_bundle(prog)["lan.bpf.c"]
+    rules = l7ruleset.ruleset(prog, GATEWAY)["zones"]["lan"]["rules"]
+    for k, r in enumerate(rules):
+      if "tag" in r:
+        assert f"case FWL_L7_LABEL({k}, 0x{r['tag']:04X}):" in text
+      else:
+        assert f"case FWL_L7_LABEL({k}," not in text
+        assert f"    case {k}:\n" in text
+    bypass = l7ruleset.ruleset(prog, GATEWAY)["zones"]["lan"]["bypass"]
+    assert (f"case FWL_L7_LABEL(FWL_L7_RULE_BYPASS, "
+            f"0x{rules[bypass]['tag']:04X}):") in text
+
+  def test_never_0(self, monkeypatch):
+    import hashlib
+
+    class Zero:
+      def __init__(self, _data):
+        pass
+
+      def digest(self):
+        return bytes(32)
+    monkeypatch.setattr(hashlib, "sha256", Zero)
+    assert l7_rules.entry_tag("x") == 1
 
 
 class TestTheReport:

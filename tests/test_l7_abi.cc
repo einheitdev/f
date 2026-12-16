@@ -71,7 +71,10 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[33], "terminate");
   EXPECT_EQ(kStatNames[39], "lookup_drop");
   // The seal's, after every older slot.
-  EXPECT_EQ(kStatNames.back(), "sealed");
+  EXPECT_EQ(kStatNames[40], "sealed");
+  // A decided flow's entry naming another way than its index's entry
+  // (f/l7/decided.h), after every older slot.
+  EXPECT_EQ(kStatNames.back(), "rule_moved");
   EXPECT_EQ(kRefusalReasons.at(7), "no_inject");
   EXPECT_EQ(kCfgLinkMark, 2U);
   EXPECT_EQ(kCfgTerminateMark, 3U);

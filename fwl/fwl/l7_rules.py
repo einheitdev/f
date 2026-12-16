@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 
 from . import ast
+from . import rulemeta
 from . import table_entries
 from .errors import FwlError, FwlException, FwlWarning, Span
 
@@ -469,6 +471,68 @@ def ruleset_entries(zp: ast.ZoneProgram, first: int) -> list:
   else:
     out.append((None, ast.Action.ALLOW, None))
   return out
+
+
+def entry_identity(zp: ast.ZoneProgram, i: int | None) -> str:
+  """What entry `i` of the zone's ruleset does with a flow it allowed,
+  across compiles (None: the default): the zone and the way the entry
+  forwards (`allow`, `redirect to <zone>`, `proxy to <upstream>`; a
+  `drop` or `reject`, which allows nothing), never its place, its
+  condition or its text. A flow f-l7 allowed is decided once: across a
+  reload it is forwarded by an entry of the new ruleset that forwards
+  the way the one that decided it did, wherever that entry stands, and
+  failed closed where none does (FWL_V04_SPEC.md § Layer 7, "A decided
+  flow across a reload")."""
+  # The zone's name: what the block is attached to (the interpreter's
+  # blocks have no `zone_name` of their own).
+  zone = zp.hook.interface
+  if i is None:
+    action = (zp.default.action if zp.default is not None
+              else ast.Action.ALLOW)
+    return f"{zone}\n{action.value}"
+  return f"{zone}\n{rulemeta.render_action(zp.rules[i])}"
+
+
+def entry_key(identity: str) -> int:
+  """An identity as 64 bits: what f-l7 tells two rulesets' entries
+  apart by (`l7.json`'s `key`)."""
+  digest = hashlib.sha256(identity.encode("utf-8")).digest()
+  return int.from_bytes(digest[:8], "little")
+
+
+def entry_tag(identity: str) -> int:
+  """An identity as 16 bits, never 0 (`l7.json`'s `tag`): what f-l7
+  writes beside `l7_rule` in a decided entry (`l7_released`, unused once
+  a flow is decided), and what the dispatch's case of the entry reads
+  with it, so a flow decided by another ruleset's entry of that index
+  that forwards another way does not take this entry's way."""
+  digest = hashlib.sha256(identity.encode("utf-8")).digest()
+  return int.from_bytes(digest[8:10], "little") or 1
+
+
+def reachable_entries(zp: ast.ZoneProgram, first: int) -> list[bool]:
+  """Whether each entry of the zone's ruleset (as `ruleset_entries`
+  lists them) can decide a flow: none after an unconditional rule (the
+  default after a block's last `redirect to wan`, a rule after a
+  `drop`), which f-l7 never reaches and the park never picks."""
+  out = []
+  open_ = True
+  for i, _action, _zone in ruleset_entries(zp, first):
+    out.append(open_)
+    if i is not None and zp.rules[i].condition is None:
+      open_ = False
+  return out
+
+
+def ruleset_tags(zp: ast.ZoneProgram, first: int) -> list[int]:
+  """`entry_tag` of each entry of the zone's ruleset, in order (as
+  `ruleset_entries` lists them); 0 for an entry no flow reaches
+  (`reachable_entries`), which decides no flow and is no entry a flow
+  decided before a reload moves to."""
+  entries = ruleset_entries(zp, first)
+  return [entry_tag(entry_identity(zp, i)) if reach else 0
+          for (i, _action, _zone), reach in zip(
+            entries, reachable_entries(zp, first))]
 
 
 def _bypass_index(zp: ast.ZoneProgram, first: int, span) -> int:

@@ -519,6 +519,7 @@ add_library(libf-l7d STATIC
   src/l7/broker.cc
   src/l7/daemon.cc
   src/l7/daemon_quic.cc
+  src/l7/decided.cc
   src/l7/handoff.cc
   src/l7/health.cc
   src/l7/policy_store.cc

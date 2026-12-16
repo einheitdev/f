@@ -154,7 +154,7 @@ inline constexpr std::array<std::string_view, 9> kRefusalReasons = {
     "not_held", "no_inject",   "not_terminated"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 41> kStatNames = {
+inline constexpr std::array<std::string_view, 42> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -195,7 +195,8 @@ inline constexpr std::array<std::string_view, 41> kStatNames = {
     "tc_terminate",
     "lookup_hit",
     "lookup_drop",
-    "sealed"};
+    "sealed",
+    "rule_moved"};
 
 /// The slot of `link_refused`, which the link guard counts.
 inline constexpr uint32_t kStatLinkRefused = 31;
@@ -394,11 +395,22 @@ struct Verdict {
   /// acknowledges past it.
   uint16_t guard = 0;
   uint8_t rule = kRuleNone;
+  /// After an allow: the deciding entry's tag (`l7.json`'s `tag`, 0
+  /// from a ruleset without them), written beside `rule` in the
+  /// entry's `l7_released`, which a decided flow no longer needs. The
+  /// dispatch forwards by an entry only a flow decided by an entry of
+  /// that tag at that index (FWL_V04_SPEC.md § Layer 7, "A decided flow
+  /// across a reload").
+  uint16_t tag = 0;
 };
 
 /// The entry `old` with `verdict` written into its L7 half. The copy
 /// count restarts, since guarded copies have a budget of their own.
 auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue;
+
+/// The tag beside a decided entry's `l7_rule` (`l7_released`): 0 for an
+/// entry that is not allowed, or from before the tags.
+auto TagOf(const ConnValue& v) -> uint16_t;
 
 /// One conntrack map (`conntrack` or `conntrack6`), by its key bytes.
 /// An interface so the verdict write is testable without a kernel.
@@ -410,6 +422,15 @@ class CtMap {
   /// Replaces an existing entry only (BPF_EXIST); errno on failure.
   virtual auto UpdateExisting(std::span<const uint8_t> key,
                               const ConnValue& value) -> int = 0;
+  /// The key after `key` (the first with `key` empty) into `next`, which
+  /// is as long as a key; false at the end, or for a map that cannot be
+  /// walked.
+  virtual auto NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
+      -> bool {
+    (void)key;
+    (void)next;
+    return false;
+  }
 };
 
 enum class WriteResult {
@@ -457,6 +478,8 @@ class FdCtMap : public CtMap {
   auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool override;
   auto UpdateExisting(std::span<const uint8_t> key, const ConnValue& value)
       -> int override;
+  auto NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
+      -> bool override;
 
  private:
   int fd_;

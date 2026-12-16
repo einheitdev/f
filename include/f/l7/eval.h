@@ -141,6 +141,13 @@ struct Rule {
   /// handed on, and a parked flow it decides is denied).
   State verdict = State::kAllow;
   Expr when;
+  /// The way the entry forwards a flow it allows, across compiles
+  /// (`l7.json`'s `key`: its zone and its action with its target, never
+  /// its condition or its place), and the same as 16 bits (`tag`,
+  /// written beside `l7_rule` in an allowed flow's entry); 0 for an
+  /// entry no flow reaches, and from a ruleset compiled before them.
+  uint64_t key = 0;
+  uint16_t tag = 0;
 };
 
 /// `l7_unavailable` (decision 1), and `l7_names` (decision 3).

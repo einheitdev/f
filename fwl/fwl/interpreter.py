@@ -1608,9 +1608,18 @@ def _evaluate_policy(
         return EvalResult(action=ends, counter_changes=counters,
                           log_events=log_events, decided_by="l7")
       n = len(program.rules) - park.position
-      if k == l7_abi.RULE_BYPASS and park.bypass is not None:
+      k = _l7_label_entry(program, k)
+      if k == _L7_MOVED and park.fail_open and l7_model.stale(
+          _L7_NOW, l7env.heartbeat()):
+        # f-l7 gone, in a zone that bypasses: the bypass's way.
         k = park.bypass
-      if k is not None and 0 <= k <= n:
+      if k == _L7_MOVED:
+        # Decided by an entry this block does not have at that index:
+        # dropped until f-l7 writes the entry again.
+        l7env.bump("rule_moved")
+        return EvalResult(action=XdpAction.DROP, counter_changes=counters,
+                          log_events=log_events, decided_by="l7")
+      if k is not None:
         forced = park.position + k if k < n else "default"
       else:
         pending = True
@@ -3021,6 +3030,49 @@ def _l7_note_source(packet: dict[str, Any], ctx: "_Ctx", env: L7Env,
 # f-l7 decided its flow by: what `fwl_l7_park` returns it for.
 _L7_DECIDED = frozenset({"decided", "guard_stale", "unavailable_bypass"})
 
+# What `_l7_label_entry` returns for a label none of the dispatch's
+# cases is.
+_L7_MOVED = -1
+# A block's ruleset tags (`l7_rules.ruleset_tags`), by the block.
+_L7_TAGS: dict[int, tuple[Any, list[int]]] = {}
+
+
+def _l7_tags(program) -> list[int]:
+  """`l7_rules.ruleset_tags` of the block, worked out once."""
+  from fwl import l7_rules  # pylint: disable=import-outside-toplevel
+  hit = _L7_TAGS.get(id(program))
+  if hit is None or hit[0] is not program:
+    hit = (program, l7_rules.ruleset_tags(program,
+                                          program.l7_park.position))
+    _L7_TAGS[id(program)] = hit
+  return hit[1]
+
+
+def _l7_label_entry(program, label: int | None) -> int | None:
+  """The entry of the block's ruleset a held segment's label names, as
+  the dispatch's cases read it (`fwl_l7_label`: `l7_rule`, and the tag
+  f-l7 wrote beside it): its index; None for a flow nobody decided
+  (RULE_NONE); `_L7_MOVED` for a label no case is, a flow decided by an
+  entry this block does not have at that index (a reload moved or took
+  out its rule). A tag of 0 is an entry from before the tags, forwarded
+  by the index alone."""
+  if label is None or label == l7_abi.RULE_NONE:
+    return None
+  park = program.l7_park
+  tags = _l7_tags(program)
+  rule, tag = label & 0xFF, label >> 8
+  if rule == l7_abi.RULE_BYPASS:
+    if park.bypass is None:
+      return _L7_MOVED
+    k = park.bypass
+  elif rule < len(tags):
+    k = rule
+  else:
+    return _L7_MOVED
+  if tag and tag != tags[k]:
+    return _L7_MOVED
+  return k
+
 
 # What `_l7_park_step` returns in place of an action for a segment to
 # one of the box's own addresses, which the park does not hold.
@@ -3058,7 +3110,7 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   term = (park.prewrite is None
           and _l7_terminates(program, view, ctx))
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
-                           env.heartbeat(), park.fail_open,
+                           env.heartbeat(), _l7_fail(program),
                            tc=program.hook.is_tc,
                            local=_l7_to_box(key, env), term=term,
                            out=program.hook.kind == ast.HOOK_TC_EGRESS,
@@ -3084,7 +3136,8 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
     if d is not None:
       ctx.ct.l7_put(key, dataclasses.replace(
         ctx.ct.l7_value(key), l7_state=d.state, l7_rule=d.rule,
-        l7_guard=d.guard, l7_copies=0))
+        l7_guard=d.guard, l7_copies=0,
+        l7_released=l7_decided_tag(program, d)))
   if out.up == l7_abi.META_RESET:
     env.bump("reset_up")
     return XdpAction.PASS, None
@@ -3098,8 +3151,26 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
     return XdpAction.DROP, None
   env.tfo = out.up == l7_abi.META_STRIP
   if out.stat in _L7_DECIDED:
-    return None, new.l7_rule
+    return None, (new.l7_released << 8) | new.l7_rule
   return None, None
+
+
+def _l7_fail(program) -> int:
+  """The fail mode as the park is told it: 0 for closed, else the
+  bypass entry's tag."""
+  park = program.l7_park
+  if not park.fail_open:
+    return 0
+  return _l7_tags(program)[park.bypass] if park.bypass is not None else 1
+
+
+def l7_decided_tag(program, d) -> int:
+  """What f-l7 writes beside `l7_rule` (`l7_released`): the deciding
+  entry's tag for an allowed flow, 0 for a denied one."""
+  tags = _l7_tags(program)
+  if d.state != l7_abi.L7_ALLOW or not 0 <= d.rule < len(tags):
+    return 0
+  return tags[d.rule]
 
 
 def _l7_after(result: "EvalResult", env: L7Env, tc: bool = False) -> None:

@@ -43,7 +43,11 @@ STATE_NAMES = {L7_NONE: "none", L7_PENDING: "pending", L7_ALLOW: "allow",
 
 # `l7_rule` of an entry the fail mode turned ALLOW (`bypass`), and of
 # one f-l7 has not decided. Milestone 2 numbers the rules f-l7 decides
-# by from 0.
+# by from 0. Beside it in a decided entry, in `l7_released` (which a
+# decided flow no longer needs), the tag of the entry
+# (`l7_rules.entry_tag`): the dispatch forwards by an entry only the
+# flows decided by an entry of that tag at that index, 0 being an
+# entry from before the tags.
 RULE_NONE = 0xFF
 RULE_BYPASS = 0xFE
 
@@ -245,6 +249,11 @@ STATS = (
   # met there by the zone's program with the seal (`SEAL_MAP`): passed
   # up untouched, the seal cut off, as native XDP never meets it.
   "sealed",
+  # A segment of an allowed flow whose entry names an entry this
+  # program does not have at that index (`l7_rule` and the tag beside
+  # it: a reload moved or took out the rule f-l7 decided it by),
+  # dropped until f-l7 writes the entry again.
+  "rule_moved",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -621,6 +630,10 @@ def c_defines() -> str:
     f"#define FWL_L7_TERMINATE {L7_TERMINATE}",
     f"#define FWL_L7_RULE_NONE 0x{RULE_NONE:02X}",
     f"#define FWL_L7_RULE_BYPASS 0x{RULE_BYPASS:02X}",
+    # A decided entry's label, as the dispatch's cases read it: its
+    # `l7_rule`, and the entry's tag f-l7 wrote beside it.
+    "#define FWL_L7_LABEL(rule, tag) "
+    "((((__u32)(tag)) << 8) | (__u32)(rule))",
     f"#define FWL_L7_MAGIC 0x{MAGIC:08X}u",
     f"#define FWL_L7_VERSION {VERSION}",
     # An object compiled without a ruleset stamps none.

@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -1337,6 +1338,122 @@ TEST_F(ReloadTest, TwoSourcesWithOneStampAreCounted) {
   shared->Prepare(Stamped(Ruleset(), 0x0E0E0E, b), 1 * kS);
   EXPECT_EQ(shared->counters.ruleset_stamp_clashes.load(), 1U);
   EXPECT_EQ(shared->PolicyFor(0x0E0E0E, 1 * kS)->ruleset.source_sha256, b);
+}
+
+/// `Ruleset()` with each entry's key and tag (`l7.json` since the
+/// decided-flow labels): entry i's key is `keys[i]`, its tag the low
+/// 16 bits of it.
+auto Keyed(std::string text, const std::vector<uint64_t>& keys)
+    -> std::string {
+  size_t at = text.find("\"rules\": [");
+  for (uint64_t key : keys) {
+    at = text.find("\"rule\": ", at + 1);
+    std::string field = std::format("\"key\": \"{:016x}\", \"tag\": {}, ",
+                                    key, key & 0xFFFF);
+    text.insert(at, field);
+    at += field.size();
+  }
+  return text;
+}
+
+TEST_F(ReloadTest, AnOldRulesetsDecisionIsWrittenWithTheEntryInForce) {
+  // The old programs' copy, decided by the old ruleset after the
+  // handoff: the new programs forward it now, by their entry of the
+  // deciding rule's key (f/l7/decided.h).
+  auto before = Stamped(Keyed(Ruleset(), {0xA001, 0xB002, 0xC003, 0xD004}),
+                        kOld);
+  // A rule added after the first: the redirect one further down.
+  std::string text = Ruleset();
+  auto renumber = [&text](const std::string& from, const std::string& to) {
+    text.replace(text.find(from), from.size(), to);
+  };
+  renumber(R"({"rule": 2, "line": 5)", R"({"rule": 3, "line": 5)");
+  renumber(R"({"rule": 1, "line": 4)", R"({"rule": 2, "line": 4)");
+  std::string added =
+      R"({"rule": 1, "line": 2, "text": "drop if tls.sni == x.example", )"
+      R"("action": "drop", "verdict": "deny", )"
+      R"("when": {"all": [{"field": "tls.sni", "op": "eq", )"
+      R"("value": "x.example"}]}},)";
+  text.insert(text.find(R"({"rule": 2, "line": 4)"), added);
+  auto after =
+      Stamped(Keyed(text, {0xA001, 0xE005, 0xB002, 0xC003, 0xD004}), kNew);
+  shared->SetPolicy(before, 0);
+  shared->SetPolicy(after, 1 * kS);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kOld},
+       1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+  // The redirect: entry 2 of the old ruleset, 3 of the new.
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 3);
+  EXPECT_EQ(Entry(KeyTuple()).l7_released, 0xC003);
+  EXPECT_EQ(shared->counters.decided_carried.load(), 1U);
+  // Decided by the ruleset in force: its own entry, carried nowhere.
+  Tuple fresh = KeyTuple(61010);
+  Pend(fresh);
+  Feed({.key = fresh, .payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kNew},
+       1 * kS);
+  EXPECT_EQ(Entry(fresh).l7_rule, 3);
+  EXPECT_EQ(Entry(fresh).l7_released, 0xC003);
+  EXPECT_EQ(shared->counters.decided_carried.load(), 1U);
+}
+
+TEST_F(ReloadTest, AnOldRulesetsDecisionByARuleGoneIsRefused) {
+  auto before = Stamped(Keyed(Ruleset(), {0xA001, 0xB002, 0xC003, 0xD004}),
+                        kOld);
+  // The redirect taken out: nothing in force forwards what it allowed.
+  std::string text = Ruleset();
+  auto from = text.find("{\"rule\": 2,", text.find("\"rules\""));
+  auto to = text.find("{\"rule\": null,", from);
+  text.erase(from, to - from);
+  auto after = Stamped(Keyed(text, {0xA001, 0xB002, 0xD004}), kNew);
+  shared->SetPolicy(before, 0);
+  shared->SetPolicy(after, 1 * kS);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kOld},
+       1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStDeny);
+  EXPECT_EQ(Entry(KeyTuple()).l7_released, 0);
+  EXPECT_EQ(shared->counters.decided_rule_gone.load(), 1U);
+  EXPECT_FALSE(Rsts().empty());
+  EXPECT_TRUE(Payloads(kWanIf).empty());
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_TRUE(drops.notices[0].refused);
+}
+
+TEST_F(ReloadTest, AnOfferedRulesetsDecisionIsItsOwnEntry) {
+  auto before = Stamped(Keyed(Ruleset(), {0xA001, 0xB002, 0xC003, 0xD004}),
+                        kOld);
+  // The second rule taken out: the redirect one further up.
+  std::string text = Ruleset();
+  auto from = text.find("{\"rule\": 1,", text.find("\"rules\""));
+  auto to = text.find("{\"rule\": 2,", from);
+  text.erase(from, to - from);
+  auto after = Stamped(Keyed(text, {0xA001, 0xC003, 0xD004}), kNew);
+  shared->SetPolicy(before, 0);
+  shared->Prepare(after, 1 * kS);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kNew},
+       1 * kS);
+  // The new program parked it, and forwards it by its entry 1.
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 1);
+  EXPECT_EQ(Entry(KeyTuple()).l7_released, 0xC003);
+  EXPECT_EQ(shared->counters.decided_carried.load(), 0U);
+  // And the kept ones are told apart by age.
+  auto kept = shared->KeptByAge(1 * kS);
+  EXPECT_TRUE(kept.older.empty());
+  ASSERT_EQ(kept.newer.size(), 1U);
+  EXPECT_EQ(kept.newer[0], after);
+  shared->SetPolicy(after, 2 * kS);
+  kept = shared->KeptByAge(2 * kS);
+  ASSERT_EQ(kept.older.size(), 1U);
+  EXPECT_EQ(kept.older[0], before);
+  EXPECT_TRUE(kept.newer.empty());
+  EXPECT_TRUE(shared->IsOlder(before.get()));
+  EXPECT_FALSE(shared->IsOlder(after.get()));
 }
 
 TEST_F(ReloadTest, UnstampedRulesetsAreDecidedByAsBefore) {

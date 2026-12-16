@@ -144,9 +144,15 @@ auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue {
   v.l7_guard = verdict.state == State::kAllow ? verdict.guard : 0;
   v.l7_copies = 0;
   v.l7_rule = verdict.rule;
-  // Decided: what was released before the verdict no longer matters.
-  v.l7_released = 0;
+  // Decided: what was released before the verdict no longer matters,
+  // and the two bytes carry the deciding entry's tag instead.
+  v.l7_released = verdict.state == State::kAllow ? verdict.tag : 0;
   return v;
+}
+
+auto TagOf(const ConnValue& v) -> uint16_t {
+  return v.l7_state == static_cast<uint8_t>(State::kAllow) ? v.l7_released
+                                                             : 0;
 }
 
 auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
@@ -190,6 +196,12 @@ auto WriteHeartbeat(CfgMap& map, uint64_t now_ns) -> bool {
 
 auto FdCtMap::Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool {
   return bpf_map_lookup_elem(fd_, key.data(), out) == 0;
+}
+
+auto FdCtMap::NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
+    -> bool {
+  return bpf_map_get_next_key(fd_, key.empty() ? nullptr : key.data(),
+                              next.data()) == 0;
 }
 
 auto FdCtMap::UpdateExisting(std::span<const uint8_t> key,

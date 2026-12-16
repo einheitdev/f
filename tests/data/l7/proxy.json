@@ -2,7 +2,7 @@
   "schema": "f-l7-ruleset/1",
   "abi": 1,
   "policy_id": 4251416898,
-  "stamp": 14443758,
+  "stamp": 10520042,
   "source_sha256": "fd6779426886d8a64913ef3dcab15c4738c6b63c2758aedf42a577d1d6e6ea54",
   "tables": {},
   "zones": {
@@ -88,7 +88,9 @@
                 "value": "blocked.test"
               }
             ]
-          }
+          },
+          "key": "1c60e13631038c92",
+          "tag": 34392
         },
         {
           "rule": 2,
@@ -110,7 +112,9 @@
               }
             ]
           },
-          "upstream": "squid"
+          "upstream": "squid",
+          "key": "31bb368a946e08da",
+          "tag": 19834
         },
         {
           "rule": 3,
@@ -137,7 +141,9 @@
               }
             ]
           },
-          "upstream": "envoy"
+          "upstream": "envoy",
+          "key": "fa2c6224fb3ab9ee",
+          "tag": 58824
         },
         {
           "rule": 4,
@@ -166,7 +172,9 @@
                 "value": "blocked.test"
               }
             ]
-          }
+          },
+          "key": "1c60e13631038c92",
+          "tag": 34392
         },
         {
           "rule": 5,
@@ -177,7 +185,9 @@
           "when": {
             "all": []
           },
-          "to": "wan"
+          "to": "wan",
+          "key": "991ce7bd66736103",
+          "tag": 21333
         },
         {
           "rule": null,

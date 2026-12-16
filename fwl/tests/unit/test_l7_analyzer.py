@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from fwl import analyzer, ast, bpf_runner, emitter, interpreter
-from fwl import l7_abi, l7_rules, l7_standin, l7park, parser, pkt, runner
+from fwl import l7_abi, l7_rules, l7_standin, l7park, log_abi, parser, pkt
+from fwl import runner
 
 _CORPUS = Path(__file__).resolve().parents[1] / "corpus"
 _SEQ = sorted((_CORPUS / "59_l7_sequences").glob("*.pkt"))
@@ -277,22 +278,56 @@ class TestTheEmittedC:
   def _lan(self, text: str = GATEWAY) -> str:
     return _main(emitter.emit_bundle(_analyze(text))["lan.bpf.c"])
 
+  def _tags(self, text: str = GATEWAY) -> list[int]:
+    zp = next(z for z in _analyze(text).programs if z.zone_name == "lan")
+    return l7_rules.ruleset_tags(zp, zp.l7_park.position)
+
   def test_the_dispatch_has_a_case_per_ruleset_entry(self):
     body = self._lan()
+    tags = self._tags()
     switch = body[body.index("switch (fwl_l7r)"):]
-    switch = switch[:switch.index("default:")]
-    assert switch.count("case ") == 5
-    assert "case 1:\n  {\n    return fwl_redirect_dmz(ctx);" in switch
-    assert "case 3:\n  {\n    return fwl_redirect_wan(ctx);" in switch
-    assert "case 0:\n  {\n    return XDP_DROP;" in switch
+    switch = switch[:switch.index("case FWL_L7_RULE_NONE:")]
+    # Each entry by its label (its index and its tag) and by its index
+    # alone, as an f-l7 from before the tags writes it; the default,
+    # after the unconditional `redirect to wan`, by its index alone.
+    assert switch.count("case ") == 9
+    assert tags[4] == 0 and "    case 4:\n" in switch
+    assert (f"case FWL_L7_LABEL(1, 0x{tags[1]:04X}):\n    case 1:\n  {{\n"
+            "    return fwl_redirect_dmz(ctx);") in switch
+    assert (f"case FWL_L7_LABEL(3, 0x{tags[3]:04X}):\n    case 3:\n  {{\n"
+            "    return fwl_redirect_wan(ctx);") in switch
+    assert (f"case FWL_L7_LABEL(0, 0x{tags[0]:04X}):\n    case 0:\n  {{\n"
+            "    return XDP_DROP;") in switch
+
+  def test_a_label_no_case_is_dropped_and_counted(self):
+    body = self._lan()
+    held = body[body.index("switch (fwl_l7r)"):]
+    default = held[held.index("    default:\n"):]
+    default = default[:default.index("    }\n")]
+    assert "FWL_L7_ST_RULE_MOVED" in default
+    assert "return XDP_DROP;" in default
+    # A zone that fails closed never forwards one while f-l7 is gone.
+    assert "fwl_l7_stale" not in default
 
   def test_the_bypass_case(self):
-    body = self._lan(
-      "zone lan = [lan0] { l7_unavailable = bypass }\nzone wan = [wan0]\n"
-      "@xdp(lan)\ndrop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
-      "drop if pkt.proto == udp\nredirect to wan\n")
-    assert ("case FWL_L7_RULE_BYPASS:\n  {\n    return fwl_redirect_wan"
+    text = ("zone lan = [lan0] { l7_unavailable = bypass }\nzone wan = "
+            "[wan0]\n@xdp(lan)\ndrop if pkt.dst_port == 443 and tls.sni == "
+            "\"a.example\"\ndrop if pkt.proto == udp\nredirect to wan\n")
+    body = self._lan(text)
+    tag = self._tags(text)[2]
+    assert (f"case FWL_L7_LABEL(FWL_L7_RULE_BYPASS, 0x{tag:04X}):\n"
+            "    case FWL_L7_RULE_BYPASS:\n  {\n    return fwl_redirect_wan"
             in body)
+    # The park writes the bypass entry's tag beside FWL_L7_RULE_BYPASS:
+    # the fail mode it is told.
+    call = f"fwl_l7_park(ctx, 0x{log_abi.zone_id('lan'):08X}u, 0x{tag:04X},"
+    assert call in body
+    # f-l7 gone: a flow decided by an entry this block does not have is
+    # forwarded the bypass's way, as an undecided one's data is.
+    held = body[body.index("switch (fwl_l7r)"):]
+    default = held[held.index("    default:\n"):]
+    assert default.index("fwl_l7_stale(bpf_ktime_get_ns())") < default.index(
+      "fwl_redirect_wan") < default.index("FWL_L7_ST_RULE_MOVED")
 
   def test_the_l7_rules_are_not_in_the_unheld_path(self):
     body = self._lan()
@@ -303,7 +338,7 @@ class TestTheEmittedC:
   def test_the_pending_path_keeps_forwarding_l7_rules_by_packet_part(self):
     body = self._lan()
     held = body[body.index("switch (fwl_l7r)"):]
-    pending = held[held.index("default:"):]
+    pending = held[held.index("FWL_L7_ST_RULE_MOVED"):]
     assert "fwl_redirect_dmz(ctx)" in pending
     assert pending.index("fwl_redirect_dmz") < pending.index(
       "fwl_redirect_wan")
@@ -412,8 +447,8 @@ class TestPlantedDefectsInTheObject:
     real = emitter._l7_dispatch
 
     def none(*a):
-      _, pending = real(*a)
-      return [], pending
+      _, pending, _, tag = real(*a)
+      return [], pending, None, tag
     monkeypatch.setattr(emitter, "_l7_dispatch", none)
     assert _red(_SEQ, bpf=True)
 

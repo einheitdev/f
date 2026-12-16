@@ -2,7 +2,7 @@
   "schema": "f-l7-ruleset/1",
   "abi": 1,
   "policy_id": 1466513575,
-  "stamp": 6734166,
+  "stamp": 417688,
   "source_sha256": "576938a71f7e4179d8f3636fa30fcf92b433fe51e023f66c4b55bf2ffd14cee9",
   "tables": {
     "0": {
@@ -88,7 +88,9 @@
                 "value": "bad.example"
               }
             ]
-          }
+          },
+          "key": "a49e70d586e64cef",
+          "tag": 2369
         },
         {
           "rule": 2,
@@ -117,7 +119,9 @@
                 "table": 0
               }
             ]
-          }
+          },
+          "key": "4c66e294aff5329c",
+          "tag": 3415
         },
         {
           "rule": 3,
@@ -127,7 +131,9 @@
           "verdict": "allow",
           "when": {
             "any": []
-          }
+          },
+          "key": "4c66e294aff5329c",
+          "tag": 3415
         },
         {
           "rule": 4,
@@ -137,7 +143,9 @@
           "verdict": "deny",
           "when": {
             "any": []
-          }
+          },
+          "key": "a49e70d586e64cef",
+          "tag": 2369
         },
         {
           "rule": null,

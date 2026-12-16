@@ -632,10 +632,33 @@ auto IsIdentifier(std::string_view s) -> bool {
   });
 }
 
+/// An entry's `key`: 16 lowercase hex digits, as 64 bits.
+auto HexKey(std::string_view s) -> std::optional<uint64_t> {
+  constexpr size_t kDigits = 16;
+  constexpr int kBitsPerDigit = 4;
+  constexpr uint64_t kTen = 10;
+  if (s.size() != kDigits) {
+    return std::nullopt;
+  }
+  uint64_t k = 0;
+  for (char c : s) {
+    uint64_t d = 0;
+    if (c >= '0' && c <= '9') {
+      d = static_cast<uint64_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      d = static_cast<uint64_t>(c - 'a') + kTen;
+    } else {
+      return std::nullopt;
+    }
+    k = (k << kBitsPerDigit) | d;
+  }
+  return k;
+}
+
 auto RuleOf(CondReader& reader, const json& j, const std::string& where)
     -> Result<Rule> {
   if (auto s = Shape(j, {"rule", "line", "text", "action", "verdict", "when"},
-                     {"to", "upstream"}, where);
+                     {"to", "upstream", "key", "tag"}, where);
       !s) {
     return Error(s.error());
   }
@@ -685,6 +708,26 @@ auto RuleOf(CondReader& reader, const json& j, const std::string& where)
     r.to = std::move(*to);
   } else if (j.contains("to")) {
     return Error(std::format("{}: only a redirect has 'to'", where));
+  }
+  // What the entry is across compiles, for a flow decided by it before
+  // a reload: absent (0) from a ruleset compiled before them.
+  if (j.contains("tag")) {
+    auto tag = UInt(j["tag"], UINT16_MAX);
+    if (!tag || *tag == 0) {
+      return Error(std::format("{}: tag is 1 to 65535", where));
+    }
+    r.tag = static_cast<uint16_t>(*tag);
+  }
+  if (j.contains("key")) {
+    auto key = String(j["key"]);
+    auto k = key ? HexKey(*key) : std::nullopt;
+    if (!k) {
+      return Error(std::format("{}: key is 16 hex digits", where));
+    }
+    r.key = *k;
+  }
+  if (j.contains("tag") != j.contains("key")) {
+    return Error(std::format("{}: key and tag come together", where));
   }
   auto when = reader.Condition(j["when"], where + ".when", 0);
   if (!when) {

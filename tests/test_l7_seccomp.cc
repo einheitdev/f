@@ -110,7 +110,7 @@ TEST(L7Seccomp, ForbiddenBpfCommandsAnswerEperm) {
     for (int cmd : {BPF_PROG_LOAD, BPF_MAP_CREATE, BPF_PROG_ATTACH,
                     BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID,
                     BPF_OBJ_GET, BPF_LINK_CREATE, BPF_BTF_LOAD,
-                    BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY}) {
+                    BPF_MAP_DELETE_ELEM}) {
       if (Bpf(cmd) != -1 || errno != EPERM) {
         return i;
       }
@@ -134,7 +134,10 @@ TEST(L7Seccomp, MapCommandsReachTheKernel) {
   }
   auto end = UnderFilter(SeccompMode::kEnforce, [] {
     int i = 1;
-    for (int cmd : {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM}) {
+    // GET_NEXT_KEY: the walk of conntrack after a handoff
+    // (f/l7/decided.h), which reads keys of a map f-l7 holds.
+    for (int cmd : {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM,
+                    BPF_MAP_GET_NEXT_KEY}) {
       if (Bpf(cmd, -1) != -1 || errno == EPERM) {
         return i;
       }

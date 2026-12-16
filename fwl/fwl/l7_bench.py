@@ -461,10 +461,12 @@ class L7Bench:
 
   def verdict(self, src: str, dst: str, sport: int, dport: int,
               state: int, guard: int = 0, rule: int = 0,
-              proto: int = 6) -> bool:
+              proto: int = 6, tag: int = 0) -> bool:
     """What f-l7 writes on a decision: the L7 fields of the existing
     entry, read, changed and written back with BPF_EXIST so a reaped
-    entry is not made again. False if the entry is gone."""
+    entry is not made again; `tag` beside `rule`, in `l7_released`
+    (the deciding entry's, `l7_rules.entry_tag`). False if the entry
+    is gone."""
     name, key = ct_key(src, dst, sport, dport, proto)
     raw = self._lookup(name, key, l7_abi.CT_VALUE_SIZE)
     if raw is None:
@@ -473,7 +475,7 @@ class L7Bench:
     new = l7_abi.CtValue(
       last_seen_ns=old.last_seen_ns, packets=old.packets,
       l7_base=old.l7_base, state=old.state, l7_state=state,
-      l7_guard=guard, l7_copies=0, l7_rule=rule)
+      l7_guard=guard, l7_copies=0, l7_rule=rule, l7_released=tag)
     return self._update(name, key, new.pack(), _BPF_EXIST) == 0
 
   def hop(self, src: str, dst: str, sport: int,

@@ -164,7 +164,9 @@
         "to": {"description": "The zone a `redirect` forwards to; absent for every other action.", "type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
         "upstream": {"description": "Since 0.18: the `upstream` a `proxy to` hands the connection to, a key of the top-level `upstreams`; absent for every other action.", "type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
         "verdict": {"description": "What f-l7 does when this rule decides: writes allow (allow and redirect) or deny (drop and reject) into the flow's entry, or, for `proxy to` (proxy), hands the connection it terminated to the upstream. A parked flow a `proxy` entry decides is denied: only a terminated one can be handed on.", "enum": ["allow", "deny", "proxy"]},
-        "when": {"$ref": "#/$defs/cond"}
+        "when": {"$ref": "#/$defs/cond"},
+        "key": {"description": "Since 0.18: the way the entry forwards a flow it allows (its zone, and its action with its target: `allow`, `redirect to <zone>`, `proxy to <upstream>`, `drop`, `reject`; never its condition or its place), as 64 bits in hex. f-l7 forwards a flow decided by an entry of an older ruleset by the first entry of this ruleset with the same key, and fails it closed where there is none. Absent from an entry no flow reaches (after an unconditional rule) and from a ruleset compiled before it.", "type": "string", "pattern": "^[0-9a-f]{16}$"},
+        "tag": {"description": "Since 0.18: the same as 16 bits, never 0. f-l7 writes it beside `l7_rule` in a decided flow's entry (`l7_released`), and the dispatch forwards by this entry only a flow whose entry has this tag at this index (or 0, from an f-l7 before it). Absent where `key` is.", "type": "integer", "minimum": 1, "maximum": 65535}
       },
       "allOf": [
         {"if": {"properties": {"action": {"const": "redirect"}}}, "then": {"required": ["to"]}, "else": {"not": {"required": ["to"]}}},

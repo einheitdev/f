@@ -280,14 +280,22 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     // compiled with. Those fwd offered ahead of a reload's programs,
     // the connections decided by one not in force (the old programs'
     // after the handoff, the new ones' before it), those that waited
-    // for theirs, and those refused when it never came.
+    // for theirs, and those refused when it never came. And the flows
+    // decided before a reload: those written with an entry that
+    // forwards their way, and those failed closed because none does
+    // (f/l7/decided.h).
     j["reloads"] = {
         {"offered_ahead", Counter(last, "rulesets_offered")},
         {"offers_refused", Counter(last, "ruleset_offer_errors")},
         {"kept", last.value("rulesets_kept", 0)},
         {"decided_by_another", Counter(last, "ruleset_not_in_force")},
         {"waited", Counter(last, "ruleset_waits")},
-        {"refused_no_ruleset", Counter(last, "ruleset_unknown")}};
+        {"refused_no_ruleset", Counter(last, "ruleset_unknown")},
+        {"moved_with_their_rule",
+         Counter(last, "swept_moved") + Counter(last, "decided_carried")},
+        {"closed_rule_gone",
+         Counter(last, "swept_gone") + Counter(last, "decided_rule_gone")},
+        {"closed_unknown", Counter(last, "swept_unknown")}};
     // `proxy to`: the connections f-l7 terminated, what became of them,
     // and how many it holds now.
     j["terminated"] = {

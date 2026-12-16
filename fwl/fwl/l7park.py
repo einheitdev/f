@@ -377,6 +377,14 @@ static __always_inline void fwl_l7_tuple_of(const struct fwl_l7_pkt *p,
   t->pad[2] = 0;
 }
 
+// A decided entry's label (`FWL_L7_LABEL`): `l7_rule`, and the tag of
+// the entry f-l7 wrote beside it in `l7_released`, which a decided flow
+// no longer needs. The dispatch forwards by an entry the flows decided
+// by an entry of that tag at that index alone.
+static __always_inline __u32 fwl_l7_label(const struct fwl_conn_value *v) {
+  return FWL_L7_LABEL(v->l7_rule, v->l7_released);
+}
+
 // The flow's conntrack entry: its own key (rev 0, the client's
 // segment) or the reverse (rev 1, the server's).
 static __always_inline struct fwl_conn_value *fwl_l7_ct(
@@ -1055,7 +1063,7 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     return XDP_DROP;
   }
   if (v->l7_state == FWL_L7_ALLOW) {
-    *rule = v->l7_rule;
+    *rule = fwl_l7_label(v);
     if (!fwl_l7_quic_guarded(ctx, p)) {
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
@@ -1081,8 +1089,10 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     if (fail_open) {
       v->l7_guard = 0;
       v->l7_rule = FWL_L7_RULE_BYPASS;
+      // The bypass entry's tag: what `fail_open` is, where it is one.
+      v->l7_released = (__u16)fail_open;
       v->l7_state = FWL_L7_ALLOW;
-      *rule = FWL_L7_RULE_BYPASS;
+      *rule = fwl_l7_label(v);
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
       return FWL_L7_GO;
     }
@@ -1197,7 +1207,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return XDP_DROP;
   }
   if (v->l7_state == FWL_L7_ALLOW) {
-    *rule = v->l7_rule;
+    *rule = fwl_l7_label(v);
     if (!v->l7_guard || !p.paylen) {
       // A guarded flow's ACK: f-l7 may still send its decided bytes.
       if (v->l7_guard) fwl_l7_want_hop(ctx, &p);
@@ -1236,8 +1246,10 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     if (fail_open) {
       v->l7_guard = 0;
       v->l7_rule = FWL_L7_RULE_BYPASS;
+      // The bypass entry's tag: what `fail_open` is, where it is one.
+      v->l7_released = (__u16)fail_open;
       v->l7_state = FWL_L7_ALLOW;
-      *rule = FWL_L7_RULE_BYPASS;
+      *rule = fwl_l7_label(v);
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
       return FWL_L7_GO;
     }
@@ -1624,7 +1636,7 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     return XDP_DROP;
   }
   if (v->l7_state == FWL_L7_ALLOW) {
-    *rule = v->l7_rule;
+    *rule = fwl_l7_label(v);
     if (!fwl_l7_quic_guarded(ctx, p)) {
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
@@ -1652,8 +1664,10 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     if (fail_open) {
       v->l7_guard = 0;
       v->l7_rule = FWL_L7_RULE_BYPASS;
+      // The bypass entry's tag: what `fail_open` is, where it is one.
+      v->l7_released = (__u16)fail_open;
       v->l7_state = FWL_L7_ALLOW;
-      *rule = FWL_L7_RULE_BYPASS;
+      *rule = fwl_l7_label(v);
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
       return FWL_L7_GO;
     }
@@ -2425,18 +2439,29 @@ def onward_manifest(program) -> dict:
 
 
 def park_call(hold: str, zone_id: int, fail_open: bool,
-              dispatch: list[tuple[str, str]] | None = None,
+              dispatch: list[tuple[list[str], str]] | None = None,
               pending: str = "", tail: str | None = None,
-              terminate: str | None = None, out: bool = False) -> str:
+              terminate: str | None = None, out: bool = False,
+              bypass: str | None = None, bypass_tag: int = 0) -> str:
   """The park, at its place among the rules, after the drop of a TCP
   segment the prelude could not read far enough to judge.
 
   Without `dispatch` (a park built without L7 rules) a segment the
   park lets through goes on to the rules after it. With it, the
   segment of a held flow does not leave this block: `dispatch` is
-  (case label, C body) per `l7_rule` value, each body ending in a
-  return, and `pending` the rules for a segment of an undecided flow
-  (`LAYER7_PHASE1.md` finding 2), also ending in a return. `tail` is
+  (case labels, C body) per entry, each label a value of the park's
+  label (`fwl_l7_label`: `l7_rule` and the tag f-l7 wrote beside it),
+  each body ending in a return, and `pending` the rules for a segment
+  of an undecided flow (`LAYER7_PHASE1.md` finding 2), also ending in a
+  return. A decided flow whose label is none of the cases was decided by
+  an entry this program does not have at that index (a reload moved or
+  took out its rule): its segment is dropped and counted `rule_moved`
+  until f-l7 writes the entry again (FWL_V04_SPEC.md § Layer 7, "A
+  decided flow across a reload"), or, in a zone that bypasses
+  (`bypass`, the bypass entry's body), forwarded by that entry while
+  f-l7 is gone. `bypass_tag` is the bypass entry's tag, which the park
+  writes beside FWL_L7_RULE_BYPASS (and is the fail mode it is told:
+  non-zero is bypass). `tail` is
   the C expression of the datapath tail's pick (`ast.L7Park.tail`),
   which every copy carries in its `tail`; None for a block without
   one, whose copies carry 0. `terminate` is the C expression of the
@@ -2446,14 +2471,17 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   what the box's own sockets send and consumes what it drops.
   """
   term = f"({terminate})" if terminate is not None else "0"
-  call = (f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, "
+  fail = (f"0x{bypass_tag:04X}" if fail_open and bypass_tag
+          else str(int(fail_open)))
+  call = (f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {fail}, "
           f"{'fwl_l7t' if tail is not None else '0'}, {term}, &fwl_l7r)")
+  drop = "fwl_l7_consume()" if out else "XDP_DROP"
   # A TCP segment whose header the parse could not reach may belong to
   # a held flow: the hold predicate cannot say (parse_through.py).
   own = "fwl_l7_own(ctx) && " if out else ""
   lost = (f"  if ({own}fwl_l4_lost(ctx)) {{\n"
           "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
-          f"    return {'fwl_l7_consume()' if out else 'XDP_DROP'};\n"
+          f"    return {drop};\n"
           "  }\n")
   # The datapath tail's pick for the copy (`ast.L7Park.tail`), read on
   # the segment as the rules before the park left it.
@@ -2472,13 +2500,22 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
           f"      return {ends};\n")
   if dispatch is None:
     return lost + head + "  }\n"
-  cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
+  cases = "".join("".join(f"    case {label}:\n" for label in labels) + body
+                  for labels, body in dispatch)
+  # f-l7 gone, in a zone that bypasses: forwarded the bypass's way, as
+  # an undecided flow's data is.
+  gone = (f"      if (fwl_l7_stale(bpf_ktime_get_ns())) {{\n{bypass}"
+          f"      }}\n" if bypass is not None else "")
   return lost + (f"{head}"
                  f"    if (fwl_l7a == FWL_L7_GO) {{\n"
                  f"    switch (fwl_l7r) {{\n"
                  f"{cases}"
-                 f"    default:\n"
+                 f"    case FWL_L7_RULE_NONE:\n"
                  f"      break;\n"
+                 f"    default:\n"
+                 f"{gone}"
+                 f"      fwl_l7_bump(FWL_L7_ST_RULE_MOVED);\n"
+                 f"      return {drop};\n"
                  f"    }}\n"
                  f"{pending}"
                  f"    }}\n"

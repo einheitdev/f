@@ -2193,9 +2193,10 @@ def _l7_wire_fields(t: l7_abi.Tuple, proto: str = "tcp") -> dict:
           "dst_ip": t.daddr, "src_port": t.sport, "dst_port": t.dport}
 
 
-def _l7_feed(bench, standin, events) -> None:
+def _l7_feed(bench, standin, events, zp) -> None:
   """Hand the drained copies to f-l7's stand-in and write what it
-  decides into the flow's entry, as f-l7 would before the next packet."""
+  decides into the flow's entry, as f-l7 would before the next packet:
+  the state, the rule, the guard and the rule's tag (`zp`'s)."""
   for ev in events:
     d = ev.data
     off = ev.l4_off
@@ -2217,7 +2218,8 @@ def _l7_feed(bench, standin, events) -> None:
     if decision is not None:
       bench.verdict(k.saddr, k.daddr, k.sport, k.dport, decision.state,
                     guard=decision.guard, rule=decision.rule,
-                    proto=ev.proto)
+                    proto=ev.proto,
+                    tag=interpreter.l7_decided_tag(zp, decision))
 
 
 # The terminate mark the Layer 7 sequence oracle writes for a park at an
@@ -2308,7 +2310,7 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
         # a box's own segment it drops (`l7park.fwl_l7_consume`, to no
         # interface): a drop, which the socket counts as sent.
         action = interpreter.XdpAction.DROP
-      _l7_feed(bench, standin, bench.events())
+      _l7_feed(bench, standin, bench.events(), zp)
       after_stats = bench.stats()
       dumps = {n: bench.dump(n) for n in ("conntrack", "conntrack6")}
       after = _ct_l7_from_bytes(dumps)

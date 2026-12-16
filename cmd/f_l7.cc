@@ -41,6 +41,7 @@
 
 #include "f/l7/broker.h"
 #include "f/l7/daemon.h"
+#include "f/l7/decided.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
 #include "f/l7/policy_store.h"
@@ -62,6 +63,7 @@ std::atomic<bool> g_stop{false};
 constexpr int kPollMs = 500;
 constexpr uint64_t kNsPerSec = 1'000'000'000;
 constexpr uint64_t kNsPerMs = 1'000'000;
+constexpr uint64_t kNsPerUs = 1'000;
 constexpr auto kHeartbeatPeriod =
     std::chrono::milliseconds(f::l7::kHeartbeatPeriodMs);
 constexpr auto kReconnect = std::chrono::milliseconds(500);
@@ -213,6 +215,9 @@ class Service {
     next->sender = std::make_unique<f::l7::RawSender>(
         h.Fd(f::l7::kFdRaw4), h.Fd(f::l7::kFdRaw6), link);
     drops_.SetFd(h.Fd(f::l7::kFdDrops));
+    // The workers are stopped: no verdict is written while the flows a
+    // reload's rules moved are written with where those are now.
+    SweepDecided(*next);
     f::l7::CtMaps maps{.ct4 = next->ct4.get(),
                        .ct6 = next->ct6.get(),
                        .hops = next->hops.get()};
@@ -260,6 +265,59 @@ class Service {
         held_->hops ? "sent on the forwarded link where there is one"
                     : "sent by the raw sockets");
     return true;
+  }
+
+  /// After a handoff, before the workers turn again: every allowed
+  /// flow whose index a reload gave an entry that forwards another way
+  /// is written with an entry that forwards its way, and every one no
+  /// entry in force forwards that way, or whose entry no ruleset f-l7
+  /// holds names, is failed closed (f/l7/decided.h).
+  void SweepDecided(const Held& h) {
+    auto policy = shared_.GetPolicy();
+    if (!policy) {
+      return;
+    }
+    auto kept = shared_.KeptByAge(NowNs());
+    std::vector<const f::l7::Ruleset*> older;
+    std::vector<const f::l7::Ruleset*> newer;
+    older.reserve(kept.older.size());
+    newer.reserve(kept.newer.size());
+    for (const auto& p : kept.older) {
+      older.push_back(&p->ruleset);
+    }
+    for (const auto& p : kept.newer) {
+      newer.push_back(&p->ruleset);
+    }
+    f::l7::Remap remap(policy->ruleset, older, newer);
+    uint64_t started = NowNs();
+    f::l7::SweepCounts n;
+    for (auto [map, size] :
+         {std::pair{h.ct4.get(), sizeof(f::ConnKey)},
+          std::pair{h.ct6.get(), sizeof(f::ConnKey6)}}) {
+      if (map == nullptr) {
+        continue;
+      }
+      auto r = f::l7::SweepDecided(*map, size, remap);
+      n.seen += r.seen;
+      n.moved += r.moved;
+      n.gone += r.gone;
+      n.unknown += r.unknown;
+      n.skipped += r.skipped;
+    }
+    auto& c = shared_.counters;
+    c.sweeps.fetch_add(1, std::memory_order_relaxed);
+    c.swept_moved.fetch_add(n.moved, std::memory_order_relaxed);
+    c.swept_gone.fetch_add(n.gone, std::memory_order_relaxed);
+    c.swept_unknown.fetch_add(n.unknown, std::memory_order_relaxed);
+    if (n.moved + n.gone + n.unknown > 0) {
+      spdlog::info(
+          "decided flows across the reload: {} moved to an entry that "
+          "forwards their way, {} failed closed (their way gone), {} failed "
+          "closed (no ruleset names their entry), {} left as they changed; "
+          "{} entries read in {} us",
+          n.moved, n.gone, n.unknown, n.skipped, n.seen,
+          (NowNs() - started) / kNsPerUs);
+    }
   }
 
   /// A table update (f/l7/handoff.h): the tables a runtime write

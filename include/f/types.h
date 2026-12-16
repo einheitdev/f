@@ -99,7 +99,9 @@ struct ConnValue {
   /// LAYER7_REDESIGN.md § 2.8), in bytes from `l7_base`. f-l7 writes
   /// it, the SYN of a new connection on the tuple clears it, and an
   /// f-l7 that starts after the release reads it: those bytes reached
-  /// the server and will not come again.
+  /// the server and will not come again. Once the flow is allowed, the
+  /// deciding entry's tag instead (`f::l7::Verdict::tag`), which the
+  /// dispatch reads beside `l7_rule`.
   uint16_t l7_released;
 };
 

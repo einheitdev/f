@@ -46,6 +46,11 @@ auto Report(int64_t allowed, int64_t denied) -> json {
             {"rulesets_offered", 4},
             {"ruleset_not_in_force", 13},
             {"ruleset_waits", 2},
+            {"swept_moved", 5},
+            {"decided_carried", 1},
+            {"swept_gone", 2},
+            {"decided_rule_gone", 1},
+            {"swept_unknown", 1},
             {"ruleset_unknown", 1},
             {"denied", denied},
             {"cap_source", 2},
@@ -200,6 +205,11 @@ TEST(L7StatusTest, DecisionsASecondFromTwoReports) {
   EXPECT_EQ(j["reloads"]["decided_by_another"], 13);
   EXPECT_EQ(j["reloads"]["waited"], 2);
   EXPECT_EQ(j["reloads"]["refused_no_ruleset"], 1);
+  // Allowed flows across a reload: moved with their rule (by a walk, or
+  // written so), and failed closed.
+  EXPECT_EQ(j["reloads"]["moved_with_their_rule"], 6);
+  EXPECT_EQ(j["reloads"]["closed_rule_gone"], 3);
+  EXPECT_EQ(j["reloads"]["closed_unknown"], 1);
 }
 
 TEST(L7StatusTest, OneReportHasNoRateAndARestartIsNotNegative) {
