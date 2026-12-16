@@ -747,8 +747,21 @@ TEST(L7ProxyRulesetRefusals, WhatAProxyRuleMustSay) {
   // An upstream's address is of its family.
   EXPECT_FALSE(LoadRuleset(
       with(R"("address": "10.0.2.5")", R"("address": "2001:db8::5")")));
+  // `transparent` is read as such; another mode is refused.
+  auto transparent =
+      LoadRuleset(with(R"("mode": "proxy_v2")", R"("mode": "transparent")"));
+  ASSERT_TRUE(transparent) << transparent.error();
+  bool some = false;
+  for (const auto& [name, up] : transparent->upstreams) {
+    (void)name;
+    some |= up.transparent;
+  }
+  EXPECT_TRUE(some);
+  for (const auto& [name, up] : LoadRuleset(ProxyText())->upstreams) {
+    EXPECT_FALSE(up.transparent) << name;
+  }
   EXPECT_FALSE(LoadRuleset(
-      with(R"("mode": "proxy_v2")", R"("mode": "transparent")")));
+      with(R"("mode": "proxy_v2")", R"("mode": "splice")")));
   // A terminated port is TCP's.
   std::string text = ProxyText();
   auto at = text.find(R"("terminate")");

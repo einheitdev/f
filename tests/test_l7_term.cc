@@ -24,6 +24,8 @@
 #include <optional>
 #include <utility>
 #include <map>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "f/l7/broker.h"
@@ -728,6 +730,312 @@ TEST(L7TermBroker, UpstreamsAreReadFromTheRuleset) {
   }
   EXPECT_TRUE(v4);
   EXPECT_TRUE(v6);
+}
+
+TEST(L7TermBroker, TransparentUpstreamsAreReadFromTheRuleset) {
+  auto rs = nlohmann::json::parse(R"({"upstreams": {
+      "squid": {"address": "10.0.2.5", "family": 4, "port": 3128,
+                "mode": "proxy_v2"},
+      "tp": {"address": "10.0.2.5", "family": 4, "port": 3129,
+             "mode": "transparent"},
+      "tp6": {"address": "fd00:c::5", "family": 6, "port": 3129,
+              "mode": "transparent"},
+      "bad": {"address": "nowhere", "family": 4, "port": 1,
+              "mode": "transparent"}}})");
+  EXPECT_EQ(UpstreamsOf(rs).size(), 3U);
+  auto tp = TransparentUpstreamsOf(rs);
+  ASSERT_EQ(tp.size(), 2U);
+  for (const auto& u : tp) {
+    EXPECT_EQ(u.port, 3129);
+  }
+  EXPECT_TRUE(TransparentUpstreamsOf(nlohmann::json::object()).empty());
+}
+
+/// A transparent upstream's broker state: everything allowed, the
+/// claims recorded.
+struct TransparentState {
+  l7::ProxyAddr up{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 5},
+                   .port = 3129};
+  LegClaim claim_result = LegClaim::kMade;
+  bool route = true;
+  std::vector<std::pair<l7::Tuple, uint32_t>> claims;
+  std::vector<l7::Tuple> unclaims;
+  int refused = 0;
+
+  auto Get() -> BrokerState {
+    auto st = State(Entry(0, 0x55));
+    st.upstream = [this](const l7::ProxyAddr& a) { return a == up; };
+    st.transparent = [this](const l7::ProxyAddr& a) { return a == up; };
+    st.proxy_route = [this](const l7::Tuple&, const l7::ProxyAddr&) {
+      return route;
+    };
+    st.claim_leg = [this](const l7::Tuple& leg, uint32_t zone) {
+      claims.emplace_back(leg, zone);
+      return claim_result;
+    };
+    st.unclaim_leg = [this](const l7::Tuple& leg) {
+      unclaims.push_back(leg);
+    };
+    st.refused_proxy = [this] { ++refused; };
+    return st;
+  }
+};
+
+TEST(L7TermBroker, ATransparentLegLeavesFromTheClientWithItsOwnClaim) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  TransparentState t;
+  l7::BrokerRequest req{.op = l7::BrokerOp::kProxy, .id = 9, .flow = Flow(),
+                        .upstream = t.up};
+  int fd = -1;
+  auto r = AnswerBroker(req, t.Get(), ops, 0x10000000, &fd);
+  EXPECT_EQ(r.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  // Not the box's own leg: no proxy socket.
+  EXPECT_TRUE(k.proxied.empty());
+  // From the client's own address and port, transparently, marked.
+  ASSERT_EQ(k.bound.size(), 1U);
+  EXPECT_EQ(k.bound[0].saddr, Flow().saddr);
+  EXPECT_EQ(k.bound[0].sport, 51000);
+  EXPECT_EQ(k.marks[0], 0x10000000U);
+  // To the proxy, not the destination the client asked for.
+  ASSERT_EQ(k.connected.size(), 1U);
+  EXPECT_EQ(k.connected[0].daddr, t.up.addr);
+  EXPECT_EQ(k.connected[0].dport, 3129);
+  // The leg's own tuple is claimed TERMINATE, in the flow's zone.
+  ASSERT_EQ(t.claims.size(), 1U);
+  EXPECT_EQ(t.claims[0].first.saddr, Flow().saddr);
+  EXPECT_EQ(t.claims[0].first.sport, 51000);
+  EXPECT_EQ(t.claims[0].first.daddr, t.up.addr);
+  EXPECT_EQ(t.claims[0].first.dport, 3129);
+  EXPECT_EQ(t.claims[0].second, 0x55U);
+  EXPECT_TRUE(t.unclaims.empty());
+  EXPECT_EQ(t.refused, 0);
+}
+
+TEST(L7TermBroker, ATransparentLegIsRefusedWhereItsRepliesCannotComeBack) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  TransparentState t;
+  l7::BrokerRequest req{.op = l7::BrokerOp::kProxy, .id = 10,
+                        .flow = Flow(), .upstream = t.up};
+  int fd = -1;
+  // The route: the proxy on the client's segment, or behind no
+  // companion.
+  t.route = false;
+  auto r = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(r.error, l7::kProxyRouteRefused);
+  EXPECT_EQ(fd, -1);
+  // The other family: an IPv6 client to an IPv4 proxy.
+  t.route = true;
+  auto v6 = Flow();
+  v6.family = l7::kFamilyIpv6;
+  req.flow = v6;
+  auto fam = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(fam.error, l7::kProxyFamilyRefused);
+  // The leg's tuple another flow's.
+  req.flow = Flow();
+  t.claim_result = LegClaim::kTaken;
+  auto taken = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(taken.error, l7::kProxyTupleTaken);
+  EXPECT_EQ(t.refused, 3);
+  EXPECT_TRUE(k.bound.empty());
+  // An endpoints zone's connection: never transparent.
+  t.claim_result = LegClaim::kMade;
+  auto st = t.Get();
+  st.from_node = [](uint32_t zone) { return zone == 0x55; };
+  auto pod = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(pod.error, l7::kProxyRouteRefused);
+  EXPECT_TRUE(k.bound.empty());
+}
+
+TEST(L7TermBroker, ATransparentLegGivesBackOnlyAClaimItMade) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  TransparentState t;
+  l7::BrokerRequest req{.op = l7::BrokerOp::kProxy, .id = 11,
+                        .flow = Flow(), .upstream = t.up};
+  int fd = -1;
+  k.connect_errors = {ECONNREFUSED};
+  auto r = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(r.error, ECONNREFUSED);
+  ASSERT_EQ(t.unclaims.size(), 1U);
+  EXPECT_EQ(t.unclaims[0].dport, 3129);
+  // An earlier leg's entry on the tuple stays: a live leg keeps it, and
+  // its connect fails EADDRNOTAVAIL with nothing to destroy.
+  t.claim_result = LegClaim::kKept;
+  k.connect_errors = {EADDRNOTAVAIL, EADDRNOTAVAIL};
+  auto kept = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(kept.error, EADDRNOTAVAIL);
+  EXPECT_EQ(t.unclaims.size(), 1U);
+  // A TIME_WAIT leg on it is destroyed and the connect tried once more.
+  k.connect_errors = {EADDRNOTAVAIL};
+  int before = k.destroyed;
+  auto tw = AnswerBroker(req, t.Get(), ops, 0, &fd);
+  EXPECT_EQ(tw.error, 0);
+  EXPECT_EQ(tw.flags, l7::kBrokerTwDestroyed);
+  EXPECT_EQ(k.destroyed, before + 1);
+  ::close(fd);
+}
+
+TEST(L7TermBroker, AProxyV2UpstreamIsStillTheBoxsOwnLeg) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  TransparentState t;
+  auto st = t.Get();
+  st.transparent = [](const l7::ProxyAddr&) { return false; };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kProxy, .id = 12,
+                        .flow = Flow(), .upstream = t.up};
+  int fd = -1;
+  auto r = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(r.error, 0);
+  ::close(fd);
+  EXPECT_EQ(k.proxied.size(), 1U);
+  EXPECT_TRUE(k.bound.empty());
+  EXPECT_TRUE(t.claims.empty());
+}
+
+TEST(L7TermProxyRoute, OnTheBoxOrBehindACompanionOffTheClientsSegment) {
+  // ifindex 1 lo, 2 the clients' LAN, 3 a DMZ with the companion, 4 a
+  // port without one.
+  std::map<std::array<uint8_t, 4>, OnwardRoute> routes = {
+      {{192, 168, 1, 20}, {.type = RTN_UNICAST, .oif = 2}},
+      {{10, 0, 2, 5}, {.type = RTN_UNICAST, .oif = 3}},
+      {{192, 168, 1, 1}, {.type = RTN_LOCAL, .oif = 1}},
+      {{192, 168, 1, 30}, {.type = RTN_UNICAST, .oif = 2}},
+      {{10, 0, 4, 5}, {.type = RTN_UNICAST, .oif = 4}},
+      {{10, 0, 9, 9}, {.type = RTN_BLACKHOLE, .oif = 0}},
+  };
+  RouteLookup lk = [&routes](const l7::Tuple& t)
+      -> std::optional<OnwardRoute> {
+    std::array<uint8_t, 4> k{t.daddr[0], t.daddr[1], t.daddr[2], t.daddr[3]};
+    auto it = routes.find(k);
+    if (it == routes.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  };
+  std::set<int> ports{2, 3};
+  auto up = [](std::array<uint8_t, 4> a) {
+    l7::ProxyAddr p{.family = l7::kFamilyIpv4, .port = 3129};
+    std::copy(a.begin(), a.end(), p.addr.begin());
+    return p;
+  };
+  auto flow = Flow();
+  EXPECT_TRUE(ProxyRouteAllowed(flow, up({10, 0, 2, 5}), ports, lk));
+  EXPECT_TRUE(ProxyRouteAllowed(flow, up({192, 168, 1, 1}), ports, lk));
+  // On the clients' own segment: it would answer them directly.
+  EXPECT_FALSE(ProxyRouteAllowed(flow, up({192, 168, 1, 30}), ports, lk));
+  // Behind a port with no companion to send its replies up.
+  EXPECT_FALSE(ProxyRouteAllowed(flow, up({10, 0, 4, 5}), ports, lk));
+  EXPECT_FALSE(ProxyRouteAllowed(flow, up({10, 0, 9, 9}), ports, lk));
+  EXPECT_FALSE(ProxyRouteAllowed(flow, up({10, 0, 7, 7}), ports, lk));
+  // Of the other family.
+  auto v6 = up({10, 0, 2, 5});
+  v6.family = l7::kFamilyIpv6;
+  EXPECT_FALSE(ProxyRouteAllowed(flow, v6, ports, lk));
+  EXPECT_FALSE(ProxyRouteAllowed(flow, up({10, 0, 2, 5}), ports, nullptr));
+}
+
+TEST(L7TermRoutes, AProxyRuleMatchesTheBoxsOwnPacketsFromTheUpstream) {
+  l7::ProxyAddr up{.family = l7::kFamilyIpv6, .addr = {0xfd, 0, 0, 0xc},
+                   .port = 3129};
+  up.addr[15] = 5;
+  auto m = ProxyRuleMessage(up, true, 247, 2471, 3);
+  auto h = Header(m);
+  EXPECT_EQ(h.nlmsg_type, RTM_NEWRULE);
+  EXPECT_TRUE(h.nlmsg_flags & NLM_F_CREATE);
+  fib_rule_hdr r{};
+  std::memcpy(&r, m.data() + NLMSG_HDRLEN, sizeof(r));
+  EXPECT_EQ(r.family, AF_INET6);
+  EXPECT_EQ(r.src_len, 128);
+  EXPECT_EQ(r.dst_len, 0);
+  EXPECT_EQ(r.action, FR_ACT_TO_TBL);
+  auto a = Attrs(m, sizeof(r));
+  EXPECT_EQ(a[FRA_TABLE], 247U);
+  EXPECT_EQ(a[FRA_PRIORITY], 2471U);
+  // `iif lo`, TCP, the upstream's port as the source port.
+  EXPECT_EQ(a[FRA_IIFNAME] & 0xFFFFFFu, 0x6F6CU);
+  EXPECT_EQ(a[FRA_IP_PROTO] & 0xFF, static_cast<uint32_t>(IPPROTO_TCP));
+  EXPECT_EQ(a[FRA_SPORT_RANGE], 3129U | (3129U << 16));
+  // The address: its first four bytes.
+  EXPECT_EQ(a[FRA_SRC] & 0xFFFF, 0x00FDU);
+  EXPECT_EQ(a.count(FRA_FWMARK), 0U);
+  l7::ProxyAddr v4{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 5},
+                   .port = 80};
+  auto d = ProxyRuleMessage(v4, false, 247, 2471, 4);
+  EXPECT_EQ(Header(d).nlmsg_type, RTM_DELRULE);
+  std::memcpy(&r, d.data() + NLMSG_HDRLEN, sizeof(r));
+  EXPECT_EQ(r.family, AF_INET);
+  EXPECT_EQ(r.src_len, 32);
+  auto b = Attrs(d, sizeof(r));
+  EXPECT_EQ(b[FRA_SRC], Addr(10, 0, 2, 5));
+}
+
+TEST(L7TermRoutes, TheProxyRulesFollowTheRulesetAndLeaveWithTheRoutes) {
+  std::vector<std::pair<uint16_t, NetlinkBytes>> sent;
+  int stale = 2;
+  L7Routes routes([&](const NetlinkBytes& m) {
+    sent.emplace_back(Header(m).nlmsg_type, m);
+    if (Header(m).nlmsg_type == RTM_DELRULE && m.size() < 64) {
+      // Two rules a daemon before this one left, then none.
+      return stale-- > 0 ? 0 : -ENOENT;
+    }
+    return 0;
+  });
+  l7::ProxyAddr a{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 5},
+                  .port = 3129};
+  l7::ProxyAddr b{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 1},
+                  .port = 8080};
+  // Before the table is routed: nothing.
+  EXPECT_TRUE(routes.SetProxies({a}).empty());
+  EXPECT_TRUE(sent.empty());
+  ASSERT_TRUE(routes.Ensure(L7TermSettings{}));
+  sent.clear();
+  EXPECT_TRUE(routes.SetProxies({a, b}).empty());
+  // The stale ones cleared first (IPv4's two, then each family's
+  // ENOENT), then both added.
+  auto adds = std::ranges::count_if(sent, [](const auto& e) {
+    return e.first == RTM_NEWRULE;
+  });
+  EXPECT_EQ(adds, 2);
+  EXPECT_EQ(routes.Proxies().size(), 2U);
+  // `a` gone: only its rule taken out, nothing added.
+  sent.clear();
+  EXPECT_TRUE(routes.SetProxies({b}).empty());
+  ASSERT_EQ(sent.size(), 1U);
+  EXPECT_EQ(sent[0].first, RTM_DELRULE);
+  auto attrs = Attrs(sent[0].second, sizeof(fib_rule_hdr));
+  EXPECT_EQ(attrs[FRA_SPORT_RANGE], 3129U | (3129U << 16));
+  // Removed with the routes.
+  sent.clear();
+  routes.Remove();
+  EXPECT_TRUE(routes.Proxies().empty());
+  auto dels = std::ranges::count_if(sent, [](const auto& e) {
+    return e.first == RTM_DELRULE;
+  });
+  // b's reply rule, and each family's mark rule.
+  EXPECT_EQ(dels, 3);
+}
+
+TEST(L7TermRoutes, AProxyRuleThatFailsIsSaid) {
+  L7Routes routes([](const NetlinkBytes& m) {
+    if (Header(m).nlmsg_type == RTM_DELRULE) {
+      return -ENOENT;
+    }
+    return m.size() > 64 && Header(m).nlmsg_type == RTM_NEWRULE ? -EINVAL
+                                                                 : 0;
+  });
+  ASSERT_TRUE(routes.Ensure(L7TermSettings{}));
+  l7::ProxyAddr a{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 5},
+                  .port = 3129};
+  auto failed = routes.SetProxies({a});
+  ASSERT_EQ(failed.size(), 1U);
+  EXPECT_NE(failed[0].find("from 10.0.2.5 ipproto tcp sport 3129"),
+            std::string::npos)
+      << failed[0];
+  EXPECT_TRUE(routes.Proxies().empty());
 }
 
 TEST(L7TermBroker, TheOnwardSourceIsReadAsTheDatapathWritesIt) {

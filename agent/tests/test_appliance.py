@@ -100,7 +100,8 @@ L7 = {
   "table_updates": {"taken": 4, "refused": 0},
   "terminated": {"accepted": 6, "proxied": 3, "onward": 2, "denied": 1,
                  "at_deadline": 0, "capped": 0, "unverified": 0,
-                 "connect_failed": 0, "time_wait_destroyed": 0,
+                 "connect_failed": 0, "proxy_refused": 1,
+                 "time_wait_destroyed": 0,
                  "closed": 5, "reset": 1, "open": 2},
   "counters": {"allowed": 7, "denied": 2, "pending": 1, "retained": 3,
                "term_proxied": 3, "term_open": 2},
@@ -123,6 +124,7 @@ def test_l7_families():
   # `proxy to`: what became of terminated connections, and those open.
   assert value(p, "f_l7_terminated_total", result="proxied") == 3
   assert value(p, "f_l7_terminated_total", result="onward") == 2
+  assert value(p, "f_l7_terminated_total", result="proxy_refused") == 1
   assert value(p, "f_l7_terminated_open") == 2
   assert value(p, "f_l7_counter_total", counter="term_proxied") == 3
   assert value(p, "f_l7_counter_total", counter="term_open") is None

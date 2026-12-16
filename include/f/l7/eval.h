@@ -200,6 +200,9 @@ struct Upstream {
   uint8_t family = 0;
   decltype(Tuple::saddr) addr{};
   uint16_t port = 0;
+  /// `mode = transparent`: fwd connects the leg from the client's own
+  /// address and port, and no PROXY header is sent. Else `proxy_v2`.
+  bool transparent = false;
 };
 
 enum class TableKind : uint8_t {

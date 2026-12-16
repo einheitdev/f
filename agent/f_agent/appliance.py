@@ -125,7 +125,8 @@ OWN = {
   "f_l7_terminated_total": (COUNTER, "Connections f-l7 terminated for "
                             "proxy to, by result: proxied, onward, denied, "
                             "at_deadline, capped, unverified, "
-                            "connect_failed."),
+                            "connect_failed, onward_refused, "
+                            "proxy_refused."),
   "f_l7_terminated_open": (GAUGE, "Terminated connections f-l7 holds "
                            "now."),
   "f_l7_counter_total": (COUNTER, "Every one of f-l7's own counters, by "
@@ -340,7 +341,8 @@ def conntrack_samples(ct):
 L7_LEVELS = ("pending", "retained", "term_open")
 # What became of a terminated connection (`show l7`'s `terminated`).
 L7_TERM_RESULTS = ("proxied", "onward", "denied", "at_deadline", "capped",
-                   "unverified", "connect_failed", "onward_refused")
+                   "unverified", "connect_failed", "onward_refused",
+                   "proxy_refused")
 L7_STATES = ("off", "idle", "up", "waiting", "stale")
 
 def l7_samples(l7):

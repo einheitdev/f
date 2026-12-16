@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -266,6 +267,44 @@ auto LocalRouteMessage(int af, bool add, uint32_t table, uint32_t seq)
   return m.Done();
 }
 
+auto ProxyRuleMessage(const l7::ProxyAddr& up, bool add, uint32_t table,
+                      uint32_t priority, uint32_t seq) -> NetlinkBytes {
+  NlMsg m(add ? RTM_NEWRULE : RTM_DELRULE,
+          add ? static_cast<uint16_t>(NLM_F_CREATE | NLM_F_EXCL) : 0, seq);
+  bool v6 = up.family == l7::kFamilyIpv6;
+  fib_rule_hdr h{};
+  h.family = v6 ? AF_INET6 : AF_INET;
+  // One host: the whole address.
+  size_t len = v6 ? sizeof(in6_addr) : sizeof(in_addr);
+  h.src_len = static_cast<uint8_t>(len * CHAR_BIT);
+  h.action = FR_ACT_TO_TBL;
+  h.table = table < RT_TABLE_MAX ? static_cast<uint8_t>(table) : 0;
+  m.Body(h);
+  m.AttrVal<uint32_t>(FRA_TABLE, table);
+  m.AttrVal<uint32_t>(FRA_PRIORITY, priority);
+  m.Attr(FRA_SRC, up.addr.data(), len);
+  // Every packet the box makes is looked up as from `lo`.
+  static constexpr std::array<char, 3> kLo = {'l', 'o', '\0'};
+  m.Attr(FRA_IIFNAME, kLo.data(), kLo.size());
+  m.AttrVal<uint8_t>(FRA_IP_PROTO, IPPROTO_TCP);
+  fib_rule_port_range sport{.start = up.port, .end = up.port};
+  m.Attr(FRA_SPORT_RANGE, &sport, sizeof(sport));
+  return m.Done();
+}
+
+auto RuleAtMessage(int af, uint32_t table, uint32_t priority, uint32_t seq)
+    -> NetlinkBytes {
+  NlMsg m(RTM_DELRULE, 0, seq);
+  fib_rule_hdr h{};
+  h.family = static_cast<uint8_t>(af);
+  h.action = FR_ACT_TO_TBL;
+  h.table = table < RT_TABLE_MAX ? static_cast<uint8_t>(table) : 0;
+  m.Body(h);
+  m.AttrVal<uint32_t>(FRA_TABLE, table);
+  m.AttrVal<uint32_t>(FRA_PRIORITY, priority);
+  return m.Done();
+}
+
 auto KernelNetlink() -> NetlinkTalk {
   return [](const NetlinkBytes& msg) {
     return Talk(NETLINK_ROUTE, msg, nullptr);
@@ -299,13 +338,82 @@ auto L7Routes::Ensure(const L7TermSettings& s)
   }
   installed_ = true;
   at_ = s;
+  if (!cleared_) {
+    // Reply rules a daemon before this one left, for upstreams the
+    // policy may no longer name: SetProxies adds back those it does.
+    ClearProxyRules();
+    cleared_ = true;
+  }
   return {};
+}
+
+void L7Routes::ClearProxyRules() {
+  for (int af : {AF_INET, AF_INET6}) {
+    for (int i = 0; i < kMaxStaleRules; ++i) {
+      if (talk_(RuleAtMessage(af, at_.table,
+                              at_.rule_priority + kProxyRuleOffset,
+                              seq_++)) != 0) {
+        break;
+      }
+    }
+  }
+  proxies_.clear();
+}
+
+auto L7Routes::SetProxies(const std::vector<l7::ProxyAddr>& transparent)
+    -> std::vector<std::string> {
+  std::vector<std::string> failed;
+  if (!installed_) {
+    return failed;
+  }
+  uint32_t prio = at_.rule_priority + kProxyRuleOffset;
+  auto has = [](const std::vector<l7::ProxyAddr>& v, const l7::ProxyAddr& a) {
+    return std::ranges::find(v, a) != v.end();
+  };
+  std::vector<l7::ProxyAddr> now;
+  for (const auto& up : proxies_) {
+    if (has(transparent, up)) {
+      now.push_back(up);
+    } else {
+      talk_(ProxyRuleMessage(up, false, at_.table, prio, seq_++));
+    }
+  }
+  for (const auto& up : transparent) {
+    if (has(now, up)) {
+      continue;
+    }
+    int rc = talk_(ProxyRuleMessage(up, true, at_.table, prio, seq_++));
+    if (rc != 0 && rc != -EEXIST) {
+      std::array<char, INET6_ADDRSTRLEN> text{};
+      ::inet_ntop(up.family == l7::kFamilyIpv6 ? AF_INET6 : AF_INET,
+                  up.addr.data(), text.data(), text.size());
+      failed.push_back(std::format("ip rule iif lo from {} ipproto tcp "
+                                   "sport {} lookup {}: {}",
+                                   text.data(), up.port, at_.table,
+                                   std::strerror(-rc)));
+      continue;
+    }
+    now.push_back(up);
+  }
+  proxies_ = std::move(now);
+  return failed;
 }
 
 void L7Routes::Remove() {
   if (!installed_) {
+    // Reply rules a daemon before this one left, for upstreams no
+    // policy here names.
+    if (!cleared_) {
+      ClearProxyRules();
+      cleared_ = true;
+    }
     return;
   }
+  uint32_t prio = at_.rule_priority + kProxyRuleOffset;
+  for (const auto& up : proxies_) {
+    talk_(ProxyRuleMessage(up, false, at_.table, prio, seq_++));
+  }
+  proxies_.clear();
   for (int af : {AF_INET, AF_INET6}) {
     talk_(RuleMessage(af, false, at_.terminate_mark, at_.table,
                       at_.rule_priority, seq_++));
@@ -685,6 +793,95 @@ auto OnwardRouteAllowed(const l7::Tuple& flow, const OnwardPorts& ports,
   return route && route->type == RTN_UNICAST && allowed.contains(route->oif);
 }
 
+auto ProxyRouteAllowed(const l7::Tuple& flow, const l7::ProxyAddr& up,
+                       const std::set<int>& reply_ports,
+                       const RouteLookup& lk) -> bool {
+  if (!lk || up.family != flow.family) {
+    return false;
+  }
+  l7::Tuple to_up;
+  to_up.family = up.family;
+  to_up.daddr = up.addr;
+  to_up.dport = up.port;
+  auto route = lk(to_up);
+  if (!route) {
+    return false;
+  }
+  if (route->type == RTN_LOCAL) {
+    return true;
+  }
+  if (route->type != RTN_UNICAST || !reply_ports.contains(route->oif)) {
+    return false;
+  }
+  // The proxy on the client's own segment answers the client directly.
+  l7::Tuple to_client;
+  to_client.family = flow.family;
+  to_client.daddr = flow.saddr;
+  auto back = lk(to_client);
+  return back && back->oif != route->oif;
+}
+
+auto TransparentLeg(const l7::Tuple& flow, const l7::ProxyAddr& up)
+    -> l7::Tuple {
+  l7::Tuple leg = flow;
+  leg.daddr = up.addr;
+  leg.dport = up.port;
+  return leg;
+}
+
+auto MapLegClaim(int ct4_fd, int ct6_fd)
+    -> std::pair<std::function<LegClaim(const l7::Tuple&, uint32_t)>,
+                 std::function<void(const l7::Tuple&)>> {
+  auto fd_of = [ct4_fd, ct6_fd](const l7::Tuple& leg) {
+    return leg.family == l7::kFamilyIpv4 ? ct4_fd : ct6_fd;
+  };
+  auto claim = [fd_of](const l7::Tuple& leg, uint32_t zone) -> LegClaim {
+    int fd = fd_of(leg);
+    if (fd < 0) {
+      return LegClaim::kTaken;
+    }
+    std::array<uint8_t, sizeof(ConnKey6)> key{};
+    auto bytes = l7::KeyBytes(leg, &key);
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    constexpr uint64_t kNsPerS = 1'000'000'000ULL;
+    uint64_t now = (static_cast<uint64_t>(ts.tv_sec) * kNsPerS) +
+                   static_cast<uint64_t>(ts.tv_nsec);
+    ConnValue cv{};
+    cv.last_seen_ns = now;
+    cv.l7_base = zone;
+    // Established: the box's own segments of the leg never pass the
+    // datapath to mark it so, and the proxy's replies keep it alive.
+    cv.state = 1;
+    cv.l7_state = static_cast<uint8_t>(l7::State::kTerminate);
+    cv.l7_rule = l7::kRuleNone;
+    if (bpf_map_update_elem(fd, bytes.data(), &cv, BPF_NOEXIST) == 0) {
+      return LegClaim::kMade;
+    }
+    // An earlier leg on the tuple (live, its connect then fails, or in
+    // TIME_WAIT, which the connect takes over or fwd destroys) keeps its
+    // entry; another flow's is not ours to take.
+    ConnValue was{};
+    if (bpf_map_lookup_elem(fd, bytes.data(), &was) != 0 ||
+        was.l7_state != static_cast<uint8_t>(l7::State::kTerminate)) {
+      return LegClaim::kTaken;
+    }
+    was.last_seen_ns = now;
+    bpf_map_update_elem(fd, bytes.data(), &was, BPF_EXIST);
+    return LegClaim::kKept;
+  };
+  auto unclaim = [fd_of](const l7::Tuple& leg) {
+    int fd = fd_of(leg);
+    if (fd < 0) {
+      return;
+    }
+    std::array<uint8_t, sizeof(ConnKey6)> key{};
+    auto bytes = l7::KeyBytes(leg, &key);
+    bpf_map_delete_elem(fd, bytes.data());
+  };
+  return {claim, unclaim};
+}
+
 auto OpenFromNode(const l7::Tuple& flow) -> std::expected<int, int> {
   l7::ProxyAddr to;
   to.family = flow.family;
@@ -762,7 +959,31 @@ auto MapClaim(int ct4_fd, int nat_fd)
   return {claim, unclaim};
 }
 
-auto UpstreamsOf(const nlohmann::json& ruleset)
+namespace {
+
+/// One `upstreams` entry of a ruleset, or nullopt where malformed.
+auto ParseUpstream(const nlohmann::json& u) -> std::optional<l7::ProxyAddr> {
+  if (!u.is_object() || !u.contains("address") ||
+      !u["address"].is_string() || !u.contains("port") ||
+      !u["port"].is_number_unsigned()) {
+    return std::nullopt;
+  }
+  l7::ProxyAddr a;
+  auto text = u["address"].get<std::string>();
+  if (::inet_pton(AF_INET, text.c_str(), a.addr.data()) == 1) {
+    a.family = l7::kFamilyIpv4;
+  } else if (::inet_pton(AF_INET6, text.c_str(), a.addr.data()) == 1) {
+    a.family = l7::kFamilyIpv6;
+  } else {
+    return std::nullopt;
+  }
+  a.port = static_cast<uint16_t>(u["port"].get<uint32_t>());
+  return a;
+}
+
+/// The upstreams of `ruleset`, those of mode `transparent` alone where
+/// `transparent_only`.
+auto UpstreamsWhere(const nlohmann::json& ruleset, bool transparent_only)
     -> std::vector<l7::ProxyAddr> {
   std::vector<l7::ProxyAddr> out;
   if (!ruleset.is_object() || !ruleset.contains("upstreams") ||
@@ -771,24 +992,28 @@ auto UpstreamsOf(const nlohmann::json& ruleset)
   }
   for (const auto& [name, u] : ruleset["upstreams"].items()) {
     (void)name;
-    if (!u.is_object() || !u.contains("address") ||
-        !u["address"].is_string() || !u.contains("port") ||
-        !u["port"].is_number_unsigned()) {
+    if (transparent_only &&
+        (!u.is_object() || u.value("mode", std::string()) != "transparent")) {
       continue;
     }
-    l7::ProxyAddr a;
-    auto text = u["address"].get<std::string>();
-    if (::inet_pton(AF_INET, text.c_str(), a.addr.data()) == 1) {
-      a.family = l7::kFamilyIpv4;
-    } else if (::inet_pton(AF_INET6, text.c_str(), a.addr.data()) == 1) {
-      a.family = l7::kFamilyIpv6;
-    } else {
-      continue;
+    auto a = ParseUpstream(u);
+    if (a && std::ranges::find(out, *a) == out.end()) {
+      out.push_back(*a);
     }
-    a.port = static_cast<uint16_t>(u["port"].get<uint32_t>());
-    out.push_back(a);
   }
   return out;
+}
+
+}  // namespace
+
+auto UpstreamsOf(const nlohmann::json& ruleset)
+    -> std::vector<l7::ProxyAddr> {
+  return UpstreamsWhere(ruleset, false);
+}
+
+auto TransparentUpstreamsOf(const nlohmann::json& ruleset)
+    -> std::vector<l7::ProxyAddr> {
+  return UpstreamsWhere(ruleset, true);
 }
 
 auto FromNodeZones(const nlohmann::json& manifest) -> std::vector<uint32_t> {
@@ -920,6 +1145,46 @@ auto OnwardRewritten(const l7::Tuple& flow, uint32_t src, uint32_t zone,
   return -1;
 }
 
+/// `kProxy` to a transparent upstream: the leg from the client's own
+/// address and port, its tuple TERMINATE, where the replies can come
+/// back.
+auto ProxyTransparent(const l7::Tuple& flow, const l7::ProxyAddr& up,
+                      uint32_t zone, const BrokerState& state,
+                      const BrokerOps& ops, uint32_t mark,
+                      l7::BrokerReply* reply) -> int {
+  auto refuse = [&state, reply](int32_t why) {
+    if (state.refused_proxy) {
+      state.refused_proxy();
+    }
+    reply->error = why;
+    return -1;
+  };
+  // An endpoints zone's connection (the analyzer refuses the policy):
+  // a pod's address answered by a proxy is answered to the pod.
+  if (state.from_node && state.from_node(zone)) {
+    return refuse(l7::kProxyRouteRefused);
+  }
+  if (up.family != flow.family) {
+    return refuse(l7::kProxyFamilyRefused);
+  }
+  if (!state.proxy_route || !state.proxy_route(flow, up)) {
+    return refuse(l7::kProxyRouteRefused);
+  }
+  if (!state.claim_leg) {
+    return refuse(l7::kProxyTupleTaken);
+  }
+  l7::Tuple leg = TransparentLeg(flow, up);
+  LegClaim claim = state.claim_leg(leg, zone);
+  if (claim == LegClaim::kTaken) {
+    return refuse(l7::kProxyTupleTaken);
+  }
+  int fd = OnwardTransparent(leg, ops, mark, reply);
+  if (fd < 0 && claim == LegClaim::kMade && state.unclaim_leg) {
+    state.unclaim_leg(leg);
+  }
+  return fd;
+}
+
 }  // namespace
 
 auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
@@ -938,6 +1203,11 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
     // Only to a proxy the loaded ruleset names.
     if (!state.upstream || !state.upstream(req.upstream)) {
       reply.error = EPERM;
+      return reply;
+    }
+    if (state.transparent && state.transparent(req.upstream)) {
+      *fd = ProxyTransparent(req.flow, req.upstream, entry->l7_base, state,
+                             ops, mark, &reply);
       return reply;
     }
     auto s = ops.proxy(req.upstream);
@@ -1079,6 +1349,16 @@ void L7Broker::SetOnwardPorts(OnwardPorts ports) {
   onward_ports_ = std::move(ports);
 }
 
+void L7Broker::SetTransparent(std::vector<l7::ProxyAddr> upstreams) {
+  std::lock_guard lock(mu_);
+  transparent_ = std::move(upstreams);
+}
+
+void L7Broker::SetReplyPorts(std::set<int> ports) {
+  std::lock_guard lock(mu_);
+  reply_ports_ = std::move(ports);
+}
+
 void L7Broker::Run() {
   while (!stop_.load()) {
     pollfd p{.fd = sock_, .events = POLLIN, .revents = 0};
@@ -1121,6 +1401,15 @@ void L7Broker::Run() {
       state.refused_onward_route = [this] {
         refused_onward_route_.fetch_add(1);
       };
+      state.transparent = [this](const l7::ProxyAddr& up) {
+        return std::ranges::find(transparent_, up) != transparent_.end();
+      };
+      state.proxy_route = [this](const l7::Tuple& flow,
+                                 const l7::ProxyAddr& up) {
+        return ProxyRouteAllowed(flow, up, reply_ports_, KernelRouteLookup());
+      };
+      std::tie(state.claim_leg, state.unclaim_leg) = MapLegClaim(ct4_, ct6_);
+      state.refused_proxy = [this] { refused_proxy_.fetch_add(1); };
       reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }
     (reply.error == 0 ? served_ : refused_).fetch_add(1);

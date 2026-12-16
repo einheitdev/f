@@ -259,6 +259,8 @@ class L7Host {
   L7Routes routes_{KernelNetlink()};
   L7Lookup lookup_;
   L7Broker broker_;
+  /// The loaded ruleset's `mode = transparent` upstreams.
+  std::vector<l7::ProxyAddr> transparent_;
   /// f-l7's end of the broker pair, handed with the offer.
   int peer_broker_fd_ = -1;
   bool terminating_ = false;

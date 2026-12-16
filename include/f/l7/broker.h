@@ -22,8 +22,14 @@
 ///   TIME_WAIT, with a server that sends no TCP timestamps), fwd
 ///   destroys the TIME_WAIT socket (`SOCK_DESTROY`) and connects once
 ///   more, as `prototypes/l7-timewait/` measured.
-/// - `kProxy`, the leg to an upstream the loaded ruleset declares, from
-///   the box's own address, connected by fwd.
+/// - `kProxy`, the leg to an upstream the loaded ruleset declares,
+///   connected by fwd: from the box's own address (`mode = proxy_v2`),
+///   or, for an upstream fwd's own copy of the ruleset says is `mode =
+///   transparent`, from the client's own address and port
+///   (`IP_TRANSPARENT`, f-l7's mark), with a TERMINATE entry for the
+///   leg's own tuple so the proxy's replies go up to the box, and only
+///   where they can come back (the upstream on the box, or out of a
+///   port with the tc companion other than the client's own).
 ///
 /// So a compromised f-l7 can reach no destination but a terminated
 /// flow's own and the declared proxies, and binds no address but a
@@ -88,6 +94,19 @@ inline constexpr uint8_t kBrokerTwDestroyed = 1;
 /// returns, so f-l7 counts them apart from a far leg that failed.
 inline constexpr int32_t kOnwardRangeRefused = EPERM;
 inline constexpr int32_t kOnwardRouteRefused = EXDEV;
+
+/// `BrokerReply::error` for a transparent upstream's leg (`kProxy`) fwd
+/// refused: a flow of the other family than the upstream's (a client's
+/// address cannot connect to it); a route by which the proxy's replies
+/// to the client would not come back (the proxy on the client's own
+/// segment, or behind a port with no tc companion to catch them); the
+/// leg's 4-tuple taken by another connection (the client reused its
+/// source port to another destination the same proxy is handed). None
+/// is an errno fwd's connect of a proxy leg returns, so f-l7 counts
+/// them apart from a leg whose connect failed.
+inline constexpr int32_t kProxyFamilyRefused = EAFNOSUPPORT;
+inline constexpr int32_t kProxyRouteRefused = EXDEV;
+inline constexpr int32_t kProxyTupleTaken = EADDRINUSE;
 
 /// A reply: 0 or an errno, and what fwd did on the way.
 struct BrokerReply {

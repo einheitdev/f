@@ -450,6 +450,22 @@ auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
       spdlog::error("f-l7: {}", last_error_);
       return false;
     }
+    // `mode = transparent`: a proxy on the box answers a leg from the
+    // client's address to the client's address; its reply rule takes
+    // that to the leg's socket. A proxy behind a port is answered by
+    // the leg's TERMINATE entry, through the port's companion.
+    for (const auto& failed : routes_.SetProxies(transparent_)) {
+      last_error_ = std::format("transparent proxy route: {}", failed);
+      spdlog::error("f-l7: {}; a proxy on the box at that address is "
+                    "not answered",
+                    last_error_);
+    }
+    std::set<int> reply_ports;
+    for (const auto& [ifindex, prog] : bundle.l7_companions.attached) {
+      (void)prog;
+      reply_ports.insert(ifindex);
+    }
+    broker_.SetReplyPorts(std::move(reply_ports));
     auto path = (std::filesystem::path(bundle_dir) / object.get<std::string>())
                     .string();
     if (auto l = lookup_.Load(
@@ -527,8 +543,11 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   zones_ = L7ZonesOf(ruleset);
   table_names_ = L7TableNamesOf(ruleset);
   tables_.Offered(ruleset);
-  // `proxy to`: the proxies f-l7 may ask fwd to connect to.
+  // `proxy to`: the proxies f-l7 may ask fwd to connect to, and those
+  // whose legs leave from the client's own address.
   broker_.SetUpstreams(UpstreamsOf(ruleset));
+  transparent_ = TransparentUpstreamsOf(ruleset);
+  broker_.SetTransparent(transparent_);
   // The mark the egress programs skip, beside the heartbeat; and the
   // packet socket's second bit, which the link guard checks every frame
   // with both for. Written whenever the socket exists, handed or not:
@@ -924,6 +943,8 @@ auto L7Host::Status() const -> nlohmann::json {
             {"broker_served", broker_.Served()},
             {"broker_refused_onward", broker_.RefusedOnward()},
             {"broker_refused_onward_route", broker_.RefusedOnwardRoute()},
+            {"broker_refused_transparent", broker_.RefusedProxy()},
+            {"transparent_rules", routes_.Proxies().size()},
             {"broker_refused", broker_.Refused()},
             {"drained", drained_}}},
           {"socket", settings_.socket},

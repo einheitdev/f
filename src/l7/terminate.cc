@@ -339,6 +339,13 @@ void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
       Act(c, *c.early, Facts{}, *zone, now);
       return;
     }
+    // To a transparent proxy: no header, so no name to wait for.
+    const Rule& rule = zone->rules.at(c.early->position);
+    auto up = policy->ruleset.upstreams.find(rule.upstream);
+    if (up != policy->ruleset.upstreams.end() && up->second.transparent) {
+      Act(c, *c.early, Facts{}, *zone, now);
+      return;
+    }
     // To a proxy: the name for its header, if it comes soon.
     c.deadline_ns = now + limits_.authority_wait_ns;
   }
@@ -473,6 +480,7 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
   if (d.state == State::kAllow || d.state == State::kTerminate) {
     std::expected<int, int> up = std::unexpected(EINVAL);
     std::vector<uint8_t> preamble;
+    bool transparent = false;
     if (d.state == State::kAllow) {
       up = dialer_ != nullptr ? dialer_->Onward(c.flow)
                               : std::unexpected(ENOTCONN);
@@ -487,7 +495,12 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
       if (policy && it != policy->ruleset.upstreams.end() &&
           dialer_ != nullptr) {
         up = dialer_->ToProxy(c.flow, it->second);
-        preamble = EncodeProxyV2(c.flow, AuthorityOf(facts));
+        // A transparent proxy sees the client as the leg's source, and
+        // takes no header.
+        transparent = it->second.transparent;
+        if (!transparent) {
+          preamble = EncodeProxyV2(c.flow, AuthorityOf(facts));
+        }
       }
       if (up) {
         Bump(cnt.term_proxied);
@@ -506,6 +519,19 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
       if (up.error() == kOnwardRouteRefused) {
         Bump(cnt.term_onward_refused_route);
       }
+      Refused(c, d, facts, now);
+      End(c, true);
+      return;
+    }
+    if (!up && transparent &&
+        (up.error() == kProxyFamilyRefused ||
+         up.error() == kProxyRouteRefused ||
+         up.error() == kProxyTupleTaken)) {
+      // fwd refused the leg to a transparent proxy: the flow is of the
+      // other family, the proxy's replies to the client's address would
+      // not come back to the box, or the leg's 4-tuple is another
+      // connection's. Reset, and a drop by the rule that proxied it.
+      Bump(cnt.term_proxy_refused);
       Refused(c, d, facts, now);
       End(c, true);
       return;

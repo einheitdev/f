@@ -889,11 +889,13 @@ auto UpstreamOf(const std::string& name, const json& u)
   auto family = UInt(u["family"], kFamilyIpv6);
   auto port = UInt(u["port"], UINT16_MAX);
   auto addr = String(u["address"]);
+  auto mode = String(u["mode"]).value_or("");
   if (!family || (*family != kFamilyIpv4 && *family != kFamilyIpv6) ||
       !port || *port == 0 || !addr ||
-      String(u["mode"]).value_or("") != "proxy_v2") {
+      (mode != "proxy_v2" && mode != "transparent")) {
     return Error(std::format("{}: address, family, port or mode", where));
   }
+  up.transparent = mode == "transparent";
   auto p = PrefixOf(*addr, true);
   if (!p || p->family != *family) {
     return Error(std::format("{}: '{}' is not an IPv{} address", where, *addr,

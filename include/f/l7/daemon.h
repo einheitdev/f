@@ -304,6 +304,10 @@ struct Counters {
   /// left by another interface than the masquerading zone's (a pod's
   /// veth, the tunnel, WireGuard).
   std::atomic<uint64_t> term_onward_refused_route{0};
+  /// A leg to a transparent upstream fwd refused: the flow of the other
+  /// family, a route the proxy's replies would not come back by, or
+  /// the leg's 4-tuple another connection's.
+  std::atomic<uint64_t> term_proxy_refused{0};
   std::atomic<uint64_t> term_tw_destroyed{0};
   std::atomic<uint64_t> term_closed{0};
   std::atomic<uint64_t> term_reset{0};

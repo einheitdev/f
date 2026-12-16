@@ -109,22 +109,61 @@ using NetlinkTalk = std::function<int(const NetlinkBytes&)>;
 /// rtnetlink's own.
 auto KernelNetlink() -> NetlinkTalk;
 
-/// The policy routes that make a marked packet local.
+/// A transparent upstream's reply rule: `ip [-6] rule add iif lo from
+/// <addr> ipproto tcp sport <port> lookup <table> pref <priority>`
+/// (`add`) or `del`. It matches only what the box itself sends from
+/// the upstream's own address and port (`iif lo` is every locally
+/// made packet's input interface in a route lookup): a proxy on the
+/// box answering a leg fwd connected from a client's address, whose
+/// replies the table's local route then delivers to that leg's socket
+/// instead of out to the client.
+auto ProxyRuleMessage(const l7::ProxyAddr& up, bool add, uint32_t table,
+                      uint32_t priority, uint32_t seq) -> NetlinkBytes;
+
+/// A rule of `af` at `priority` in `table`, whatever it matches, taken
+/// out (`ip rule del pref <priority> lookup <table>`): what clears the
+/// reply rules a daemon before this one left.
+auto RuleAtMessage(int af, uint32_t table, uint32_t priority, uint32_t seq)
+    -> NetlinkBytes;
+
+/// The policy routes that make a marked packet local, and the reply
+/// rules of the transparent upstreams.
 class L7Routes {
  public:
+  /// The reply rules' priority, after the mark's (`rule_priority`).
+  static constexpr uint32_t kProxyRuleOffset = 1;
+  /// At most this many stale reply rules are cleared at a time.
+  static constexpr int kMaxStaleRules = 4096;
+
   explicit L7Routes(NetlinkTalk talk) : talk_(std::move(talk)) {}
 
   /// In place for both families (IPv6 only where the box has it):
   /// idempotent. The error of the first IPv4 step that failed.
   auto Ensure(const L7TermSettings& s) -> std::expected<void, std::string>;
-  /// Taken out, where this daemon put them.
+  /// The reply rules of exactly `transparent` (once `Ensure` has put
+  /// the table in place): those of upstreams no longer named taken out,
+  /// new ones added. The first `Ensure`, or `Remove` before any, takes
+  /// out every rule at the reply rules' priority in the table, which a
+  /// daemon before this one may have left. The upstreams whose rule
+  /// failed, by error.
+  auto SetProxies(const std::vector<l7::ProxyAddr>& transparent)
+      -> std::vector<std::string>;
+  /// Taken out, where this daemon put them, the reply rules with them.
   void Remove();
   [[nodiscard]] auto Installed() const -> bool { return installed_; }
+  /// The upstreams whose reply rules are in place.
+  [[nodiscard]] auto Proxies() const -> const std::vector<l7::ProxyAddr>& {
+    return proxies_;
+  }
 
  private:
+  void ClearProxyRules();
+
   NetlinkTalk talk_;
   bool installed_ = false;
+  bool cleared_ = false;
   L7TermSettings at_;
+  std::vector<l7::ProxyAddr> proxies_;
   uint32_t seq_ = 1;
 };
 
@@ -291,6 +330,35 @@ auto KernelRouteLookup() -> RouteLookup;
 auto OnwardRouteAllowed(const l7::Tuple& flow, const OnwardPorts& ports,
                         const RouteLookup& lk) -> bool;
 
+/// Whether the proxy's replies on a transparent upstream's leg for
+/// `flow` come back to the box: the upstream is the box's own (a
+/// `local` route; the reply rule catches them), or the kernel routes the
+/// leg out of one of `reply_ports` (a port with the tc companion, where
+/// the leg's TERMINATE entry sends them up) and not out of the port the
+/// client's own address is routed by (a proxy on the client's segment
+/// would answer the client directly). No route, or any other, refuses.
+auto ProxyRouteAllowed(const l7::Tuple& flow, const l7::ProxyAddr& up,
+                       const std::set<int>& reply_ports,
+                       const RouteLookup& lk) -> bool;
+
+/// The leg to a transparent upstream for `flow`: from the client's
+/// address and port to the upstream's.
+auto TransparentLeg(const l7::Tuple& flow, const l7::ProxyAddr& up)
+    -> l7::Tuple;
+
+/// What claiming a leg's tuple in conntrack found: no entry, made
+/// TERMINATE now; a TERMINATE entry already (an earlier leg on the same
+/// tuple, live or ending), kept; another flow's entry, left alone.
+enum class LegClaim : uint8_t { kMade, kKept, kTaken };
+
+/// The claim of a transparent upstream's leg over the conntrack maps'
+/// descriptors (-1: none of that family): a TERMINATE entry for the
+/// leg's tuple (`zone` its `l7_base`), so the proxy's replies go up to
+/// the box and the link guard lets the leg out; and its taking out.
+auto MapLegClaim(int ct4_fd, int ct6_fd)
+    -> std::pair<std::function<LegClaim(const l7::Tuple&, uint32_t)>,
+                 std::function<void(const l7::Tuple&)>>;
+
 /// An endpoints zone's onward leg: a non-blocking TCP socket from the
 /// box's own address (a port and address the kernel picks, no mark:
 /// the node's own connection, as the proxy leg is) to `flow`'s
@@ -346,6 +414,19 @@ struct BrokerState {
   std::function<void()> refused_onward;
   /// Told of each refused by its route, besides.
   std::function<void()> refused_onward_route;
+  /// Whether the loaded ruleset (fwd's copy) says `up` is `mode =
+  /// transparent`: its leg leaves from the client's address.
+  std::function<bool(const l7::ProxyAddr&)> transparent;
+  /// Whether such a leg's replies come back (`ProxyRouteAllowed`);
+  /// refused (`l7::kProxyRouteRefused`) where absent or false.
+  std::function<bool(const l7::Tuple& flow, const l7::ProxyAddr& up)>
+      proxy_route;
+  /// The leg's TERMINATE entry (`MapLegClaim`), and its taking out where
+  /// the claim made it and the connect failed.
+  std::function<LegClaim(const l7::Tuple& leg, uint32_t zone)> claim_leg;
+  std::function<void(const l7::Tuple& leg)> unclaim_leg;
+  /// Told of each transparent leg refused (family, route, tuple).
+  std::function<void()> refused_proxy;
 };
 
 /// How many ports an onward leg from a rewritten source is tried on.
@@ -365,6 +446,10 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
 
 /// The upstreams a ruleset (l7-ruleset.schema.json) declares.
 auto UpstreamsOf(const nlohmann::json& ruleset) -> std::vector<l7::ProxyAddr>;
+
+/// Of those, the ones whose `mode` is `transparent`.
+auto TransparentUpstreamsOf(const nlohmann::json& ruleset)
+    -> std::vector<l7::ProxyAddr>;
 
 /// The ids of the zones whose park a bundle's manifest (`l7`) puts at a
 /// tc hook: an endpoints zone's, whose onward legs leave from the node's
@@ -404,6 +489,15 @@ class L7Broker {
   /// The interfaces they may leave by (`OnwardPorts`), as the
   /// endpoints attached now say.
   void SetOnwardPorts(OnwardPorts ports);
+  /// The upstreams the loaded ruleset says are `mode = transparent`.
+  void SetTransparent(std::vector<l7::ProxyAddr> upstreams);
+  /// The ports a transparent upstream's replies may come back by: those
+  /// with the tc companion.
+  void SetReplyPorts(std::set<int> ports);
+  /// Transparent legs refused (family, route, tuple).
+  [[nodiscard]] auto RefusedProxy() const -> uint64_t {
+    return refused_proxy_.load();
+  }
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
   /// Onward legs from the node refused for their destination.
@@ -431,6 +525,9 @@ class L7Broker {
   std::vector<uint32_t> from_node_;
   OnwardRanges onward_;
   OnwardPorts onward_ports_;
+  std::vector<l7::ProxyAddr> transparent_;
+  std::set<int> reply_ports_;
+  std::atomic<uint64_t> refused_proxy_{0};
   std::atomic<uint64_t> refused_onward_{0};
   std::atomic<uint64_t> refused_onward_route_{0};
   std::atomic<uint64_t> served_{0};

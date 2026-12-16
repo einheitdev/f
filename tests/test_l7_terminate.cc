@@ -230,7 +230,7 @@ class LocalDialer : public Dialer {
     std::lock_guard lock(mu);
     proxied.push_back(up.name);
     if (fail_proxy) {
-      return std::unexpected(ECONNREFUSED);
+      return std::unexpected(proxy_error);
     }
     return Start(proxy);
   }
@@ -251,6 +251,8 @@ class LocalDialer : public Dialer {
   uint16_t origin = 0;
   uint16_t proxy = 0;
   bool fail_proxy = false;
+  /// The errno a proxy leg fails with.
+  int proxy_error = ECONNREFUSED;
   /// fwd refuses the onward leg for its destination.
   bool refuse_onward = false;
   /// The errno fwd refuses it with.
@@ -540,6 +542,81 @@ TEST_F(TerminatorTest, AProxyTheRulesNeedNoNameForWaitsBrieflyForOne) {
   EXPECT_EQ(ReadN(p, 6), Text("QUIT\r\n"));
   ::close(p);
   ::close(c);
+}
+
+/// The compiled ruleset with only the whole-port `proxy to squid` and
+/// the default, squid made `mode = transparent`.
+auto TransparentOnly(json rs) -> json {
+  auto& zone = rs["zones"]["lan"];
+  json rules = json::array();
+  for (const auto& r : zone["rules"]) {
+    if (r["action"] == "proxy" && r["upstream"] == "squid") {
+      rules.push_back(r);
+    }
+  }
+  rules.push_back(zone["rules"].back());
+  zone["rules"] = rules;
+  zone["first_rule"] = rules[0]["rule"];
+  rs["upstreams"]["squid"]["mode"] = "transparent";
+  return rs;
+}
+
+TEST_F(TerminatorTest, ATransparentProxyGetsTheBytesAloneAndAtOnce) {
+  // No header: the proxy reads the client from the leg's own source,
+  // which fwd binds. Nothing to wait for either, so a server that
+  // speaks first is connected at once, long before the wait for a name.
+  TermLimits term;
+  term.authority_wait_ns = 5'000'000'000;
+  Start(TransparentOnly(Retarget(Compiled(), {{80, port_}})), {}, term);
+  auto t0 = std::chrono::steady_clock::now();
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+  SendAll(p, Text("220 ready\r\n"));
+  EXPECT_EQ(ReadN(c, 11), Text("220 ready\r\n"));
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  // The request, from its first byte: no PROXY header before it.
+  EXPECT_EQ(ReadN(p, request.size()), request);
+  ::close(p);
+  ::close(c);
+  EXPECT_TRUE(Eventually([&] { return term_->Connections() == 0; }));
+  EXPECT_EQ(Count(shared_->counters.term_proxied), 1U);
+}
+
+TEST_F(TerminatorTest, ATransparentLegFwdRefusesIsAResetAndADrop) {
+  for (int why : {kProxyFamilyRefused, kProxyRouteRefused,
+                  kProxyTupleTaken}) {
+    dialer_.fail_proxy = true;
+    dialer_.proxy_error = why;
+    Start(TransparentOnly(Retarget(Compiled(), {{80, port_}})));
+    int c = ConnectTo(port_);
+    ASSERT_GE(c, 0);
+    EXPECT_EQ(EndOf(c), ECONNRESET);
+    ::close(c);
+    ASSERT_TRUE(Eventually([&] { return !drops_.All().empty(); })) << why;
+    EXPECT_TRUE(drops_.All().back().refused);
+    EXPECT_EQ(Count(shared_->counters.term_proxy_refused), 1U) << why;
+    EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0U) << why;
+    stop_.store(true);
+    thread_.join();
+    stop_.store(false);
+    term_.reset();
+  }
+  // Under proxy_v2 the same errno is a far leg that failed: the box's
+  // own leg is never refused so.
+  dialer_.proxy_error = kProxyRouteRefused;
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_connect_failed) == 1; }));
+  EXPECT_EQ(Count(shared_->counters.term_proxy_refused), 0U);
 }
 
 TEST_F(TerminatorTest, AProxyThatRefusesResetsTheClient) {
