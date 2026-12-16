@@ -68,6 +68,8 @@ def test_l13s_window_fails_on_a_stream_that_did_not_run_or_count():
   # Too few connections to have met a reload.
   assert not kind_l7.stream_verdict(
     {"plain-0": _tally({"OK": 5}, {"RST": 5})}, (4, 6))[0]
+  assert not kind_l7.stream_verdict(
+    {"plain-0": _tally({"OK": 120}, {"RST": 2})}, (4, 6))[0]
   # Mostly not answered: not a stream that says anything.
   assert not kind_l7.stream_verdict(
     {"plain-0": _tally({"OK": 50, "TIMEOUT": 50}, {"RST": 100})}, (4, 6))[0]

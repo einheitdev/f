@@ -248,10 +248,13 @@ except socket.timeout:
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
 
-# CLIENT again and again for argv[2] seconds, to each name of argv[3]
-# (comma-separated) in each family of argv[4], one at a time: prints
+# CLIENT again and again for argv[2] seconds, to the first name of
+# argv[3] (comma-separated) every round and to the others every
+# 25th, in each family of argv[4], one at a time: prints
 # JSON {"<sni> IPv<f>": {<word>: count}}. What L13 runs while policies
-# are deleted, to meet the reloads that follow.
+# are deleted, to meet the reloads that follow. The others are dropped
+# names, made seldom so their drop events do not crowd L14's out of
+# the agent's last 500.
 STREAM = r"""
 import hashlib, json, socket, ssl, sys, time
 host, seconds = sys.argv[1], float(sys.argv[2])
@@ -291,8 +294,10 @@ def one(af, sni):
     s.close()
 tally = {}
 until = time.monotonic() + seconds
+rounds = 0
 while time.monotonic() < until:
-  for sni in names:
+  rounds += 1
+  for sni in names if rounds % 25 == 1 else names[:1]:
     for fam in fams:
       af = socket.AF_INET6 if fam == "6" else socket.AF_INET
       t = tally.setdefault(sni + " IPv" + fam, {})
@@ -831,7 +836,7 @@ def stream_verdict(tallies, fams):
       total = sum(www.values())
       ok &= (total >= 20 and not www.get("RST") and not www.get("BAD")
              and not www.get("EOF") and www.get("OK", 0) >= 0.9 * total)
-      ok &= sum(evil.values()) >= 20 and not evil.get("OK")
+      ok &= sum(evil.values()) >= 5 and not evil.get("OK")
   return ok, json.dumps(tallies, sort_keys=True)
 
 def agent_status(run):
