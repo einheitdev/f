@@ -860,14 +860,15 @@ auto MapLegClaim(int ct4_fd, int ct6_fd)
     }
     // An earlier leg on the tuple (live, its connect then fails, or in
     // TIME_WAIT, which the connect takes over or fwd destroys) keeps its
-    // entry; another flow's is not ours to take.
+    // entry, made new: the old leg's close marks in it would let the
+    // sweep take it while the new leg is open. Another flow's entry is
+    // not ours to take.
     ConnValue was{};
     if (bpf_map_lookup_elem(fd, bytes.data(), &was) != 0 ||
         was.l7_state != static_cast<uint8_t>(l7::State::kTerminate)) {
       return LegClaim::kTaken;
     }
-    was.last_seen_ns = now;
-    bpf_map_update_elem(fd, bytes.data(), &was, BPF_EXIST);
+    bpf_map_update_elem(fd, bytes.data(), &cv, BPF_EXIST);
     return LegClaim::kKept;
   };
   auto unclaim = [fd_of](const l7::Tuple& leg) {
