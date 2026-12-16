@@ -278,6 +278,38 @@ TEST(L7InjectTest, APortWhoseXdpCameOffIsTakenOut) {
   EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}}));
 }
 
+TEST(L7InjectTest, ADeletedLinkIsTakenOutAndANewOneIsNot) {
+  FakeInject k;
+  k.map = {{2, kN}, {4, kG}, {5, kG}};
+  LinkDrain d;
+  d.events = {LinkEvent{4, "lan1", true}, LinkEvent{7, "lan9", false},
+              LinkEvent{9, "", true}};
+  EXPECT_EQ(ForgetDeletedInjectPorts(3, d, {}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}, {5, kG}}));
+  // The kernel gave ifindex 4 to a new link: it is no port of ours
+  // until a load writes it.
+  d.events = {LinkEvent{4, "veth0", false}};
+  EXPECT_EQ(ForgetDeletedInjectPorts(3, d, {}, k.Ops()), "");
+  EXPECT_FALSE(k.map.contains(4));
+  // No map: nothing to do.
+  d.events = {LinkEvent{2, "lan0", true}};
+  EXPECT_EQ(ForgetDeletedInjectPorts(-1, d, {}, k.Ops()), "");
+  EXPECT_EQ(k.erases, 2);
+}
+
+TEST(L7InjectTest, LostEventsTakeOutEveryPortThatIsNoMore) {
+  FakeInject k;
+  k.map = {{2, kN}, {4, kG}, {5, kG}};
+  LinkDrain d;
+  d.overflowed = true;
+  EXPECT_EQ(ForgetDeletedInjectPorts(3, d, {1, 2, 5, 8}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}, {5, kG}}));
+  // Not knowing what is there takes nothing out but what was seen.
+  d.events = {LinkEvent{5, "lan2", true}};
+  EXPECT_EQ(ForgetDeletedInjectPorts(3, d, {}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::map<uint32_t, uint8_t>{{2, kN}}));
+}
+
 TEST(L7InjectTest, EveryZonePortWithItsMode) {
   std::vector<XdpPortReport> ports(4);
   ports[0].ifindex = 2;

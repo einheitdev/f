@@ -32,6 +32,7 @@
 #include "f/drop_events.h"
 #include "f/flow_events.h"
 #include "f/l7_guard.h"
+#include "f/l7_local.h"
 #include "f/l7_status.h"
 #include "f/l7_tables.h"
 #include "f/l7_term.h"
@@ -226,8 +227,13 @@ class L7Host {
 
   /// The link guard's interface watch, for poll(2); -1 when none.
   [[nodiscard]] auto GuardLinkFd() const -> int { return links_.Fd(); }
-  /// Interfaces that appeared or went: the guard follows them.
-  void OnGuardLinks();
+  /// Interfaces that appeared or went: the guard follows them, and a
+  /// deleted one leaves `fwl_l7_inject` (`inject_fd`, -1: none;
+  /// `ForgetDeletedInjectPorts`).
+  void OnGuardLinks(int inject_fd);
+  /// What `OnGuardLinks` does with what it read (tests).
+  void OnGuardLinkEvents(const LinkDrain& drain, int inject_fd,
+                         const InjectPortOps& ops);
   /// The link guard's attacher factory (tests).
   void SetGuardAttacherFactory(GuardAttacherFactory factory) {
     guard_factory_ = std::move(factory);

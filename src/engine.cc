@@ -2227,9 +2227,10 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
       zmq::poll(items, 5, wait);
       e.l7.FlushTables(MonoNowNs());
-      // A new interface gets the link guard before anything else.
+      // A new interface gets the link guard before anything else, and a
+      // deleted one leaves the zone ports' map.
       if (e.l7.GuardLinkFd() >= 0 && (items[4].revents & ZMQ_POLLIN)) {
-        e.l7.OnGuardLinks();
+        e.l7.OnGuardLinks(e.zone_bundle.l7_inject_fd);
       }
       LinkDrain drain;
       if (e.links.Fd() >= 0 && (items[1].revents & ZMQ_POLLIN)) {

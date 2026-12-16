@@ -625,16 +625,29 @@ auto L7Host::LoadGuard(const ZoneBundleHandles& bundle,
   return guard_.Active();
 }
 
-void L7Host::OnGuardLinks() {
-  auto drain = links_.Drain();
+void L7Host::OnGuardLinks(int inject_fd) {
+  OnGuardLinkEvents(links_.Drain(), inject_fd, KernelInjectPortOps());
+}
+
+void L7Host::OnGuardLinkEvents(const LinkDrain& drain, int inject_fd,
+                               const InjectPortOps& ops) {
   for (const auto& ev : drain.events) {
     guard_.OnLink(ev.ifindex, ev.deleted);
   }
+  std::vector<int> present;
   if (drain.overflowed) {
     // Events were lost: every interface there is now, again.
-    for (int ifindex : guard_.Interfaces()) {
+    present = guard_.Interfaces();
+    for (int ifindex : present) {
       guard_.OnLink(ifindex, false);
     }
+  }
+  // A deleted port's entry goes with it: its ifindex may be a new
+  // link's next.
+  if (const auto err = ForgetDeletedInjectPorts(inject_fd, drain, present,
+                                                ops);
+      !err.empty()) {
+    spdlog::warn("Layer 7: the zone ports' XDP modes: {}", err);
   }
 }
 

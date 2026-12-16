@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "f/l7_abi.h"
+#include "f/link_watch.h"
 
 namespace f {
 
@@ -130,6 +131,20 @@ auto SyncInjectPorts(int fd, const std::map<uint32_t, uint8_t>& want,
 /// "" on success, or the first removal that failed.
 auto ForgetInjectPorts(int fd, const std::vector<int>& ifindexes,
                        const InjectPortOps& ops) -> std::string;
+
+/// Take out of the map `fd` (-1: none) the ports the link watch saw
+/// deleted (`drain`'s RTM_DELLINK events), and where it lost events
+/// (`drain.overflowed`) every port not among `present`, the interfaces
+/// there are now (empty: not known, nothing more is taken out). A link
+/// deleted under fwd takes its XDP with it but not its entry, and the
+/// kernel gives its ifindex to a later link, which the guard would then
+/// turn f-l7's frames into, sealed or not, with no park behind it. A
+/// port taken out early only sends its flows by the raw socket until
+/// the next load writes it again. "" on success, or the first removal
+/// that failed.
+auto ForgetDeletedInjectPorts(int fd, const LinkDrain& drain,
+                              const std::vector<int>& present,
+                              const InjectPortOps& ops) -> std::string;
 
 /// The seal (`f::l7::kSealMap`): 16 random bytes in one slot, which
 /// the link guard appends to a frame it turns into a generic-XDP

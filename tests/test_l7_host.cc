@@ -228,6 +228,28 @@ class AllAttach : public GuardAttacher {
   }
 };
 
+TEST(L7HostTest, ALinkDeletedUnderFwdLeavesTheZonePorts) {
+  std::map<uint32_t, uint8_t> ports = {{2, l7::kInjectNative},
+                                       {4, l7::kInjectGeneric}};
+  InjectPortOps ops{
+      .read_map = [&ports](int) { return ports; },
+      .put = [](int, uint32_t, uint8_t) { return 0; },
+      .erase =
+          [&ports](int, uint32_t idx) {
+            ports.erase(idx);
+            return 0;
+          }};
+  L7Host host;
+  LinkDrain d;
+  d.events = {LinkEvent{4, "lan1", true}, LinkEvent{6, "lan2", false}};
+  host.OnGuardLinkEvents(d, 3, ops);
+  EXPECT_EQ(ports, (std::map<uint32_t, uint8_t>{{2, l7::kInjectNative}}));
+  // A bundle without the map: nothing to take out.
+  d.events = {LinkEvent{2, "lan0", true}};
+  host.OnGuardLinkEvents(d, -1, ops);
+  EXPECT_EQ(ports.size(), 1U);
+}
+
 // Root only: the raw sockets need CAP_NET_RAW.
 TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   const auto dir = std::filesystem::temp_directory_path() /

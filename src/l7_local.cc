@@ -272,6 +272,25 @@ auto ForgetInjectPorts(int fd, const std::vector<int>& ifindexes,
   return error;
 }
 
+auto ForgetDeletedInjectPorts(int fd, const LinkDrain& drain,
+                              const std::vector<int>& present,
+                              const InjectPortOps& ops) -> std::string {
+  if (fd < 0) return "";
+  std::vector<int> gone;
+  for (const auto& ev : drain.events) {
+    if (ev.deleted) gone.push_back(ev.ifindex);
+  }
+  if (drain.overflowed && !present.empty()) {
+    const std::set<int> there(present.begin(), present.end());
+    for (const auto& [idx, mode] : ops.read_map(fd)) {
+      if (!there.contains(static_cast<int>(idx))) {
+        gone.push_back(static_cast<int>(idx));
+      }
+    }
+  }
+  return ForgetInjectPorts(fd, gone, ops);
+}
+
 auto KernelInjectSealOps() -> InjectSealOps {
   return {.read = ReadSeal, .write = WriteSeal, .random = RandomSeal};
 }
