@@ -111,12 +111,12 @@ class TestAnInterpreterWithTheDefect:
     # The NAT's anchor is never `unreplied`.
     monkeypatch.setattr(
       interpreter.ConntrackTable, "anchor",
-      lambda self, packet: self.create(packet))
+      lambda self, packet, **kw: self.create(packet))
     assert _statuses(_ANCHOR_CASE)["interpreter"] == "fail"
 
   def test_an_anchor_that_is_only_made(self, monkeypatch):
     # What it was before: made `tracked` and never marked again.
-    def anchor(self, packet):
+    def anchor(self, packet, **kw):
       self.create(packet, marks=False)
     monkeypatch.setattr(interpreter.ConntrackTable, "anchor", anchor)
     assert _statuses(_ANCHOR_CASE)["interpreter"] == "fail"
@@ -177,7 +177,7 @@ class TestADatapathWithTheDefect:
   def test_an_anchor_that_is_only_made(self, monkeypatch):
     _plant_c(
       monkeypatch,
-      "_ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);",
+      "_ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);",
       ";")
     assert _statuses(_ANCHOR_CASE)["bpf"] == "fail"
 

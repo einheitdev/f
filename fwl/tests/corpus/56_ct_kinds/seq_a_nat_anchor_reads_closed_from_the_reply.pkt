@@ -1,0 +1,79 @@
+name: "a masqueraded flow's anchor: the reply's FIN and RST, and a SYN after its close"
+# A block that reads no conntrack makes no probe of the reply, so the
+# de-NAT marks the other end's FIN and a RST on the anchor before it
+# translates the reply back (`fwl_nat_mark_reply`). Without that a
+# connection closed from both ends read half closed, and its mapping
+# and port were held for `tcp_closing` (5 minutes) instead of
+# `tcp_closed`. A SYN alone on an anchor that reads closed is a new
+# connection on the tuple, and the anchor starts again, `opening`.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+sequence:
+  - name: "the SYN: the anchor is opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, opening] }
+  - name: "the server's SYN-ACK marks nothing"
+    builder: tcp(src_ip="8.8.8.8", dst_ip="198.51.100.9", src_port=443, dst_port=50000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.255.0.1"
+        dst_port: 50000
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, opening] }
+  - name: "the opener's ACK: established"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked] }
+  - name: "the server's FIN is marked as the reply is translated back"
+    builder: tcp(src_ip="8.8.8.8", dst_ip="198.51.100.9", src_port=443, dst_port=50000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.255.0.1"
+        dst_port: 50000
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, fin_reverse] }
+  - name: "the opener's FIN: closed"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, fin_forward, fin_reverse] }
+  - name: "a SYN on the closed anchor: a new connection, opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, opening] }
+  - name: "a second flow"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50001, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50001, dst_port: 443, state: [tracked, opening] }
+  - name: "the server's RST: reset"
+    builder: tcp(src_ip="8.8.8.8", dst_ip="198.51.100.9", src_port=443, dst_port=50001, rst=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.255.0.1"
+        dst_port: 50001
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50001, dst_port: 443, state: [tracked, reset, opening] }
+  - name: "a SYN with ACK on the reset anchor is no new connection, and changes nothing but opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50001, dst_port=443, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50001, dst_port: 443, state: [tracked, reset, opening] }

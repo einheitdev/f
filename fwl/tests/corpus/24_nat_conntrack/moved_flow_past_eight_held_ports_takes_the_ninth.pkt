@@ -1,0 +1,48 @@
+name: "a flow whose own port and first eight probes are held takes the ninth"
+# The claim probed 8 ports, every flow by one stride, and refused a flow
+# that found all 8 held (and every retransmission of its SYN the same
+# way). It walks up to 64 now, by a stride of the flow's own: from
+# 63820 by 6,469 (in the range's 16,384), so 53905, 60374, 50459, 56928, 63397, 53482, 59951,
+# then 50036.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow if pkt.proto == tcp and pkt.tcp.syn
+  allow if conntrack(pkt).state == established
+  default drop
+state:
+  nat:
+    masq_ip: "203.0.113.5"
+    mappings:
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 40000, new_ip: "10.0.0.99", new_port: 40000, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 63820, new_ip: "10.0.0.99", new_port: 30000, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 53905, new_ip: "10.0.0.99", new_port: 30001, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 60374, new_ip: "10.0.0.99", new_port: 30002, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 50459, new_ip: "10.0.0.99", new_port: 30003, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 56928, new_ip: "10.0.0.99", new_port: 30004, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 63397, new_ip: "10.0.0.99", new_port: 30005, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 53482, new_ip: "10.0.0.99", new_port: 30006, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 59951, new_ip: "10.0.0.99", new_port: 30007, nat_type: dnat }
+sequence:
+  - name: host B's SYN takes the ninth port of its walk
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        dst_ip: "8.8.8.8"
+        src_port: 50036
+  - name: its next segment finds it there
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 50036
+  - name: the server's reply on it reaches host B
+    builder: tcp(src_ip="8.8.8.8", dst_ip="203.0.113.5", src_port=443, dst_port=50036, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.0.0.8"
+        dst_port: 40000

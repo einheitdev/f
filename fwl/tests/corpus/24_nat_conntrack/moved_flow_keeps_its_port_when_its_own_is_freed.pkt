@@ -1,0 +1,52 @@
+name: "a moved flow keeps the port it was moved to when its own is freed"
+# Host B was moved to 63820 because host A held 40000 toward the same
+# server. A's connection ended and the collector freed its mapping, so
+# 40000 reads free again. B's later packets must stay on 63820: the
+# server knows no connection of B's on 40000, and a segment from there
+# is reset. The claim looks for the flow's own mapping on every port of
+# its walk before it takes a free one (`fwl_nat_walk`); taking the first
+# free port at every packet moved B back to 40000.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow if pkt.proto == tcp and pkt.tcp.syn
+  allow if conntrack(pkt).state == established
+  default drop
+state:
+  nat:
+    masq_ip: "203.0.113.5"
+    mappings:
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 63820, new_ip: "10.0.0.8", new_port: 40000, nat_type: dnat }
+  conntrack:
+    - { proto: tcp, src_ip: "10.0.0.8", dst_ip: "8.8.8.8", src_port: 40000, dst_port: 443 }
+    - { proto: tcp, src_ip: "203.0.113.5", dst_ip: "8.8.8.8", src_port: 63820, dst_port: 443 }
+sequence:
+  - name: host B's next segment, its own port free again, stays on the port it was moved to
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        dst_ip: "8.8.8.8"
+        src_port: 63820
+  - name: and the one after it
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 63820
+  - name: the server's reply on that port reaches host B
+    builder: tcp(src_ip="8.8.8.8", dst_ip="203.0.113.5", src_port=443, dst_port=63820, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.0.0.8"
+        dst_port: 40000
+  - name: host A's new connection on 40000 takes 40000, which B never claimed
+    builder: tcp(src_ip="10.0.0.7", dst_ip="8.8.8.8", src_port=40000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 40000

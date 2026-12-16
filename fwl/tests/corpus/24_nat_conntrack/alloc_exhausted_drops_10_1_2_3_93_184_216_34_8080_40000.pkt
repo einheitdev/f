@@ -11,13 +11,69 @@ state:
     mappings:
       - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 40000, new_ip: "10.0.0.97", new_port: 40000, nat_type: dnat }
       - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 50700, new_ip: "10.0.0.97", new_port: 30000, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 65469, new_ip: "10.0.0.97", new_port: 30001, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63854, new_ip: "10.0.0.97", new_port: 30002, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 62239, new_ip: "10.0.0.97", new_port: 30003, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 60624, new_ip: "10.0.0.97", new_port: 30004, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59009, new_ip: "10.0.0.97", new_port: 30005, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 57394, new_ip: "10.0.0.97", new_port: 30006, nat_type: dnat }
-      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55779, new_ip: "10.0.0.97", new_port: 30007, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 58227, new_ip: "10.0.0.97", new_port: 30001, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 49370, new_ip: "10.0.0.97", new_port: 30002, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 56897, new_ip: "10.0.0.97", new_port: 30003, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 64424, new_ip: "10.0.0.97", new_port: 30004, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55567, new_ip: "10.0.0.97", new_port: 30005, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63094, new_ip: "10.0.0.97", new_port: 30006, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 54237, new_ip: "10.0.0.97", new_port: 30007, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 61764, new_ip: "10.0.0.97", new_port: 30008, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 52907, new_ip: "10.0.0.97", new_port: 30009, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 60434, new_ip: "10.0.0.97", new_port: 30010, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 51577, new_ip: "10.0.0.97", new_port: 30011, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59104, new_ip: "10.0.0.97", new_port: 30012, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 50247, new_ip: "10.0.0.97", new_port: 30013, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 57774, new_ip: "10.0.0.97", new_port: 30014, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 65301, new_ip: "10.0.0.97", new_port: 30015, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 56444, new_ip: "10.0.0.97", new_port: 30016, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63971, new_ip: "10.0.0.97", new_port: 30017, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55114, new_ip: "10.0.0.97", new_port: 30018, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 62641, new_ip: "10.0.0.97", new_port: 30019, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 53784, new_ip: "10.0.0.97", new_port: 30020, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 61311, new_ip: "10.0.0.97", new_port: 30021, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 52454, new_ip: "10.0.0.97", new_port: 30022, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59981, new_ip: "10.0.0.97", new_port: 30023, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 51124, new_ip: "10.0.0.97", new_port: 30024, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 58651, new_ip: "10.0.0.97", new_port: 30025, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 49794, new_ip: "10.0.0.97", new_port: 30026, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 57321, new_ip: "10.0.0.97", new_port: 30027, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 64848, new_ip: "10.0.0.97", new_port: 30028, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55991, new_ip: "10.0.0.97", new_port: 30029, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63518, new_ip: "10.0.0.97", new_port: 30030, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 54661, new_ip: "10.0.0.97", new_port: 30031, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 62188, new_ip: "10.0.0.97", new_port: 30032, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 53331, new_ip: "10.0.0.97", new_port: 30033, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 60858, new_ip: "10.0.0.97", new_port: 30034, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 52001, new_ip: "10.0.0.97", new_port: 30035, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59528, new_ip: "10.0.0.97", new_port: 30036, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 50671, new_ip: "10.0.0.97", new_port: 30037, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 58198, new_ip: "10.0.0.97", new_port: 30038, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 49341, new_ip: "10.0.0.97", new_port: 30039, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 56868, new_ip: "10.0.0.97", new_port: 30040, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 64395, new_ip: "10.0.0.97", new_port: 30041, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55538, new_ip: "10.0.0.97", new_port: 30042, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63065, new_ip: "10.0.0.97", new_port: 30043, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 54208, new_ip: "10.0.0.97", new_port: 30044, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 61735, new_ip: "10.0.0.97", new_port: 30045, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 52878, new_ip: "10.0.0.97", new_port: 30046, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 60405, new_ip: "10.0.0.97", new_port: 30047, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 51548, new_ip: "10.0.0.97", new_port: 30048, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59075, new_ip: "10.0.0.97", new_port: 30049, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 50218, new_ip: "10.0.0.97", new_port: 30050, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 57745, new_ip: "10.0.0.97", new_port: 30051, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 65272, new_ip: "10.0.0.97", new_port: 30052, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 56415, new_ip: "10.0.0.97", new_port: 30053, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 63942, new_ip: "10.0.0.97", new_port: 30054, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 55085, new_ip: "10.0.0.97", new_port: 30055, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 62612, new_ip: "10.0.0.97", new_port: 30056, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 53755, new_ip: "10.0.0.97", new_port: 30057, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 61282, new_ip: "10.0.0.97", new_port: 30058, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 52425, new_ip: "10.0.0.97", new_port: 30059, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 59952, new_ip: "10.0.0.97", new_port: 30060, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 51095, new_ip: "10.0.0.97", new_port: 30061, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 58622, new_ip: "10.0.0.97", new_port: 30062, nat_type: dnat }
+      - { proto: tcp, src_ip: "93.184.216.34", dst_ip: "198.51.100.9", src_port: 8080, dst_port: 49765, new_ip: "10.0.0.97", new_port: 30063, nat_type: dnat }
 test_packet:
   builder: tcp(src_ip="10.1.2.3", dst_ip="93.184.216.34", src_port=40000, dst_port=8080, syn=true)
 expected:

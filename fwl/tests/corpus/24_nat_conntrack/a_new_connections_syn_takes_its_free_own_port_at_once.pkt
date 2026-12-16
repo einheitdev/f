@@ -1,0 +1,40 @@
+name: "a new connection's SYN takes its own port when it is free, with no walk"
+# A TCP SYN without ACK is a new connection: when its own port is free
+# it takes it, and the NAT's ports are not walked for a mapping of the
+# flow (64 lookups on every new connection). Here host B's earlier
+# connection on the same tuple was moved to 63820 and its mapping is
+# still held; B's new connection opens on 40000, and its next segment
+# finds that mapping first. A segment without SYN is walked
+# (moved_flow_keeps_its_port_when_its_own_is_freed).
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow
+state:
+  nat:
+    masq_ip: "203.0.113.5"
+    mappings:
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 63820, new_ip: "10.0.0.8", new_port: 40000, nat_type: dnat }
+      - { proto: tcp, src_ip: "8.8.8.8", dst_ip: "203.0.113.5", src_port: 443, dst_port: 51228, new_ip: "10.0.0.9", new_port: 40001, nat_type: dnat }
+sequence:
+  - name: host B's SYN takes 40000
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 40000
+  - name: and its next segment stays there
+    builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 40000
+  - name: a SYN with ACK is no new connection's, and is walked to host C's moved mapping
+    builder: tcp(src_ip="10.0.0.9", dst_ip="8.8.8.8", src_port=40001, dst_port=443, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 51228

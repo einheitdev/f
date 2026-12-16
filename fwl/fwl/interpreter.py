@@ -447,7 +447,7 @@ _UNTRACKED = None
 # a reallocated port appears on the wire, and both oracles assert it.
 _NAT_PORT_BASE = 49152
 _NAT_PORT_MASK = 0x3FFF
-_NAT_ALLOC_TRIES = 8
+_NAT_ALLOC_TRIES = 64
 _U32 = 0xFFFFFFFF
 
 
@@ -463,6 +463,17 @@ def _nat_hash(a: int, b: int, p: int, q: int) -> int:
   for word in (a & _U32, b & _U32, p & 0xFFFF, q & 0xFFFF):
     h = ((h ^ word) * 16777619) & _U32
   return h ^ (h >> 15)
+
+
+def nat_candidates(h: int) -> list[int]:
+  """The NAT-owned ports a source NAT whose own port is held walks, in
+  order, for a flow whose hash is `h` (`fwl_nat_walk`): from the hash's
+  low bits, by a stride of the flow's own, odd, from its high half, so
+  every port of the range is reachable and two flows seldom walk the
+  same ones (FWL_V04_SPEC.md § NAT, "Port allocation")."""
+  step = (h >> 16) | 1
+  return [_NAT_PORT_BASE + ((h + i * step) & _NAT_PORT_MASK)
+          for i in range(_NAT_ALLOC_TRIES)]
 
 
 def _ct_key(packet: dict[str, Any], v6: bool = False) -> tuple | None:
@@ -743,9 +754,9 @@ class ConntrackTable:
     FIN, a RST. A NAT anchor is never `unreplied`: no reply is seen
     where it is written. `segment` False: a later fragment, which
     carries no TCP header and so leaves no mark. `reopen` (the
-    masquerade's, `fwl_masq_seen`): a SYN without ACK on an entry that
-    reads closed starts it again, `opening`, as a new connection on the
-    tuple.
+    masquerade's `fwl_masq_seen`, the XDP NAT's `fwl_ct_anchor_seen`):
+    a SYN without ACK on an entry that reads closed starts it again,
+    `opening`, as a new connection on the tuple.
     """
     key = _ct_key(packet, v6)
     if key is None:
@@ -772,7 +783,8 @@ class ConntrackTable:
       self._fwd[key] |= CT_RESET
 
   def anchor_reply(self, packet: dict[str, Any], v6: bool = False) -> None:
-    """A masquerade's reply (`fwl_masq_in`, `fwl_masq6_in`), as it
+    """A translated flow's reply (the masquerade's `fwl_masq_in`,
+    `fwl_masq6_in`, the XDP NAT's `fwl_nat_mark_reply`), as it
     arrived, before it is translated back: its FIN (the other end's)
     and a RST are marked on the flow's anchor, the reply's tuple turned
     round. Nothing is made, and nothing else is marked."""
@@ -866,7 +878,7 @@ class NatState:
 
   def _claim(
     self, key: tuple, value: tuple, may_realloc: bool,
-    came_as: tuple | None = None,
+    came_as: tuple | None = None, syn: bool = False,
   ) -> int | None:
     """Claim `key` for `value`, or return None when refused.
 
@@ -882,6 +894,9 @@ class NatState:
     appears on the wire, so a different-but-valid choice here would read
     as a divergence.
 
+    `syn`: a TCP SYN without ACK, a new connection, which takes its
+    own port when it is free with no walk (`fwl_nat_claim`).
+
     `came_as` is the reverse of the tuple the packet has as it is
     translated. A mapping this claim installs is chained when one is
     held under it: another translation rewrote the packet first
@@ -890,31 +905,36 @@ class NatState:
     """
     proto, k_src, k_dst, k_sport, want = key
     held = self._reply.get(key)
-    if held is None:
+    if held == value:
+      # The same flow, already mapped.
+      return want
+    if not may_realloc or (syn and held is None):
+      if held is not None:
+        return None
       self._reply[key] = value
       self._mark_chain(key, came_as)
       return want
-    if held == value:
-      return want  # the same flow, already mapped
-    if not may_realloc:
-      return None
-    h = _nat_hash(value[1], k_src, value[2] or 0, k_sport)
-    for i in range(_NAT_ALLOC_TRIES):
-      cand = _NAT_PORT_BASE + (
-        (h + i * 2654435761) % 0x100000000 & _NAT_PORT_MASK
-      )
+    # `fwl_nat_walk`: the flow's own mapping is looked for on every
+    # port of the walk before a port is claimed, its own if free, else
+    # the first free one. A moved flow whose own port is freed keeps
+    # the port it was moved to; taking the first free port at every
+    # packet moved it back mid-connection, and the server reset it.
+    free = want if held is None else None
+    for cand in nat_candidates(
+        _nat_hash(value[1], k_src, value[2] or 0, k_sport)):
       cand_key = (proto, k_src, k_dst, k_sport, cand)
       cand_held = self._reply.get(cand_key)
       if cand_held is None:
-        self._reply[cand_key] = value
-        self._mark_chain(cand_key, came_as)
+        if free is None:
+          free = cand
+      elif cand_held == value:
         return cand
-      # Our own earlier reallocation: a later packet of a moved flow
-      # must land back on the port it was given, or one collision costs
-      # a port per packet and the flow dies after the probe budget.
-      if cand_held == value:
-        return cand
-    return None
+    if free is None:
+      return None
+    free_key = (proto, k_src, k_dst, k_sport, free)
+    self._reply[free_key] = value
+    self._mark_chain(free_key, came_as)
+    return free
 
   def _mark_chain(self, key: tuple, came_as: tuple | None) -> None:
     """Mark the mapping just installed under `key` chained when the
@@ -923,7 +943,7 @@ class NatState:
       self.chained.add(key)
 
   def install_egress_reply(
-    self, packet: dict[str, Any], new_saddr: int
+    self, packet: dict[str, Any], new_saddr: int, syn: bool = False
   ) -> int | None:
     """Record how to de-NAT the reply to an egress SNAT/masquerade.
 
@@ -959,6 +979,7 @@ class NatState:
       ("dnat", old_saddr, sport),
       may_realloc,
       came_as=(proto, daddr, old_saddr, dport, sport),
+      syn=syn,
     )
 
   def install_ingress_reply(
@@ -1537,9 +1558,9 @@ def _evaluate_policy(
   # runs, so the oracle does too.
   ctx.work = _nat_work_init(packet)
   # The TCP flags, which no rewrite touches and the NAT's anchor is
-  # marked by (`ConntrackTable.anchor`).
+  # marked by (`ConntrackTable.anchor`; ACK for its reopen).
   ctx.tcp_flags = {k: bool(packet.get(k, False))
-                   for k in ("syn", "fin", "rst")}
+                   for k in ("syn", "ack", "fin", "rst")}
   # Layer 7, before the de-NAT: a segment the park holds remembers its
   # wire tuple (the packet itself, here); every other one meets the
   # server-facing check on its reverse key.
@@ -1726,7 +1747,7 @@ def _evaluate_policy(
       # unless no reply mapping could be claimed, which is terminal.
       _before_src = (ctx.work.get("src_ip"), ctx.work.get("dst_ip"))
       if not _apply_nat(rule.action, rule.nat_addr, rule.nat_port,
-                        ctx.work, ctx.nat):
+                        ctx.work, ctx.nat, _new_syn(ctx)):
         return EvalResult(
           action=XdpAction.DROP,
           counter_changes=counters,
@@ -1830,7 +1851,7 @@ def _exec_stmts(
           _before_src = (ctx.work.get("src_ip"),
                          ctx.work.get("dst_ip"))
           if not _apply_nat(stmt.action, stmt.nat_addr, stmt.nat_port,
-                            ctx.work, ctx.nat):
+                            ctx.work, ctx.nat, _new_syn(ctx)):
             return XdpAction.DROP
           ctx.nat_fired = True
           _track_source_nat(stmt.action, ctx, _before_src)
@@ -3506,6 +3527,11 @@ def _apply_ingress_denat(packet: dict[str, Any], ctx: "_Ctx") -> None:
     if hit is None:
       return
     kind, new_addr, new_port = hit
+    # `fwl_nat_mark_reply`: the reply's FIN and RST on the flow's
+    # anchor, before it is translated back, whatever the mapping's kind.
+    if (kind in ("dnat", "snat") and ctx.ct is not None
+        and not _later_fragment(view)):
+      ctx.ct.anchor_reply(view)
     if kind == "dnat":
       ctx.work["dst_ip"] = _int_to_ipv4(new_addr)
       if new_port is not None:
@@ -3646,12 +3672,21 @@ def _track_source_nat(action: ast.Action, ctx: "_Ctx",
   # such case (SNAT to self, DNAT of a frame with no L4 ports).
   if (ctx.work.get("src_ip"), ctx.work.get("dst_ip")) == before_src:
     return
-  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags})
+  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags}, reopen=True)
+
+
+def _new_syn(ctx: "_Ctx") -> bool:
+  """Whether the packet is a TCP SYN without ACK: a new connection,
+  which takes its own port when it is free with no walk
+  (`fwl_nat_claim`'s `syn`)."""
+  flags = getattr(ctx, "tcp_flags", None) or {}
+  return (ctx.work.get("proto") == "tcp" and flags.get("syn", False)
+          and not flags.get("ack", False))
 
 
 def _apply_nat(action: ast.Action, nat_addr: int | None,
                nat_port: int | None, work: dict[str, Any],
-               nat: "NatState | None") -> bool:
+               nat: "NatState | None", syn: bool = False) -> bool:
   """Apply one NAT rewrite action to the working packet dict `work`.
 
   The translated source port is the original whenever the reply mapping
@@ -3675,7 +3710,7 @@ def _apply_nat(action: ast.Action, nat_addr: int | None,
     if _snat_is_noop(work, nat_addr):
       return True
     if nat is not None:
-      got = nat.install_egress_reply(work, nat_addr)
+      got = nat.install_egress_reply(work, nat_addr, syn)
       if got is None:
         return False
       if work.get("src_port") is not None:
@@ -3686,7 +3721,7 @@ def _apply_nat(action: ast.Action, nat_addr: int | None,
     if masq is not None:
       if _snat_is_noop(work, masq):
         return True
-      got = nat.install_egress_reply(work, masq)
+      got = nat.install_egress_reply(work, masq, syn)
       if got is None:
         return False
       if work.get("src_port") is not None:

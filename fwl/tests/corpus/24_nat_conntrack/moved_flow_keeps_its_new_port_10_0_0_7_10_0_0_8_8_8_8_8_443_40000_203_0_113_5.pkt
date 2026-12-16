@@ -23,7 +23,7 @@ sequence:
       output_packet:
         src_ip: "203.0.113.5"
         src_port: 63820
-  - name: host B's SECOND packet finds its own moved mapping and reuses that port — it must NOT walk to 62205, or one collision costs a port per packet and the flow dies after the probe budget
+  - name: host B's SECOND packet finds its own moved mapping and reuses that port — it must NOT walk on to another, or one collision costs a port per packet and the flow dies after the probe budget
     builder: tcp(src_ip="10.0.0.8", dst_ip="8.8.8.8", src_port=40000, dst_port=443, ack=true)
     expected:
       bpf_action: allow

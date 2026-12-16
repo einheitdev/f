@@ -8127,6 +8127,12 @@ static __always_inline int fwl_ct_icmp_related(
 # Slot numbering is fixed HERE, by this header, not by the policy: slot
 # i means the same thing under every compilation, which is what lets
 # `fctl status` name them.
+#
+# NAT_ALLOC_TRIES is how many of the NAT-owned ports a source NAT whose
+# own port is held probes at most (FWL_NAT_ALLOC_TRIES); the
+# interpreter's `_NAT_ALLOC_TRIES` must equal it.
+NAT_ALLOC_TRIES = 64
+
 _NAT_DECL = """\
 #define FWL_NAT_SNAT 1
 #define FWL_NAT_DNAT 2
@@ -8143,10 +8149,11 @@ _NAT_DECL = """\
 // only when the port the guest chose is already spoken for by a
 // DIFFERENT flow toward the same peer; the preference is still to
 // preserve. RFC 6335 dynamic range, 16384 ports, masked rather than
-// divided so the selection is a single AND.
+// divided so the selection is a single AND. FWL_NAT_ALLOC_TRIES of
+// them are probed (`fwl_nat_walk`).
 #define FWL_NAT_PORT_BASE   49152u
 #define FWL_NAT_PORT_MASK   0x3fffu
-#define FWL_NAT_ALLOC_TRIES 8
+#define FWL_NAT_ALLOC_TRIES """ + str(NAT_ALLOC_TRIES) + """
 
 struct fwl_nat_key {
   __u32 src_addr;
@@ -8368,15 +8375,104 @@ static __always_inline __u32 fwl_nat_hash(
   return h;
 }
 
+// How a walk of the NAT-owned ports ended (`fwl_nat_walk`), in bits 16
+// and up of what it returns, the port in the low 16.
+#define FWL_NAT_WALK_INSTALLED 0
+#define FWL_NAT_WALK_OWN       1
+#define FWL_NAT_WALK_REFUSED   2
+#define FWL_NAT_WALK_FULL      3
+
+// Whether the mapping `a` is the one `b` would install: the same flow.
+static __always_inline int fwl_nat_same(const struct fwl_nat_value *a,
+                                        const struct fwl_nat_value *b) {
+  return a->new_addr == b->new_addr && a->new_port == b->new_port &&
+         a->nat_type == b->nat_type;
+}
+
+// A source NAT's claim when its own port (`rk->dst_port`) is not the
+// flow's: free (`want_free`), or held by another flow. The flow's
+// mapping `rk` -> `rv` is looked for on FWL_NAT_ALLOC_TRIES of the
+// NAT-owned ports, from the flow's hash by a stride of its own, odd
+// and so a full cycle of the range (double hashing); only then is a
+// port claimed, its own if free, else the first free one of the walk.
+// Returns how it ended (FWL_NAT_WALK_*) << 16 | the port, and leaves
+// `rk->dst_port` on the last port tried.
+//
+// Looking first is what keeps a moved flow on its port. A flow whose
+// own port another client held was moved to one of the walk's; once
+// that client's mapping was freed, its own port read free again, and a
+// claim that took the first free port moved it back in the middle of
+// its connection, where the server, which knows no connection on that
+// port, reset it. One stride for every flow, as this had, walked one
+// cycle of the range that every flow shared: the held ports gathered in
+// runs (linear probing), and with 8 tries a claim was refused, a few in
+// a hundred, once about half the range was held toward one server.
+//
+// Global (the verifier walks it once): inlined, the walk would be
+// walked on every path into a translation. The pointers are the
+// caller's stack, never null; the check is for the verifier, which
+// takes a global function's pointers as maybe null.
+__attribute__((noinline)) int fwl_nat_walk(struct fwl_nat_key *rk,
+                                           struct fwl_nat_value *rv,
+                                           __u32 want_free) {
+  if (!rk || !rv) return FWL_NAT_WALK_REFUSED << 16;
+  __u16 free = rk->dst_port;
+  int have = want_free != 0;
+  __u32 h = fwl_nat_hash(rv->new_addr, rk->src_addr, rv->new_port,
+                         rk->src_port);
+  __u32 step = (h >> 16) | 1;
+  for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {
+    __u16 cand = (__u16)(FWL_NAT_PORT_BASE
+                         + ((h + (__u32)i * step) & FWL_NAT_PORT_MASK));
+    rk->dst_port = cand;
+    struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
+    if (!cx) {
+      if (!have) {
+        have = 1;
+        free = cand;
+      }
+      continue;
+    }
+    // Our own earlier claim: a later packet of a moved flow.
+    if (fwl_nat_same(cx, rv)) {
+      cx->last_seen_ns = rv->last_seen_ns;
+      return (FWL_NAT_WALK_OWN << 16) | cand;
+    }
+  }
+  if (!have) return FWL_NAT_WALK_REFUSED << 16;
+  rk->dst_port = free;
+  long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
+  if (rc == 0) return (FWL_NAT_WALK_INSTALLED << 16) | free;
+  if (rc == -7) return FWL_NAT_WALK_FULL << 16;
+  // Another CPU claimed it between the lookup and the insert: this
+  // flow's other packet, or another flow, which the client's next
+  // packet walks past.
+  struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
+  if (cx && fwl_nat_same(cx, rv)) return (FWL_NAT_WALK_OWN << 16) | free;
+  return FWL_NAT_WALK_REFUSED << 16;
+}
+
 // Claim a reply mapping for one translated flow.
 //
 // `rk` carries the mapping key with the PREFERRED translated port
 // already in `dst_port`; `rv` the value a reply must be rewritten to.
 // On success the port actually claimed is written to `*got` (host
-// order) and 1 is returned when this packet installed the mapping, 0
-// when the flow's own was already there; on refusal nothing is
-// installed and -1 is returned so the caller can drop the packet
-// instead of translating it into someone else's mapping.
+// order), and left in `rk->dst_port`, and 1 is returned when this
+// packet installed the mapping, 0 when the flow's own was already
+// there; on refusal nothing is installed, `rk->dst_port` is the
+// preferred port again, and -1 is returned so the caller can drop the
+// packet instead of translating it into someone else's mapping.
+//
+// A flow's own mapping on its preferred port is one lookup, as every
+// later packet of a flow that kept its port finds it. Anything else of
+// a source NAT is `fwl_nat_walk`'s, but a TCP SYN without ACK (`syn`)
+// whose own port is free: a new connection, which takes its own port
+// with no walk. The walk, 64 lookups, made every new connection's SYN
+// cost three times what it did (0.5 to 1.7 us, BPF_PROG_TEST_RUN);
+// the only flow it can find there is one moved off this port whose
+// SYN is sent again after the port was freed, and that one then opens
+// on its own port, which the server answers as the new connection it
+// is (its later segments find that mapping first).
 //
 // v0.4 installed with BPF_ANY and ignored the result, which made a
 // collision an OVERWRITE: two guests picking the same ephemeral port
@@ -8387,71 +8483,56 @@ static __always_inline __u32 fwl_nat_hash(
 // the key or tells us somebody else holds it.
 static __always_inline int fwl_nat_claim(
     struct fwl_nat_key *rk, struct fwl_nat_value *rv,
-    int may_realloc, __u16 *got) {
+    int may_realloc, int syn, __u16 *got) {
   __u16 want = rk->dst_port;
-  long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
-  if (rc == 0) {
-    *got = want;
-    fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
-    return 1;
-  }
-  if (rc == -7) {  // -E2BIG: the table is at max_entries
-    fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
-    fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-    return -1;
-  }
-  // Somebody holds the key. If it is this same flow, the mapping is
-  // already right — refresh its lifetime stamp and keep the port.
   struct fwl_nat_value *ex = bpf_map_lookup_elem(&fwl_nat, rk);
-  if (ex && ex->new_addr == rv->new_addr
-      && ex->new_port == rv->new_port
-      && ex->nat_type == rv->nat_type) {
+  if (ex && fwl_nat_same(ex, rv)) {
     ex->last_seen_ns = rv->last_seen_ns;
     *got = want;
     return 0;
   }
-  // A different flow owns it. `dnat to <ip>:<port>` names its port, so
-  // moving it would translate to an endpoint the operator never wrote;
-  // a source port is ours to choose, so try the NAT-owned range.
-  if (may_realloc) {
-    __u32 h = fwl_nat_hash(rv->new_addr, rk->src_addr,
-                           rv->new_port, rk->src_port);
-    #pragma unroll
-    for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {
-      __u16 cand = (__u16)(FWL_NAT_PORT_BASE
-                           + ((h + (__u32)i * 2654435761u)
-                              & FWL_NAT_PORT_MASK));
-      rk->dst_port = cand;
-      rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
-      if (rc == 0) {
-        *got = cand;
-        fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
-        fwl_nat_stat(FWL_NAT_STAT_REALLOC);
-        return 1;
-      }
-      if (rc == -7) {
-        fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
-        fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-        return -1;
-      }
-      // The candidate may be OUR OWN earlier reallocation. Without this
-      // check every subsequent packet of a moved flow walks one probe
-      // further and claims another port, so a single collision costs a
-      // port per packet and the flow is dropped after
-      // FWL_NAT_ALLOC_TRIES of them. Measured on the rig: 20 identical
-      // SYNs from the colliding host produced 8 mappings and 8
-      // reallocations where one of each was correct.
-      struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
-      if (cx && cx->new_addr == rv->new_addr
-          && cx->new_port == rv->new_port
-          && cx->nat_type == rv->nat_type) {
-        cx->last_seen_ns = rv->last_seen_ns;
-        *got = cand;
-        return 0;
-      }
+  // A source port is ours to choose: the walk finds the flow's own
+  // mapping or a port. `dnat to <ip>:<port>` names its port, so moving
+  // it would translate to an endpoint the operator never wrote, and a
+  // frame with no ports has none to move: those take their own port or
+  // nothing.
+  if (may_realloc && (ex || !syn)) {
+    int w = fwl_nat_walk(rk, rv, ex == 0);
+    int how = w >> 16;
+    if (how == FWL_NAT_WALK_INSTALLED || how == FWL_NAT_WALK_OWN) {
+      *got = (__u16)w;
+      rk->dst_port = *got;
+      if (how == FWL_NAT_WALK_OWN) return 0;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      if (*got != want) fwl_nat_stat(FWL_NAT_STAT_REALLOC);
+      return 1;
+    }
+    if (how == FWL_NAT_WALK_FULL) fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+    rk->dst_port = want;
+    fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+    return -1;
+  }
+  if (!ex) {
+    long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
+    if (rc == 0) {
+      *got = want;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      return 1;
+    }
+    // -E2BIG: the table is at max_entries.
+    if (rc == -7) {
+      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+      return -1;
+    }
+    // Claimed on another CPU between the lookup and the insert.
+    ex = bpf_map_lookup_elem(&fwl_nat, rk);
+    if (ex && fwl_nat_same(ex, rv)) {
+      ex->last_seen_ns = rv->last_seen_ns;
+      *got = want;
+      return 0;
     }
   }
-  rk->dst_port = want;
   fwl_nat_stat(FWL_NAT_STAT_REFUSED);
   return -1;
 }
@@ -8505,6 +8586,21 @@ static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
   return fwl_ct_anchor_marks(state, proto, tcp_fl);
 }
 
+// An anchor's `state` after the opener's segment with flags `tcp_fl`:
+// its marks (`fwl_ct_anchor_marks`), but a SYN alone on an anchor that
+// reads closed (a FIN each way, or a RST) is a new connection on the
+// tuple, the client's port used again before the collector took the
+// old one's anchor, and the anchor starts again as a SYN's does: left
+// closed, a quiet new connection's anchor, and then its mapping and
+// port, would go in seconds.
+static __always_inline __u8 fwl_ct_anchor_seen(__u8 state, __u8 proto,
+                                               __u8 tcp_fl) {
+  if (proto == IPPROTO_TCP && (tcp_fl & 0x12) == 0x02 &&
+      ((state & 0x30) == 0x30 || (state & 0x04)))
+    return 0x81;
+  return fwl_ct_anchor_marks(state, proto, tcp_fl);
+}
+
 // SNAT/masquerade egress: rewrite source -> new_saddr, fix L3 + L4
 // checksums, install the reply mapping so return traffic de-NATs the
 // destination back to the original source.
@@ -8552,8 +8648,10 @@ static __always_inline int fwl_snat_egress(
   __u16 got = 0;
   // A frame with no L4 ports (ICMP, anything else) has no port to
   // reallocate: its mapping is keyed on ports 0 and the only honest
-  // answer to a collision is to refuse it.
-  int claimed = fwl_nat_claim(&rk, &rv, has_ports, &got);
+  // answer to a collision is to refuse it. `tcp_fl` is a TCP segment's
+  // flags, 0 for anything else.
+  int claimed = fwl_nat_claim(&rk, &rv, has_ports,
+                              (tcp_fl & 0x12) == 0x02, &got);
   if (claimed < 0) return -1;
   if (claimed) fwl_nat_mark_chain(&rk, old_saddr, daddr, sport, dport, proto);
   __be16 new_sport = has_ports ? bpf_htons(got) : sport;
@@ -8574,8 +8672,8 @@ static __always_inline int fwl_snat_egress(
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
-    // this is where its marks are made (fwl_ct_anchor_marks).
-    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
+    // this is where its marks are made (fwl_ct_anchor_seen).
+    _ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
       .last_seen_ns = now, .packets = 1,
@@ -8658,7 +8756,7 @@ static __always_inline int fwl_dnat_ingress(
   __u16 got = 0;
   // No reallocation for a destination NAT: the key's free field is the
   // CLIENT's source port, which belongs to the client, not to us.
-  int claimed = fwl_nat_claim(&rk, &rv, 0, &got);
+  int claimed = fwl_nat_claim(&rk, &rv, 0, 0, &got);
   if (claimed < 0) return -1;
   if (claimed)
     fwl_nat_mark_chain(&rk, saddr, old_daddr, sport, old_dport, proto);
@@ -8676,8 +8774,8 @@ static __always_inline int fwl_dnat_ingress(
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
-    // this is where its marks are made (fwl_ct_anchor_marks).
-    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
+    // this is where its marks are made (fwl_ct_anchor_seen).
+    _ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
       .last_seen_ns = now, .packets = 1,
@@ -8886,6 +8984,44 @@ static __always_inline void fwl_nat_undo(
   }
 }
 
+// The reply at `l3`, before it is translated back: its FIN (the other
+// end's, 0x20) and a RST (0x04) marked on the flow's anchor, the
+// reply's tuple turned round, whatever the mapping's kind (the server's
+// answer to a masqueraded flow, or a port forward's server's). With
+// the opener's FIN, made where the anchor is written, the anchor reads
+// closed, and the collector frees the mapping and its port within a
+// minute of the connection's end. A rule's conntrack probe on the reply
+// makes the same marks, but only in a block that reads conntrack: in
+// one that does not, a finished connection's anchor read half closed,
+// and held its mapping and port for `tcp_closing` (5 minutes). A later
+// fragment carries no TCP header, and marks nothing.
+//
+// Global, so the verifier walks it once, and given only `ctx` and
+// `l3`: the header is read again here, as every helper of the de-NAT
+// reads it.
+__attribute__((noinline)) int fwl_nat_mark_reply(struct xdp_md *ctx,
+                                                 __u32 l3) {
+  void *l4 = 0;
+  struct iphdr *ip = fwl_ipv4_at(ctx, l3, &l4);
+  if (!ip || ip->protocol != IPPROTO_TCP) return 0;
+  if (ip->frag_off & bpf_htons(0x1fff)) return 0;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct tcphdr *t = l4;
+  if ((void *)(t + 1) > data_end) return 0;
+  __u8 fl = ((__u8 *)t)[13];
+  if (!(fl & 0x05)) return 0;
+  struct fwl_conn_key ak = {
+    .src_addr = ip->daddr, .dst_addr = ip->saddr,
+    .src_port = bpf_ntohs(t->dest), .dst_port = bpf_ntohs(t->source),
+    .proto = IPPROTO_TCP,
+  };
+  struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack, &ak);
+  if (!a) return 0;
+  if (fl & 0x01) a->state |= 0x20;
+  if (fl & 0x04) a->state |= 0x04;
+  return 0;
+}
+
 // One translation undone on the frame at `l3`: off the ICMP error's
 // embedded datagram when `icmp`, off the frame's own tuple otherwise.
 // 0 when no mapping applies, 1 when one was undone, 2 when it was
@@ -8913,10 +9049,12 @@ static __always_inline int fwl_nat_step(struct xdp_md *ctx, __u32 l3,
   __be16 new_p = bpf_htons(v->new_port);
   int back = v->nat_type == FWL_NAT_DNAT;
   int chained = v->flags & FWL_NAT_F_CHAIN;
-  if (icmp)
+  if (icmp) {
     fwl_nat_icmp_undo(ctx, l3, new_a, new_p, back);
-  else
+  } else {
+    fwl_nat_mark_reply(ctx, l3);
     fwl_nat_undo(ctx, l3, new_a, new_p, back);
+  }
   return chained ? 2 : 1;
 }
 
