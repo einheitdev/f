@@ -3875,6 +3875,12 @@ def start_squid(b):
     f.write(f"127.0.0.1 localhost\n{SERVER4} www.squid.example "
             "a.squid.example\n")
   log = os.path.join(rootfs, "tmp", "squid-access.log")
+  # A PID file an earlier run left in the root: Squid refuses to start
+  # if that PID happens to be a live process here ("Squid is already
+  # running"). None of ours runs on this root (above).
+  pid_file = os.path.join(rootfs, "tmp", "squid.pid")
+  if os.path.lexists(pid_file):
+    os.unlink(pid_file)
   out = open(os.path.join(b.work, "squid.log"), "a", encoding="utf-8")
   p = b.dmz.popen(["chroot", rootfs, "/usr/sbin/squid", "-N", "-d1", "-f",
                    "/etc/f-l7-test/squid.conf"],
