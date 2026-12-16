@@ -26,7 +26,17 @@ NodePorts on, and checks, printing a transcript:
   9. `sessionAffinityConfig.clientIP.timeoutSeconds` (5 s): a client
      fetching every second for twice the timeout stays on one backend;
      silent for longer than the timeout it may move, and within a few
-     tries does; changing the timeout compiles nothing.
+     tries does; changing the timeout compiles nothing;
+ 10. Kubernetes' conformance case "should create endpoints for unready
+     pods", held open: a pod that is never ready, in its Service through
+     `publishNotReadyAddresses`, is reached over a TCP connection from
+     a client on its node and one on the other; the Service then turns
+     `publishNotReadyAddresses` off, which takes the pod out of the
+     EndpointSlice while it runs. Each open connection's next request is
+     still answered by it, as kube-proxy's conntrack would carry it; a
+     new connection is refused (no backend left), and a UDP datagram
+     from the port that was answered before is not answered (kube-proxy
+     clears a removed endpoint's UDP conntrack entries).
 
 Never touches the machine's own network: everything runs inside kind's
 node containers. `--delete` removes the cluster at the end.
@@ -323,6 +333,113 @@ def scenario(run, results, docker):
     f"{len(kept)} fetches on {sorted(set(map(str, kept)))}; moved to "
     f"{moved} after {tries} silence(s); reloads {r3} -> {r4}")
 
+  unready_check(run, results, nodes)
+
+
+# How long a held connection waits between its two requests: long enough
+# for the Service change to reach every node's tables (seconds).
+HOLD = 30
+UNREADY_UDP_PORT = 40123
+
+
+def unready_workload(node):
+  """A pod that is never ready, on `node`, and a Service that publishes
+  it while it is not (`publishNotReadyAddresses`), TCP 80 and UDP 81."""
+  labels = {"app": "unready"}
+  return {"apiVersion": "v1", "kind": "List", "items": [
+    {"apiVersion": "v1", "kind": "Pod",
+     "metadata": {"name": "unready", "namespace": "demo",
+                  "labels": labels},
+     "spec": {"nodeName": node,
+              "tolerations": [{"operator": "Exists"}],
+              "containers": [{
+                "name": "netexec", "image": AGNHOST,
+                "args": ["netexec", "--http-port=8080",
+                         "--udp-port=8081"],
+                "readinessProbe": {"exec": {"command": ["sh", "-c",
+                                                        "exit 1"]},
+                                   "periodSeconds": 2}}]}},
+    {"apiVersion": "v1", "kind": "Service",
+     "metadata": {"name": "unready", "namespace": "demo"},
+     "spec": {"selector": labels, "publishNotReadyAddresses": True,
+              "ports": [{"name": "web", "port": 80, "targetPort": 8080,
+                         "protocol": "TCP"},
+                        {"name": "dns", "port": 81, "targetPort": 8081,
+                         "protocol": "UDP"}]}}]}
+
+
+def held_script(ip, hold=HOLD):
+  """A shell line for a client pod: one TCP connection to `ip`:80, a
+  request on it, `hold` seconds of nothing, a second request on the
+  same connection. Prints both answers."""
+  first = r"GET /hostname HTTP/1.1\r\nHost: unready\r\n\r\n"
+  last = (r"GET /hostname HTTP/1.1\r\nHost: unready\r\n"
+          r"Connection: close\r\n\r\n")
+  return (f"(printf '{first}'; sleep {hold}; printf '{last}'; sleep 5) "
+          f"| busybox nc -w 10 {ip} 80")
+
+
+def answered(output, name):
+  """How many HTTP answers naming pod `name` a held connection got."""
+  return min(output.count("200 OK"), output.count(name))
+
+
+def udp_ask(run, client, ip):
+  """`hostname` over UDP to `ip`:81 from a fixed source port: the
+  answer, or '' (none, or refused)."""
+  r = subprocess.run(
+    [run.kubectl, "exec", "-n", "demo", client, "--", "sh", "-c",
+     f"echo hostname | busybox nc -u -w 2 -p {UNREADY_UDP_PORT} {ip} 81"],
+    capture_output=True, text=True, env=run.env(), check=False)
+  return r.stdout.strip()
+
+
+def unready_check(run, results, nodes):
+  """Check 10: an open connection to a backend that leaves its Service
+  keeps working; new connections are refused; UDP is not kept."""
+  name = "10. a backend taken out of its Service keeps its open " \
+         "connections; new ones are refused, UDP is not kept"
+  run.k("apply", "-f", "-", stdin=json.dumps(unready_workload(nodes[-1])))
+  base.wait("the unready pod running", lambda: run.kj(
+    "get", "pod", "-n", "demo", "unready").get("status", {}).get(
+      "phase") == "Running", timeout=180)
+  ip = run.kj("get", "svc", "-n", "demo", "unready")["spec"]["clusterIP"]
+  clients = [f"frontend-{i}" for i in range(len(nodes))]
+  base.wait("the unready pod reached through its Service", lambda: all(
+    base.connects(run, c, ip) for c in clients), timeout=60)
+  udp_before = udp_ask(run, clients[0], ip)
+  held = {c: subprocess.Popen(
+    [run.kubectl, "exec", "-n", "demo", c, "--", "sh", "-c",
+     held_script(ip)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, env=run.env()) for c in clients}
+  t0 = time.time()
+  time.sleep(3)
+  run.k("patch", "svc", "-n", "demo", "unready", "--type=merge", "-p",
+        json.dumps({"spec": {"publishNotReadyAddresses": False}}))
+  refused = None
+  try:
+    refused = base.wait("new connections refused", lambda: next(
+      (r for r in [base.connect(run, clients[0], ip)] if not r[0]), None),
+      timeout=HOLD - 8, every=1)
+  except RuntimeError as exc:
+    print(f"  {exc}")
+  removed_after = time.time() - t0
+  udp_after = udp_ask(run, clients[0], ip)
+  outs = {c: p.communicate(timeout=HOLD + 60)[0] for c, p in held.items()}
+  counts = {c: answered(o, "unready") for c, o in outs.items()}
+  for c, o in outs.items():
+    print(f"\n{c} held connection:\n{o}")
+  results[name] = (
+    refused is not None and removed_after < HOLD - 1
+    and all(n == 2 for n in counts.values())
+    and udp_before == "unready" and udp_after == "",
+    f"{ip}: answers on each held connection {counts} (2 wanted), new "
+    f"connection after the change {refused} at {removed_after:.1f}s of "
+    f"{HOLD}s; UDP from one port before {udp_before!r}, after "
+    f"{udp_after!r}")
+  run.k("delete", "pod", "-n", "demo", "unready", "--grace-period=0",
+        "--wait=false")
+
 
 def main():
   """Create the cluster, deploy, check, report."""
@@ -393,7 +510,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 9
+  ok = len(results) == 10
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
