@@ -519,7 +519,7 @@ class TestTheCorpusIsNotVacuous:
     ("pass_pod6_to_the_outside_leaves_from_the_node",
      "_MASQ6_HELPERS_TEMPLATE",
      "    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE",
-     "    __u16 cand = i == 0 ? want : (__u16)(FWL_MASQ_PORT_BASE"),
+     "    __u16 cand = i == 0 ? rv->new_port : (__u16)(FWL_MASQ_PORT_BASE"),
     # The hash reading only the low word of each address.
     ("pass_pod6_to_the_outside_leaves_from_the_node",
      "_MASQ6_HELPERS_TEMPLATE",
@@ -527,7 +527,7 @@ class TestTheCorpusIsNotVacuous:
      "  h = (h ^ bpf_ntohl(a[3])) * 16777619u;"),
     # A later packet of a flow not recognised as its own: a new port.
     ("pass_a_later_packet6_keeps_its_port", "_MASQ6_HELPERS_TEMPLATE",
-     "    if (cx && fwl_nat6_same(cx, rv)) {{", "    if (0) {{"),
+     "    if (fwl_nat6_same(cx, rv)) {{", "    if (0) {{"),
     # A second pod's ping given the first one's mapping.
     ("pass_a_second_pod_pinging6_the_same_address_is_refused",
      "_MASQ6_HELPERS_TEMPLATE",
@@ -609,7 +609,8 @@ class TestTheRoundTripOnBpf:
     (["10.244.0.10", _POD6], "pods"), ([_NODE, _NODE6], "uplink"),
   ]
 
-  def _run(self, hook, builder, seed_nat6=None, tables=None, setup=None):
+  def _run(self, hook, builder, seed_nat6=None, tables=None, setup=None,
+           seed_ct6=None):
     p = fwl_runner._zone_program(_analyze(_POLICY), "uplink", hook)
     c = emitter.emit(p)
     from fwl import endpoint_addrs as ep
@@ -629,6 +630,8 @@ class TestTheRoundTripOnBpf:
                                 ipaddress.IPv6Address(_NODE6).packed}
     if seed_nat6:
       map_init["fwl_nat6"] = seed_nat6
+    if seed_ct6:
+      map_init["conntrack6"] = seed_ct6
     packet = pkt._build_from_spec(builder, None)
     return bpf_runner.run_full(c, packet.raw, map_init, 0, False,
                                netns_setup=setup), c
@@ -657,6 +660,32 @@ class TestTheRoundTripOnBpf:
     got = self._fields(back.output_packet)
     assert (got["dst_ip6"], got["dst_port"]) == (_POD6, 40000)
     assert fwl_runner._checksum_diag(back.output_packet) is None
+
+  def test_the_anchor_is_marked_both_ways(self):
+    # As IPv4's (test_masquerade.py): `opening`, open, the pod's FIN at
+    # the egress object, the server's at the ingress one: closed.
+    pod = (f'tcp6(src_ip="{_POD6}", dst_ip="{_OUT6}", src_port=40000, '
+           'dst_port=443, {})')
+    out, _ = self._run("tc_egress", pod.format("syn=true"))
+    port = self._fields(out.output_packet)["src_port"]
+    nat = out.nat_maps["fwl_nat6"]
+    anchor = (ipaddress.IPv6Address(_NODE6).packed
+              + ipaddress.IPv6Address(_OUT6).packed
+              + struct.pack("<HHB", port, 443, 6) + b"\0\0\0")
+    ct = out.nat_maps["conntrack6"]
+    assert ct[anchor][16] == 0x81
+    for flags, want in (("ack=true", 0x01), ("fin=true, ack=true", 0x11)):
+      out, _ = self._run("tc_egress", pod.format(flags), seed_nat6=nat,
+                         seed_ct6=ct)
+      ct = out.nat_maps["conntrack6"]
+      assert ct[anchor][16] == want, flags
+    back, _ = self._run(
+      "tc_ingress", f'tcp6(src_ip="{_OUT6}", dst_ip="{_NODE6}", '
+      f'src_port=443, dst_port={port}, fin=true, ack=true)',
+      seed_nat6=nat, seed_ct6=ct)
+    assert back.nat_maps["conntrack6"][anchor][16] == 0x31
+    got = self._fields(back.output_packet)
+    assert (got["dst_ip6"], got["dst_port"]) == (_POD6, 40000)
 
   def test_packet_too_big_about_it_reaches_its_pod(self):
     out, _ = self._run(

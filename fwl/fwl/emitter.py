@@ -5568,8 +5568,23 @@ def emit_socket_object(program: ast.Program,
 # from FWL_MASQ_PORT_BASE + 0..FWL_MASQ_PORT_MASK, a range above the
 # kernel's default ephemeral range (32768-60999), so a masqueraded flow
 # cannot take a tuple the node's own sockets are using -- the replies of
-# both arrive addressed to the node. The probe is the XDP NAT's, with
-# its hash, so a later packet of a flow lands on the port it was given.
+# both arrive addressed to the node. The ports are probed from the XDP
+# NAT's hash of the flow, so a later packet of a flow walks to the port
+# it was given, but not by its probe: every flow of every pod on the
+# node to one address and port is drawn from the same 4,096, and a
+# retransmitted SYN probes the same ports as the first, so a refusal is
+# a connection that never opens. The XDP NAT steps every flow by one
+# stride, which on 4,096 ports is a single cycle that every flow walks
+# a stretch of: linear probing, whose held ports gather in runs. With
+# its 8 tries a pod's rapid connections to one server found all 8 taken
+# once the range was about half full (0.1 to 1% of them timed out). So
+# each flow steps by a stride of its own, odd and so still a full
+# cycle, taken from the hash's high half (double hashing), up to
+# FWL_MASQ_ALLOC_TRIES (64) ports: replayed on the pod's ports of a
+# bench run, no refusal up to 88% of the range held, 3 in 3,900 flows
+# at 95%; one stride with 64 tries refused at 77%. Each probe is a
+# lookup first, so a later packet of a flow pays one lookup a port it
+# walks past, not a refused insert and a lookup.
 # ICMP has no port: an echo request is translated by address only, its
 # mapping keyed on ports 0, and a second pod pinging the same address
 # at once is refused (dropped, counted) rather than given the first
@@ -5581,9 +5596,14 @@ def emit_socket_object(program: ast.Program,
 # would corrupt.
 MASQ_STATS_MAP = "fwl_masq_stats"
 
+# The ports a masquerade's claim walks at most (FWL_MASQ_ALLOC_TRIES);
+# the interpreter's `_MASQ_ALLOC_TRIES` must equal it.
+MASQ_ALLOC_TRIES = 64
+
 _MASQ_DECL = """\
 #define FWL_MASQ_PORT_BASE 61440u
 #define FWL_MASQ_PORT_MASK 0x0fffu
+#define FWL_MASQ_ALLOC_TRIES """ + str(MASQ_ALLOC_TRIES) + """
 
 #define FWL_MASQ_STAT_MASQUERADED     0
 #define FWL_MASQ_STAT_FORWARDED       1
@@ -5638,6 +5658,58 @@ struct fwl_masq_pkt {{
   // The offset of the transport header; 0 for a later fragment.
   __u16 l4;
 }};
+
+// The TCP flags of the segment whose header is at `l4` (byte 13 of it),
+// read where the anchor's marks are made rather than in the parse: a
+// helper's byte in the parse, at the head of every program, kept every
+// way on apart, and the uplink's @tc_ingress verified two and a half
+// times the instructions (Linux 6.12). 0 for anything else, and for a
+// later fragment (`l4` 0), which carries no header; the helper zeroes
+// the byte when it cannot read it.
+static __always_inline __u8 fwl_masq_tcp_fl(struct __sk_buff *ctx,
+                                            __u8 proto, __u32 l4) {{
+  __u8 fl = 0;
+  if (proto == IPPROTO_TCP && l4)
+    bpf_skb_load_bytes(ctx, l4 + 13, &fl, 1);
+  return fl;
+}}
+
+// A flow's stride through the masquerade's ports, from the high half of
+// its hash (the low bits are where it starts): odd, so a full cycle of
+// the 4,096, and one of 2,048, so two flows that start near each other
+// seldom walk the same ports after.
+static __always_inline __u32 fwl_masq_step(__u32 h) {{
+  return (h >> 16) | 1;
+}}
+
+// The `state` marks a TCP segment of a masqueraded flow leaves on its
+// anchor, as `fwl_ct_anchor_marks` leaves them on the XDP NAT's: the
+// end of `opening` at the pod's first segment without SYN, each end's
+// FIN (the pod's 0x10, the server's 0x20, `reply`), a RST. Without
+// them the anchor read `established` for good, and the mapping it
+// holds, with its port, was freed only after a day.
+static __always_inline __u8 fwl_masq_marks(__u8 state, __u8 proto,
+                                           __u8 tcp_fl, int reply) {{
+  if (proto != IPPROTO_TCP) return state;
+  if (!reply && !(tcp_fl & 0x02)) state &= ~0x80;
+  if (tcp_fl & 0x01) state |= reply ? 0x20 : 0x10;
+  if (tcp_fl & 0x04) state |= 0x04;
+  return state;
+}}
+
+// An anchor's `state` after the pod's segment with flags `tcp_fl`: its
+// marks (`fwl_masq_marks`), but a SYN alone on an anchor that reads
+// closed is a new connection on the tuple (the pod reused its port
+// while the old one's anchor waited for the collector), and the anchor
+// starts again as a SYN's does: left closed, a quiet new connection's
+// anchor, and then its mapping and port, would go in seconds.
+static __always_inline __u8 fwl_masq_seen(__u8 state, __u8 proto,
+                                          __u8 tcp_fl) {{
+  if (proto == IPPROTO_TCP && (tcp_fl & 0x12) == 0x02 &&
+      ((state & 0x30) == 0x30 || (state & 0x04)))
+    return 0x81;
+  return fwl_masq_marks(state, proto, tcp_fl, 0);
+}}
 
 // Untagged IPv4 with no options: TCP and UDP with their ports, ICMP
 // with its type, a later fragment's from its first fragment
@@ -5719,11 +5791,93 @@ static __always_inline int fwl_masq_rewrite(
   return 0;
 }}
 
+// How a masquerade's walk of its ports ended (`fwl_masq_walk`), in bits
+// 16 and up of what it returns, the port in the low 16.
+#define FWL_MASQ_INSTALLED 0
+#define FWL_MASQ_OWN       1
+#define FWL_MASQ_REFUSED   2
+#define FWL_MASQ_FULL      3
+
+// What a claim's walk comes to, counted: 0 and the port in `*got` for
+// a port installed or the flow's own, else -1. Both families'.
+static __always_inline int fwl_masq_claimed(int walked, __u16 *got) {{
+  int how = walked >> 16;
+  if (how == FWL_MASQ_INSTALLED) fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+  if (how == FWL_MASQ_INSTALLED || how == FWL_MASQ_OWN) {{
+    *got = (__u16)walked;
+    return 0;
+  }}
+  if (how == FWL_MASQ_FULL) fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+  fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+  return -1;
+}}
+
+// The walk of a flow's ports for its reply mapping `rk` -> `rv`, from
+// its hash `h`: up to FWL_MASQ_ALLOC_TRIES ports, from the hash's low
+// bits by a stride of the flow's own (`fwl_masq_step`). Returns how it
+// ended (FWL_MASQ_*) << 16 | the port. `rk->dst_port` is left on the
+// last port tried.
+//
+// The flow's own mapping is looked for on every port before a port is
+// claimed, the first free one: a flow that took a later port because
+// the earlier ones were held keeps it when one of those is freed. Taking
+// the first free port at every packet moved such a flow to it in the
+// middle of its connection, and the server, which knows no connection
+// on the new port, reset it (seen once the collector freed mappings).
+// Two packets of one new flow, or two flows, may race for the first
+// free port on two CPUs; the loser is refused, and the client sends
+// again.
+//
+// A function of its own (global, so the verifier walks it once): the
+// loop inlined was walked 64 times on every path into the masquerade,
+// and more than doubled the instructions the uplink's programs verified
+// (Linux 6.12; on 6.6 the widest @tc_egress would have passed the
+// limit). The pointers are the caller's stack, never null; the check is
+// for the verifier, which takes a global function's pointers as maybe
+// null.
+__attribute__((noinline)) int fwl_masq_walk(struct fwl_nat_key *rk,
+                                            struct fwl_nat_value *rv,
+                                            __u32 h) {{
+  if (!rk || !rv) return FWL_MASQ_REFUSED << 16;
+  __u32 step = fwl_masq_step(h);
+  __u16 free = 0;
+  for (int i = 0; i < FWL_MASQ_ALLOC_TRIES; i++) {{
+    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
+                         + ((h + (__u32)i * step) & FWL_MASQ_PORT_MASK));
+    rk->dst_port = cand;
+    struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
+    if (!cx) {{
+      if (!free) free = cand;
+      continue;
+    }}
+    // Our own earlier claim: a later packet of this flow.
+    if (cx->new_addr == rv->new_addr && cx->new_port == rv->new_port &&
+        cx->nat_type == rv->nat_type) {{
+      cx->last_seen_ns = rv->last_seen_ns;
+      return (FWL_MASQ_OWN << 16) | cand;
+    }}
+  }}
+  if (!free) return FWL_MASQ_REFUSED << 16;
+  rk->dst_port = free;
+  long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
+  if (rc == 0) return (FWL_MASQ_INSTALLED << 16) | free;
+  if (rc == -7) return FWL_MASQ_FULL << 16;
+  // Another CPU claimed it between the lookup and the insert: this
+  // flow's other packet, or another flow.
+  struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
+  if (cx && cx->new_addr == rv->new_addr && cx->new_port == rv->new_port &&
+      cx->nat_type == rv->nat_type)
+    return (FWL_MASQ_OWN << 16) | free;
+  return FWL_MASQ_REFUSED << 16;
+}}
+
 // Claim a reply mapping. With ports, on a port from the masquerade
-// range, probing as the XDP NAT does when it moves one; `rk->dst_port`
-// holds the original source port on entry and the claimed one after.
-// Without (ICMP), on its ports-0 key or not at all. 0 and the port in
-// `*got`, or -1 with nothing installed.
+// range: from the XDP NAT's hash of the flow, by a stride of the
+// flow's own (`fwl_masq_step`), up to FWL_MASQ_ALLOC_TRIES ports, each
+// looked up before it is claimed; `rk->dst_port` holds the original
+// source port on entry and the claimed one after. Without (ICMP), on
+// its ports-0 key or not at all. 0 and the port in `*got`, or -1 with
+// nothing installed.
 static __always_inline int fwl_masq_claim(
     struct fwl_nat_key *rk, struct fwl_nat_value *rv, int has_ports,
     __u16 *got) {{
@@ -5751,41 +5905,42 @@ static __always_inline int fwl_masq_claim(
     return -1;
   }}
   __u32 h = fwl_nat_hash(rv->new_addr, rk->src_addr, want, rk->src_port);
-  for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {{
-    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
-                         + ((h + (__u32)i * 2654435761u)
-                            & FWL_MASQ_PORT_MASK));
-    rk->dst_port = cand;
-    long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
-    if (rc == 0) {{
-      *got = cand;
-      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
-      return 0;
-    }}
-    if (rc == -7) {{
-      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
-      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-      rk->dst_port = want;
-      return -1;
-    }}
-    // Our own earlier claim: a later packet of this flow.
-    struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
-    if (cx && cx->new_addr == rv->new_addr &&
-        cx->new_port == rv->new_port && cx->nat_type == rv->nat_type) {{
-      cx->last_seen_ns = rv->last_seen_ns;
-      *got = cand;
-      return 0;
-    }}
+  int r = fwl_masq_claimed(fwl_masq_walk(rk, rv, h), got);
+  rk->dst_port = r ? want : *got;
+  return r;
+}}
+
+// The translated flow `ck`, tracked in conntrack: the mapping's anchor,
+// which `fd`'s collector asks before it frees the mapping. Every packet
+// here is the pod's, on the anchor's own key: its marks are made here
+// (`fwl_masq_seen`), `opening` from a SYN that makes the anchor; the
+// server's at `fwl_masq_in`. A later fragment (`l4` 0) has no TCP
+// header, and leaves none. Global, so the verifier walks it once, and
+// given the key, which the caller is done with (`fwl_masq_mark_reply`).
+__attribute__((noinline)) int fwl_masq_anchor(struct __sk_buff *ctx,
+                                              struct fwl_conn_key *ck,
+                                              __u32 l4, __u64 now) {{
+  if (!ck) return 0;
+  __u8 proto = ck->proto;
+  __u8 fl = fwl_masq_tcp_fl(ctx, proto, l4);
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack, ck);
+  if (cv) {{
+    cv->last_seen_ns = now;
+    cv->packets += 1;
+    if (l4) cv->state = fwl_masq_seen(cv->state, proto, fl);
+    return 0;
   }}
-  rk->dst_port = want;
-  fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-  return -1;
+  struct fwl_conn_value nv = {{
+    .last_seen_ns = now, .packets = 1,
+    .state = fwl_masq_marks((fl & 0x02) ? 0x81 : 0x01, proto, fl, 0),
+  }};
+  bpf_map_update_elem(&conntrack, ck, &nv, BPF_NOEXIST);
+  return 0;
 }}
 
 // Give packet `p` the source `me`: claim the reply mapping, track the
-// translated flow in conntrack (the mapping's anchor, which `fd`'s
-// collector asks before it frees the mapping), and rewrite. 0, or -1
-// when no mapping could be claimed and nothing was touched.
+// translated flow in conntrack (`fwl_masq_anchor`), and rewrite. 0, or
+// -1 when no mapping could be claimed and nothing was touched.
 static __always_inline int fwl_masq_snat(struct __sk_buff *ctx,
                                          const struct fwl_masq_pkt *p,
                                          __be32 me) {{
@@ -5806,16 +5961,7 @@ static __always_inline int fwl_masq_snat(struct __sk_buff *ctx,
     .src_addr = me, .dst_addr = p->daddr,
     .src_port = got, .dst_port = bpf_ntohs(p->dport), .proto = p->proto,
   }};
-  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack, &ck);
-  if (cv) {{
-    cv->last_seen_ns = now;
-    cv->packets += 1;
-  }} else {{
-    struct fwl_conn_value nv = {{
-      .last_seen_ns = now, .packets = 1, .state = 1,
-    }};
-    bpf_map_update_elem(&conntrack, &ck, &nv, BPF_NOEXIST);
-  }}
+  fwl_masq_anchor(ctx, &ck, p->l4, now);
   __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
   return fwl_masq_rewrite(ctx, p->proto, p->l4, FWL_MASQ_SADDR, p->saddr,
                           me, FWL_MASQ_SPORT, p->sport, new_sport);
@@ -5969,6 +6115,32 @@ static __always_inline int fwl_masq_err(struct __sk_buff *ctx,
 {err_forward}  return FWL_CONTINUE;
 }}
 
+// The server's FIN or RST in a reply to a masqueraded flow, its mapping
+// found under `k` and its transport header at `l4`, marked on the
+// flow's anchor (`k` turned round): with the pod's FIN, the flow reads
+// closed, and the collector frees its mapping and port within a minute.
+//
+// Global, so the verifier walks it once, and given the mapping's key,
+// which the caller is done with: the verifier forgets what a global
+// function's pointer points at, and given the parsed packet, which the
+// caller goes on reading, it walked the rest of the program on both
+// sides of the call. `k` is the caller's stack, never null.
+__attribute__((noinline)) int fwl_masq_mark_reply(struct __sk_buff *ctx,
+                                                  struct fwl_nat_key *k,
+                                                  __u32 l4) {{
+  if (!k || k->proto != IPPROTO_TCP) return 0;
+  __u8 fl = fwl_masq_tcp_fl(ctx, IPPROTO_TCP, l4);
+  if (!(fl & 0x05)) return 0;
+  struct fwl_conn_key ak = {{
+    .src_addr = k->dst_addr, .dst_addr = k->src_addr,
+    .src_port = k->dst_port, .dst_port = k->src_port,
+    .proto = IPPROTO_TCP,
+  }};
+  struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack, &ak);
+  if (a) a->state = fwl_masq_marks(a->state, IPPROTO_TCP, fl, 1);
+  return 0;
+}}
+
 // @tc_ingress: a reply to a masqueraded or source-translated flow gets
 // its original destination back, before anything reads it. FWL_CONTINUE
 // to go on (translated or not); a verdict otherwise.
@@ -5992,6 +6164,7 @@ static __always_inline int fwl_masq_in(struct __sk_buff *ctx) {{
   if (!v) return FWL_CONTINUE;
   v->last_seen_ns = bpf_ktime_get_ns();
   fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  if (v->nat_type == FWL_NAT_DNAT) fwl_masq_mark_reply(ctx, &k, p.l4);
   __be32 addr = v->new_addr;
   __be16 port = proto == IPPROTO_ICMP ? 0 : bpf_htons(v->new_port);
   if (v->nat_type == FWL_NAT_DNAT) {{
@@ -6611,9 +6784,44 @@ static __always_inline int fwl_nat6_same(const struct fwl_nat6_value *a,
          a->new_port == b->new_port && a->nat_type == b->nat_type;
 }}
 
+// `fwl_masq_walk` for an IPv6 flow's reply mapping, global for the same
+// reason.
+__attribute__((noinline)) int fwl_masq6_walk(struct fwl_nat6_key *rk,
+                                             struct fwl_nat6_value *rv,
+                                             __u32 h) {{
+  if (!rk || !rv) return FWL_MASQ_REFUSED << 16;
+  __u32 step = fwl_masq_step(h);
+  __u16 free = 0;
+  for (int i = 0; i < FWL_MASQ_ALLOC_TRIES; i++) {{
+    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
+                         + ((h + (__u32)i * step) & FWL_MASQ_PORT_MASK));
+    rk->dst_port = cand;
+    struct fwl_nat6_value *cx = bpf_map_lookup_elem(&fwl_nat6, rk);
+    if (!cx) {{
+      if (!free) free = cand;
+      continue;
+    }}
+    // Our own earlier claim: a later packet of this flow.
+    if (fwl_nat6_same(cx, rv)) {{
+      cx->last_seen_ns = rv->last_seen_ns;
+      return (FWL_MASQ_OWN << 16) | cand;
+    }}
+  }}
+  if (!free) return FWL_MASQ_REFUSED << 16;
+  rk->dst_port = free;
+  long rc = bpf_map_update_elem(&fwl_nat6, rk, rv, BPF_NOEXIST);
+  if (rc == 0) return (FWL_MASQ_INSTALLED << 16) | free;
+  if (rc == -7) return FWL_MASQ_FULL << 16;
+  // Another CPU claimed it between the lookup and the insert.
+  struct fwl_nat6_value *cx = bpf_map_lookup_elem(&fwl_nat6, rk);
+  if (cx && fwl_nat6_same(cx, rv)) return (FWL_MASQ_OWN << 16) | free;
+  return FWL_MASQ_REFUSED << 16;
+}}
+
 // `fwl_masq_claim` for IPv6: a port from the masquerade range by the
-// same probe, or for an echo request (no ports) its ports-0 key or
-// nothing. 0 and the port in `*got`, or -1 with nothing installed.
+// same probe (`fwl_masq6_walk`),
+// or for an echo request (no ports) its ports-0 key or nothing. 0 and
+// the port in `*got`, or -1 with nothing installed.
 static __always_inline int fwl_masq6_claim(
     struct fwl_nat6_key *rk, struct fwl_nat6_value *rv, int has_ports,
     __u16 *got) {{
@@ -6640,34 +6848,31 @@ static __always_inline int fwl_masq6_claim(
     return -1;
   }}
   __u32 h = fwl_nat6_hash(rv->new_addr, rk->src_addr, want, rk->src_port);
-  for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {{
-    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
-                         + ((h + (__u32)i * 2654435761u)
-                            & FWL_MASQ_PORT_MASK));
-    rk->dst_port = cand;
-    long rc = bpf_map_update_elem(&fwl_nat6, rk, rv, BPF_NOEXIST);
-    if (rc == 0) {{
-      *got = cand;
-      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
-      return 0;
-    }}
-    if (rc == -7) {{
-      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
-      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-      rk->dst_port = want;
-      return -1;
-    }}
-    // Our own earlier claim: a later packet of this flow.
-    struct fwl_nat6_value *cx = bpf_map_lookup_elem(&fwl_nat6, rk);
-    if (cx && fwl_nat6_same(cx, rv)) {{
-      cx->last_seen_ns = rv->last_seen_ns;
-      *got = cand;
-      return 0;
-    }}
+  int r = fwl_masq_claimed(fwl_masq6_walk(rk, rv, h), got);
+  rk->dst_port = r ? want : *got;
+  return r;
+}}
+
+// `fwl_masq_anchor` for an IPv6 flow, in conntrack6.
+__attribute__((noinline)) int fwl_masq6_anchor(struct __sk_buff *ctx,
+                                               struct fwl_conn_key6 *ck,
+                                               __u32 l4, __u64 now) {{
+  if (!ck) return 0;
+  __u8 proto = ck->proto;
+  __u8 fl = fwl_masq_tcp_fl(ctx, proto, l4);
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack6, ck);
+  if (cv) {{
+    cv->last_seen_ns = now;
+    cv->packets += 1;
+    if (l4) cv->state = fwl_masq_seen(cv->state, proto, fl);
+    return 0;
   }}
-  rk->dst_port = want;
-  fwl_nat_stat(FWL_NAT_STAT_REFUSED);
-  return -1;
+  struct fwl_conn_value nv = {{
+    .last_seen_ns = now, .packets = 1,
+    .state = fwl_masq_marks((fl & 0x02) ? 0x81 : 0x01, proto, fl, 0),
+  }};
+  bpf_map_update_elem(&conntrack6, ck, &nv, BPF_NOEXIST);
+  return 0;
 }}
 
 // Give packet `p` the source `me`: claim the reply mapping, track the
@@ -6698,16 +6903,7 @@ static __always_inline int fwl_masq6_snat(struct __sk_buff *ctx,
   ck.src_port = got;
   ck.dst_port = bpf_ntohs(p->dport);
   ck.proto = p->proto;
-  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack6, &ck);
-  if (cv) {{
-    cv->last_seen_ns = now;
-    cv->packets += 1;
-  }} else {{
-    struct fwl_conn_value nv = {{
-      .last_seen_ns = now, .packets = 1, .state = 1,
-    }};
-    bpf_map_update_elem(&conntrack6, &ck, &nv, BPF_NOEXIST);
-  }}
+  fwl_masq6_anchor(ctx, &ck, p->l4, now);
   __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
   return fwl_masq6_rewrite(ctx, p->proto, p->l4, FWL_MASQ6_SADDR,
                            p->saddr, me, FWL_MASQ6_SPORT, p->sport,
@@ -6838,6 +7034,24 @@ static __always_inline int fwl_masq6_err(struct __sk_buff *ctx,
   return FWL_CONTINUE;
 }}
 
+// `fwl_masq_mark_reply` for an IPv6 reply, global for the same reason.
+__attribute__((noinline)) int fwl_masq6_mark_reply(struct __sk_buff *ctx,
+                                                   struct fwl_nat6_key *k,
+                                                   __u32 l4) {{
+  if (!k || k->proto != IPPROTO_TCP) return 0;
+  __u8 fl = fwl_masq_tcp_fl(ctx, IPPROTO_TCP, l4);
+  if (!(fl & 0x05)) return 0;
+  struct fwl_conn_key6 ak = {{}};
+  fwl_masq6_cpy(ak.src_addr, k->dst_addr);
+  fwl_masq6_cpy(ak.dst_addr, k->src_addr);
+  ak.src_port = k->dst_port;
+  ak.dst_port = k->src_port;
+  ak.proto = IPPROTO_TCP;
+  struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack6, &ak);
+  if (a) a->state = fwl_masq_marks(a->state, IPPROTO_TCP, fl, 1);
+  return 0;
+}}
+
 // @tc_ingress: an IPv6 reply to a masqueraded or source-translated flow
 // gets its original destination back, before anything reads it.
 // FWL_CONTINUE to go on (translated or not); a verdict otherwise.
@@ -6861,6 +7075,7 @@ static __always_inline int fwl_masq6_in(struct __sk_buff *ctx) {{
   if (!v || v->nat_type != FWL_NAT_DNAT) return FWL_CONTINUE;
   v->last_seen_ns = bpf_ktime_get_ns();
   fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  fwl_masq6_mark_reply(ctx, &k, p.l4);
   __be32 addr[4];
   fwl_masq6_cpy(addr, v->new_addr);
   __be16 port = proto == IPPROTO_ICMPV6 ? 0 : bpf_htons(v->new_port);

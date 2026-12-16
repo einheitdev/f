@@ -730,26 +730,39 @@ class ConntrackTable:
       return
     self._fwd[key] = CT_TRACKED
 
-  def anchor(self, packet: dict[str, Any]) -> None:
+  def anchor(self, packet: dict[str, Any], v6: bool = False,
+             segment: bool = True, reopen: bool = False) -> None:
     """Track a flow the XDP NAT translated (`fwl_snat_egress`,
-    `fwl_dnat_ingress`): `packet` is the translated packet, always one
-    from the side that opened the flow.
+    `fwl_dnat_ingress`), or a masquerade at an endpoints zone's tc hook
+    (`fwl_masq_snat`, and `fwl_masq6_snat` with `v6`): `packet` is the
+    translated packet, always one from the side that opened the flow.
 
     The first makes the entry, `opening` when it is a TCP SYN. Every
     packet, the first included, leaves the marks a probe would on a
     hit on the entry's own key: the end of `opening`, the opener's
     FIN, a RST. A NAT anchor is never `unreplied`: no reply is seen
-    where it is written.
+    where it is written. `segment` False: a later fragment, which
+    carries no TCP header and so leaves no mark. `reopen` (the
+    masquerade's, `fwl_masq_seen`): a SYN without ACK on an entry that
+    reads closed starts it again, `opening`, as a new connection on the
+    tuple.
     """
-    key = _ct_key(packet)
+    key = _ct_key(packet, v6)
     if key is None:
       return
     tcp = key[0] == "tcp"
     if key not in self._fwd:
       self._fwd[key] = CT_TRACKED
-      if tcp and packet.get("syn", False):
+      if tcp and segment and packet.get("syn", False):
         self._fwd[key] |= CT_OPENING
-    if not tcp:
+    if not tcp or not segment:
+      return
+    state = self._fwd[key]
+    closed = (state & (CT_FIN_FORWARD | CT_FIN_REVERSE)) == (
+      CT_FIN_FORWARD | CT_FIN_REVERSE) or state & CT_RESET
+    if (reopen and closed and packet.get("syn", False)
+        and not packet.get("ack", False)):
+      self._fwd[key] = CT_TRACKED | CT_OPENING
       return
     if not packet.get("syn", False):
       self._fwd[key] &= ~CT_OPENING
@@ -757,6 +770,25 @@ class ConntrackTable:
       self._fwd[key] |= CT_FIN_FORWARD
     if packet.get("rst", False):
       self._fwd[key] |= CT_RESET
+
+  def anchor_reply(self, packet: dict[str, Any], v6: bool = False) -> None:
+    """A masquerade's reply (`fwl_masq_in`, `fwl_masq6_in`), as it
+    arrived, before it is translated back: its FIN (the other end's)
+    and a RST are marked on the flow's anchor, the reply's tuple turned
+    round. Nothing is made, and nothing else is marked."""
+    if not (packet.get("fin", False) or packet.get("rst", False)):
+      return
+    key = _ct_key(packet, v6)
+    if key is None or key[0] != "tcp":
+      return
+    proto, src, dst, sport, dport = key
+    back = (proto, dst, src, dport, sport)
+    if back not in self._fwd:
+      return
+    if packet.get("fin", False):
+      self._fwd[back] |= CT_FIN_REVERSE
+    if packet.get("rst", False):
+      self._fwd[back] |= CT_RESET
 
 
 class NatState:
@@ -1281,9 +1313,9 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   work = packet
   if masq is not None:
     view, later = frag_view(packet, svc.frags)
-    back = translate_reply(view, masq, nat, endpoints)
+    back = translate_reply(view, masq, nat, endpoints, ct)
     if masq.translates6 and _masq6_flow(view) is not None:
-      back = translate_reply6(view, masq, nat, endpoints)
+      back = translate_reply6(view, masq, nat, endpoints, ct)
     work, shown = frag_result(packet, view, later, back.packet,
                               back.rewrite)
     rewrite.update(shown)
@@ -5674,10 +5706,12 @@ def _reverse_hit(packet: dict[str, Any], flow: tuple, state: ServiceState):
 # oracles' world, which has no route: every send is the stack's,
 # counted `no_route`. That a route sends it is the system tests' claim.
 
-# The masquerade's port range. MUST equal the emitter's
-# FWL_MASQ_PORT_BASE / FWL_MASQ_PORT_MASK: the port is on the wire.
+# The masquerade's port range and probe budget. MUST equal the
+# emitter's FWL_MASQ_PORT_BASE / FWL_MASQ_PORT_MASK /
+# FWL_MASQ_ALLOC_TRIES: the port is on the wire.
 _MASQ_PORT_BASE = 61440
 _MASQ_PORT_MASK = 0x0FFF
+_MASQ_ALLOC_TRIES = 64
 
 
 @dataclass
@@ -5737,33 +5771,58 @@ def _local_endpoint(addr: int, endpoints) -> "Any | None":
   return next((e for e in endpoints or () if ip in e.addrs), None)
 
 
+def masq_candidates(h: int) -> list[int]:
+  """The ports a masquerade's claim probes, in order, for a flow whose
+  XDP NAT hash is `h`: from the hash's low bits, by a stride of the
+  flow's own, odd, from its high half (`fwl_masq_step`), so every port
+  of the range is reachable and two flows seldom walk the same ones
+  (FWL_V04_SPEC.md § Masquerade)."""
+  step = (h >> 16) | 1
+  return [_MASQ_PORT_BASE + ((h + i * step) & _MASQ_PORT_MASK)
+          for i in range(_MASQ_ALLOC_TRIES)]
+
+
 def _claim_moved(nat: "NatState", key: tuple, value: tuple,
                  has_ports: bool) -> int | None:
   """Claim a reply mapping the masquerade's way, or None when refused.
 
-  With ports, on a port from the masquerade range, probed with the XDP
-  NAT's hash from the first try: the original port is never kept,
-  because the node's own sockets use it. Without (ICMP), on the ports-0
-  key or not at all. A key already holding this flow's value is the
-  flow's own, from an earlier packet.
+  With ports, on a port from the masquerade range, probed from the XDP
+  NAT's hash of the flow from the first try (`masq_candidates`): the
+  original port is never kept, because the node's own sockets use it.
+  Without (ICMP), on the ports-0 key or not at all. A key already
+  holding this flow's value is the flow's own, from an earlier packet,
+  and is looked for on every candidate before the first free one is
+  claimed: a flow keeps a later port when an earlier one is freed.
   """
-  proto, k_src, k_dst, k_sport, want = key
   if not has_ports:
-    held = nat._reply.get(key)
-    if held is None:
-      nat._reply[key] = value
-      return 0
-    return 0 if held == value else None
+    return _claim_ports0(nat, key, value)
+  proto, k_src, k_dst, k_sport, _ = key
   h = _nat_hash(value[1], k_src, value[2] or 0, k_sport)
-  for i in range(_NAT_ALLOC_TRIES):
-    cand = _MASQ_PORT_BASE + (
-      (h + i * 2654435761) % 0x100000000 & _MASQ_PORT_MASK)
-    cand_key = (proto, k_src, k_dst, k_sport, cand)
-    held = nat._reply.get(cand_key)
-    if held is None:
-      nat._reply[cand_key] = value
+  return _claim_walk(nat, (proto, k_src, k_dst, k_sport), value,
+                     masq_candidates(h))
+
+
+def _claim_ports0(nat: "NatState", key: tuple, value: tuple) -> int | None:
+  """A mapping with no ports (an echo request): its ports-0 key, or None
+  when another flow holds it."""
+  held = nat._reply.get(key)
+  if held is None:
+    nat._reply[key] = value
+    return 0
+  return 0 if held == value else None
+
+
+def _claim_walk(nat: "NatState", head: tuple, value: tuple,
+                cands: list[int]) -> int | None:
+  """The masquerade's walk (`fwl_masq_walk`): the port of the flow's own
+  mapping among `cands`, else the first free one, claimed; None when
+  every one is another flow's. `head` is the key without its port."""
+  for cand in cands:
+    if nat._reply.get(head + (cand,)) == value:
       return cand
-    if held == value:
+  for cand in cands:
+    if head + (cand,) not in nat._reply:
+      nat._reply[head + (cand,)] = value
       return cand
   return None
 
@@ -5782,7 +5841,8 @@ def _masq_snat(work: dict[str, Any], me: int, nat: "NatState",
   rewrite = {"src_ip": _int_to_ipv4(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite}, marks=False)
+  ct.anchor({**work, **rewrite}, segment=not _later_fragment(work),
+            reopen=True)
   return rewrite
 
 
@@ -5841,15 +5901,24 @@ def _translate_error(packet: dict[str, Any], decl, nat: "NatState",
   return MasqOutcome(packet=work, rewrite=rewrite)
 
 
+def _later_fragment(packet: dict[str, Any]) -> bool:
+  """Whether `packet` is a later fragment, which carries no transport
+  header (a translation reads its first fragment's ports)."""
+  return packet.get("_frag_offset", 0) != 0
+
+
 def translate_reply(packet: dict[str, Any], decl, nat: "NatState",
-                    endpoints) -> MasqOutcome:
+                    endpoints, ct: "ConntrackTable | None" = None
+                    ) -> MasqOutcome:
   """@tc_ingress, first: the reply of a translated flow, translated back.
 
   An ICMP error is translated off the datagram it carries
   (`_translate_error`), never by its own ports-0 key; any other ICMP
   frame is looked up only as an echo reply. A hit rewrites the
   recorded side; in a `snat_remote` zone a restored destination that is
-  no local endpoint is a remote backend's reply, sent back out.
+  no local endpoint is a remote backend's reply, sent back out. A TCP
+  reply to a masqueraded flow leaves its FIN or RST on the flow's
+  anchor in `ct` (`ConntrackTable.anchor_reply`).
   """
   flow = _masq_flow(packet)
   if flow is None:
@@ -5863,6 +5932,8 @@ def translate_reply(packet: dict[str, Any], decl, nat: "NatState",
   if hit is None:
     return MasqOutcome(packet=packet)
   kind, addr, port = hit
+  if kind == "dnat" and ct is not None and not _later_fragment(packet):
+    ct.anchor_reply(packet)
   ports = flow[0] in ("tcp", "udp")
   if kind == "dnat":
     rewrite = {"dst_ip": _int_to_ipv4(addr)}
@@ -5991,27 +6062,14 @@ def _local_endpoint6(addr, endpoints) -> "Any | None":
 
 def _claim_moved6(nat: "NatState", key: tuple, value: tuple,
                   has_ports: bool) -> int | None:
-  """`_claim_moved` for an IPv6 mapping: the same probe, with the IPv6
+  """`_claim_moved` for an IPv6 mapping: the same walk, with the IPv6
   hash."""
-  proto, k_src, k_dst, k_sport, want = key
   if not has_ports:
-    held = nat._reply.get(key)
-    if held is None:
-      nat._reply[key] = value
-      return 0
-    return 0 if held == value else None
+    return _claim_ports0(nat, key, value)
+  proto, k_src, k_dst, k_sport, _ = key
   h = _nat6_hash(value[1], k_src, value[2] or 0, k_sport)
-  for i in range(_NAT_ALLOC_TRIES):
-    cand = _MASQ_PORT_BASE + (
-      (h + i * 2654435761) % 0x100000000 & _MASQ_PORT_MASK)
-    cand_key = (proto, k_src, k_dst, k_sport, cand)
-    held = nat._reply.get(cand_key)
-    if held is None:
-      nat._reply[cand_key] = value
-      return cand
-    if held == value:
-      return cand
-  return None
+  return _claim_walk(nat, (proto, k_src, k_dst, k_sport), value,
+                     masq_candidates(h))
 
 
 def _masq6_snat(work: dict[str, Any], me, nat: "NatState",
@@ -6027,7 +6085,8 @@ def _masq6_snat(work: dict[str, Any], me, nat: "NatState",
   rewrite = {"src_ip6": str(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite}, v6=True, marks=False)
+  ct.anchor({**work, **rewrite}, v6=True,
+            segment=not _later_fragment(work), reopen=True)
   return rewrite
 
 
@@ -6075,11 +6134,13 @@ def _translate_error6(packet: dict[str, Any], nat: "NatState",
 
 
 def translate_reply6(packet: dict[str, Any], decl, nat: "NatState",
-                     endpoints) -> MasqOutcome:
+                     endpoints, ct: "ConntrackTable | None" = None
+                     ) -> MasqOutcome:
   """`translate_reply` for IPv6: a reply (TCP, UDP, an echo reply) to
   a translated flow, or an ICMPv6 error about one, translated back; in
   a `snat_remote` zone a restored destination that is no local
-  endpoint is a remote backend's reply, sent back out."""
+  endpoint is a remote backend's reply, sent back out. A TCP reply's
+  FIN or RST is marked on the flow's anchor in `ct`."""
   flow = _masq6_flow(packet)
   if flow is None:
     return MasqOutcome(packet=packet)
@@ -6092,6 +6153,8 @@ def translate_reply6(packet: dict[str, Any], decl, nat: "NatState",
   hit = nat._reply.get(flow)
   if hit is None or hit[0] != "dnat":
     return MasqOutcome(packet=packet)
+  if ct is not None and not _later_fragment(packet):
+    ct.anchor_reply(packet, v6=True)
   _, addr, port = hit
   rewrite = {"dst_ip6": str(addr)}
   if flow[0] in ("tcp", "udp"):

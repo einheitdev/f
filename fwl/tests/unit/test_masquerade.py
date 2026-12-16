@@ -313,6 +313,136 @@ class TestTheModel:
              "src_port": 443, "dst_port": port, "syn": True, "ack": True}
     assert ct.state_for(reply) == ast.CtState.ESTABLISHED
 
+  def _through(self, hook, spec, ct, nat):
+    """One packet through the uplink's `hook` program, in the model."""
+    p = fwl_runner._zone_program(_analyze(_POLICY), "uplink", hook)
+    packet = pkt._build_from_spec(spec, None)
+    return interpreter.evaluate_full(
+      p, packet.fields, conntrack=ct, nat=nat,
+      table_data={"cluster": ["10.244.0.0/16"]},
+      endpoints=self._endpoints())
+
+  def test_the_anchor_is_marked_as_the_flow_runs(self):
+    # The anchor reads `opening` from the pod's SYN, open from its ACK,
+    # and closed once each end's FIN has passed: the collector then
+    # frees the mapping and its port within a minute, not a day.
+    ct = interpreter.ConntrackTable()
+    nat = interpreter.NatState(masq_ip=int(ipaddress.IPv4Address(_NODE)))
+    pod = ('tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '
+           'dst_port=443, {})')
+    res = self._through("tc_egress", pod.format("syn=true"), ct, nat)
+    port = res.output_packet["src_port"]
+    key = ("tcp", _ip(_NODE), _ip("1.1.1.1"), port, 443)
+    assert ct.entries()[key] == (interpreter.CT_TRACKED
+                                 | interpreter.CT_OPENING)
+    self._through("tc_egress", pod.format("ack=true"), ct, nat)
+    assert ct.entries()[key] == interpreter.CT_TRACKED
+    self._through("tc_egress", pod.format("fin=true, ack=true"), ct, nat)
+    assert ct.entries()[key] == (interpreter.CT_TRACKED
+                                 | interpreter.CT_FIN_FORWARD)
+    self._through(
+      "tc_ingress", f'tcp(src_ip="1.1.1.1", dst_ip="{_NODE}", '
+      f'src_port=443, dst_port={port}, fin=true, ack=true)', ct, nat)
+    assert ct.entries()[key] == (interpreter.CT_TRACKED
+                                 | interpreter.CT_FIN_FORWARD
+                                 | interpreter.CT_FIN_REVERSE)
+
+  def test_a_servers_reset_is_marked_on_the_anchor(self):
+    ct = interpreter.ConntrackTable()
+    nat = interpreter.NatState(masq_ip=int(ipaddress.IPv4Address(_NODE)))
+    res = self._through(
+      "tc_egress", 'tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", '
+      'src_port=40000, dst_port=443, syn=true)', ct, nat)
+    port = res.output_packet["src_port"]
+    self._through(
+      "tc_ingress", f'tcp(src_ip="1.1.1.1", dst_ip="{_NODE}", '
+      f'src_port=443, dst_port={port}, rst=true)', ct, nat)
+    key = ("tcp", _ip(_NODE), _ip("1.1.1.1"), port, 443)
+    assert ct.entries()[key] & interpreter.CT_RESET
+
+  def test_a_flow_past_eight_held_ports_is_not_refused(self):
+    # The XDP NAT's 8 probes refused a flow whose 8 ports other flows
+    # held, and every retransmission of its SYN the same way.
+    nat = interpreter.NatState(masq_ip=1)
+    cands = interpreter.masq_candidates(
+      interpreter._nat_hash(7, 2, 40000, 443))
+    assert interpreter._MASQ_ALLOC_TRIES == emitter.MASQ_ALLOC_TRIES == 64
+    assert len(set(cands)) == len(cands)
+    for i, port in enumerate(cands[:8]):
+      nat._reply[("tcp", 2, 1, 443, port)] = ("dnat", 99, i)
+    got = interpreter._claim_moved(
+      nat, ("tcp", 2, 1, 443, 40000), ("dnat", 7, 40000), True)
+    assert got == cands[8]
+    # And a later packet of the flow finds the port it was given.
+    assert interpreter._claim_moved(
+      nat, ("tcp", 2, 1, 443, 40000), ("dnat", 7, 40000), True) == got
+    # With all 64 held by others it is refused.
+    full = interpreter.NatState(masq_ip=1)
+    for i, port in enumerate(cands):
+      full._reply[("tcp", 2, 1, 443, port)] = ("dnat", 99, i)
+    assert interpreter._claim_moved(
+      full, ("tcp", 2, 1, 443, 40000), ("dnat", 7, 40000), True) is None
+
+  def test_a_flow_keeps_a_later_port_when_an_earlier_is_freed(self):
+    # Freed by the collector while the flow ran: taking the first free
+    # port at every packet moved the flow, and the server reset it.
+    nat = interpreter.NatState(masq_ip=1)
+    cands = interpreter.masq_candidates(
+      interpreter._nat_hash(7, 2, 40000, 443))
+    for i, port in enumerate(cands[:3]):
+      nat._reply[("tcp", 2, 1, 443, port)] = ("dnat", 99, i)
+    flow = (("tcp", 2, 1, 443, 40000), ("dnat", 7, 40000), True)
+    assert interpreter._claim_moved(nat, *flow) == cands[3]
+    del nat._reply[("tcp", 2, 1, 443, cands[0])]
+    assert interpreter._claim_moved(nat, *flow) == cands[3]
+    assert ("tcp", 2, 1, 443, cands[0]) not in nat._reply
+
+  def test_a_syn_reopens_a_closed_anchor(self):
+    # The pod reused its port before the collector took the old
+    # connection's anchor: the new one starts `opening`, not closed.
+    ct = interpreter.ConntrackTable()
+    nat = interpreter.NatState(masq_ip=int(ipaddress.IPv4Address(_NODE)))
+    pod = ('tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '
+           'dst_port=443, {})')
+    port = self._through("tc_egress", pod.format("syn=true"), ct,
+                         nat).output_packet["src_port"]
+    self._through("tc_egress", pod.format("rst=true"), ct, nat)
+    key = ("tcp", _ip(_NODE), _ip("1.1.1.1"), port, 443)
+    assert ct.entries()[key] & interpreter.CT_RESET
+    self._through("tc_egress", pod.format("syn=true"), ct, nat)
+    assert ct.entries()[key] == (interpreter.CT_TRACKED
+                                 | interpreter.CT_OPENING)
+
+  def test_two_flows_that_start_together_walk_apart(self):
+    # One stride for every flow (the XDP NAT's) made each flow's ports a
+    # stretch of one cycle, and held ports gathered in runs: a pod's
+    # rapid connections were refused with three quarters of the range
+    # free. Flows starting a port apart now share almost none.
+    seen, pair = {}, None
+    for sport in range(32768, 61000):
+      h = interpreter._nat_hash(_ip("10.244.0.10"), _ip("192.0.2.7"),
+                                sport, 443)
+      first = seen.setdefault(h & 0xFFF, h)
+      if first != h and ((first >> 16) - (h >> 16)) % 4096:
+        pair = (first, h)
+        break
+    assert pair is not None
+    a, b = (interpreter.masq_candidates(x) for x in pair)
+    assert a[0] == b[0] and len(set(a) & set(b)) < 8, (a, b)
+
+  def test_a_bench_run_is_not_refused_below_nine_tenths(self):
+    # A pod's ports as Linux gives them to rapid connections to one
+    # server (even steps), replayed: no flow refused while 3,600 of
+    # 4,096 ports are held (the first is at 3,823); with one stride for
+    # every flow, the first was refused at 3,041.
+    nat = interpreter.NatState(masq_ip=1)
+    pod, srv = _ip("10.244.0.10"), _ip("192.0.2.7")
+    for n in range(3600):
+      sport = 32768 + (2 * n) % 28232
+      got = interpreter._claim_moved(
+        nat, ("tcp", srv, 1, 443, sport), ("dnat", pod, sport), True)
+      assert got is not None, n
+
   def test_a_refused_flow_installs_nothing(self):
     nat = interpreter.NatState(masq_ip=1)
     for i in range(8):
@@ -493,13 +623,18 @@ class TestTheCorpusIsNotVacuous:
     ("pass_pod_to_the_internet_leaves_from_the_node",
      "_MASQ_HELPERS_TEMPLATE",
      "    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE",
-     "    __u16 cand = i == 0 ? want : (__u16)(FWL_MASQ_PORT_BASE"),
+     "    __u16 cand = i == 0 ? rv->new_port : (__u16)(FWL_MASQ_PORT_BASE"),
     # A later packet of a flow not recognised as its own: a new port.
     ("pass_a_later_packet_keeps_its_port", "_MASQ_HELPERS_TEMPLATE",
-     "    if (cx && cx->new_addr == rv->new_addr &&\n"
-     "        cx->new_port == rv->new_port && cx->nat_type == rv->nat_type)"
-     " {{",
+     "    if (cx->new_addr == rv->new_addr && cx->new_port == rv->new_port &&\n"
+     "        cx->nat_type == rv->nat_type) {{",
      "    if (0) {{"),
+    # The first free port taken before the flow's own is looked for: a
+    # flow on a later port moved when an earlier one is freed.
+    ("pass_a_flow_keeps_its_port_when_an_earlier_one_is_freed",
+     "_MASQ_HELPERS_TEMPLATE",
+     "      if (!free) free = cand;\n      continue;",
+     "      free = cand;\n      break;"),
     # A refused claim translated anyway.
     ("pass_every_probe_taken_is_refused_and_dropped", "_MASQ_OUT_TEMPLATE",
      "  if (fwl_masq_snat(ctx, &p, me)) return XDP_DROP;",
@@ -573,8 +708,8 @@ class TestIcmpErrorsAreNotVacuous:
     # The error's own ports-0 tuple consulted as an echo reply's.
     real = interpreter.translate_reply
 
-    def outer(packet, decl, nat, endpoints):
-      return real({**packet, "icmp_type": 0}, decl, nat, endpoints)
+    def outer(packet, decl, nat, endpoints, ct=None):
+      return real({**packet, "icmp_type": 0}, decl, nat, endpoints, ct)
     monkeypatch.setattr(interpreter, "translate_reply", outer)
     path = _DIR / "pass_an_icmp_error_is_not_read_as_an_echo_reply.pkt"
     assert _statuses(fwl_runner.run_case(pkt.load(path)))[
@@ -676,7 +811,8 @@ class TestTheRoundTripOnBpf:
     ("10.244.0.10", "pods"), (_NODE, "uplink"),
   ]
 
-  def _run(self, hook, builder, seed_nat=None, tables=None, setup=None):
+  def _run(self, hook, builder, seed_nat=None, tables=None, setup=None,
+           seed_ct=None):
     p = fwl_runner._zone_program(_analyze(_POLICY), "uplink", hook)
     c = emitter.emit(p)
     from fwl import endpoint_addrs as ep
@@ -696,6 +832,8 @@ class TestTheRoundTripOnBpf:
                                struct.pack(">I", _ip(_NODE))}
     if seed_nat:
       map_init["fwl_nat"] = seed_nat
+    if seed_ct:
+      map_init["conntrack"] = seed_ct
     packet = pkt._build_from_spec(builder, None)
     return bpf_runner.run_full(c, packet.raw, map_init, 0, False,
                                netns_setup=setup), c
@@ -723,6 +861,50 @@ class TestTheRoundTripOnBpf:
     got = self._fields(back.output_packet)
     assert (got["dst_ip"], got["dst_port"]) == ("10.244.0.10", 40000)
     assert fwl_runner._checksum_diag(back.output_packet) is None
+
+  def test_the_anchor_is_marked_both_ways(self):
+    # `opening` from the pod's SYN, open from its ACK, its FIN at the
+    # egress object; the server's FIN, and a RST, at the ingress one,
+    # on the anchor the egress object made: closed, so the collector
+    # frees the mapping (a day, when nothing marked it).
+    pod = ('tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '
+           'dst_port=443, {})')
+    out, _ = self._run("tc_egress", pod.format("syn=true"))
+    port = self._fields(out.output_packet)["src_port"]
+    nat = out.nat_maps["fwl_nat"]
+    anchor = (struct.pack(">II", _ip(_NODE), _ip("1.1.1.1"))
+              + struct.pack("<HHB", port, 443, 6) + b"\0\0\0")
+
+    def state(ct):
+      return ct[anchor][16]
+    ct = out.nat_maps["conntrack"]
+    assert state(ct) == 0x81
+    for flags, want in (("ack=true", 0x01), ("fin=true, ack=true", 0x11)):
+      out, _ = self._run("tc_egress", pod.format(flags), seed_nat=nat,
+                         seed_ct=ct)
+      assert self._fields(out.output_packet)["src_port"] == port
+      ct = out.nat_maps["conntrack"]
+      assert state(ct) == want, flags
+    reply = (f'tcp(src_ip="1.1.1.1", dst_ip="{_NODE}", src_port=443, '
+             f'dst_port={port}, {{}})')
+    back, _ = self._run("tc_ingress", reply.format("fin=true, ack=true"),
+                        seed_nat=nat, seed_ct=ct)
+    assert state(back.nat_maps["conntrack"]) == 0x31
+    got = self._fields(back.output_packet)
+    assert (got["dst_ip"], got["dst_port"]) == ("10.244.0.10", 40000)
+    # A plain reply marks nothing; a RST marks the reset.
+    back, _ = self._run("tc_ingress", reply.format("ack=true"),
+                        seed_nat=nat, seed_ct=out.nat_maps["conntrack"])
+    assert state(back.nat_maps["conntrack"]) == 0x11
+    back, _ = self._run("tc_ingress", reply.format("rst=true"),
+                        seed_nat=nat, seed_ct=out.nat_maps["conntrack"])
+    assert state(back.nat_maps["conntrack"]) == 0x15
+    # The pod's SYN on the tuple again, the old anchor not yet taken: a
+    # new connection, `opening` again, on the port it had.
+    again, _ = self._run("tc_egress", pod.format("syn=true"), seed_nat=nat,
+                         seed_ct=back.nat_maps["conntrack"])
+    assert self._fields(again.output_packet)["src_port"] == port
+    assert state(again.nat_maps["conntrack"]) == 0x81
 
   @pytest.mark.parametrize("proto,builder", [
     ("tcp", 'tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '

@@ -1,4 +1,4 @@
-name: "with all eight probes of an IPv6 flow taken the mapping is refused and the packet dropped: no port is left to this pod and server"
+name: "with all 64 probes of an IPv6 flow taken the mapping is refused and the packet dropped: no port is left to this pod and server"
 source_fw: |
   table cluster {
     kind = cidr4
@@ -48,13 +48,69 @@ state:
     masq_ip6: "fc00:f853:ccd:e793::3"
     mappings:
       - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65121, new_ip: "fd00:10:244::11", new_port: 30000, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63506, new_ip: "fd00:10:244::11", new_port: 30001, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 61891, new_ip: "fd00:10:244::11", new_port: 30002, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64372, new_ip: "fd00:10:244::11", new_port: 30003, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62757, new_ip: "fd00:10:244::11", new_port: 30004, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65238, new_ip: "fd00:10:244::11", new_port: 30005, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63623, new_ip: "fd00:10:244::11", new_port: 30006, nat_type: dnat}
-      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62008, new_ip: "fd00:10:244::11", new_port: 30007, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62384, new_ip: "fd00:10:244::11", new_port: 30001, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63743, new_ip: "fd00:10:244::11", new_port: 30002, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65102, new_ip: "fd00:10:244::11", new_port: 30003, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62365, new_ip: "fd00:10:244::11", new_port: 30004, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63724, new_ip: "fd00:10:244::11", new_port: 30005, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65083, new_ip: "fd00:10:244::11", new_port: 30006, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62346, new_ip: "fd00:10:244::11", new_port: 30007, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63705, new_ip: "fd00:10:244::11", new_port: 30008, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65064, new_ip: "fd00:10:244::11", new_port: 30009, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62327, new_ip: "fd00:10:244::11", new_port: 30010, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63686, new_ip: "fd00:10:244::11", new_port: 30011, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65045, new_ip: "fd00:10:244::11", new_port: 30012, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62308, new_ip: "fd00:10:244::11", new_port: 30013, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63667, new_ip: "fd00:10:244::11", new_port: 30014, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65026, new_ip: "fd00:10:244::11", new_port: 30015, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62289, new_ip: "fd00:10:244::11", new_port: 30016, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63648, new_ip: "fd00:10:244::11", new_port: 30017, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65007, new_ip: "fd00:10:244::11", new_port: 30018, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62270, new_ip: "fd00:10:244::11", new_port: 30019, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63629, new_ip: "fd00:10:244::11", new_port: 30020, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64988, new_ip: "fd00:10:244::11", new_port: 30021, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62251, new_ip: "fd00:10:244::11", new_port: 30022, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63610, new_ip: "fd00:10:244::11", new_port: 30023, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64969, new_ip: "fd00:10:244::11", new_port: 30024, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62232, new_ip: "fd00:10:244::11", new_port: 30025, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63591, new_ip: "fd00:10:244::11", new_port: 30026, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64950, new_ip: "fd00:10:244::11", new_port: 30027, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62213, new_ip: "fd00:10:244::11", new_port: 30028, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63572, new_ip: "fd00:10:244::11", new_port: 30029, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64931, new_ip: "fd00:10:244::11", new_port: 30030, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62194, new_ip: "fd00:10:244::11", new_port: 30031, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63553, new_ip: "fd00:10:244::11", new_port: 30032, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64912, new_ip: "fd00:10:244::11", new_port: 30033, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62175, new_ip: "fd00:10:244::11", new_port: 30034, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63534, new_ip: "fd00:10:244::11", new_port: 30035, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64893, new_ip: "fd00:10:244::11", new_port: 30036, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62156, new_ip: "fd00:10:244::11", new_port: 30037, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63515, new_ip: "fd00:10:244::11", new_port: 30038, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64874, new_ip: "fd00:10:244::11", new_port: 30039, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62137, new_ip: "fd00:10:244::11", new_port: 30040, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63496, new_ip: "fd00:10:244::11", new_port: 30041, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64855, new_ip: "fd00:10:244::11", new_port: 30042, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62118, new_ip: "fd00:10:244::11", new_port: 30043, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63477, new_ip: "fd00:10:244::11", new_port: 30044, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64836, new_ip: "fd00:10:244::11", new_port: 30045, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62099, new_ip: "fd00:10:244::11", new_port: 30046, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63458, new_ip: "fd00:10:244::11", new_port: 30047, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64817, new_ip: "fd00:10:244::11", new_port: 30048, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62080, new_ip: "fd00:10:244::11", new_port: 30049, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63439, new_ip: "fd00:10:244::11", new_port: 30050, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64798, new_ip: "fd00:10:244::11", new_port: 30051, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62061, new_ip: "fd00:10:244::11", new_port: 30052, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63420, new_ip: "fd00:10:244::11", new_port: 30053, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64779, new_ip: "fd00:10:244::11", new_port: 30054, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62042, new_ip: "fd00:10:244::11", new_port: 30055, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63401, new_ip: "fd00:10:244::11", new_port: 30056, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64760, new_ip: "fd00:10:244::11", new_port: 30057, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62023, new_ip: "fd00:10:244::11", new_port: 30058, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63382, new_ip: "fd00:10:244::11", new_port: 30059, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64741, new_ip: "fd00:10:244::11", new_port: 30060, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62004, new_ip: "fd00:10:244::11", new_port: 30061, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63363, new_ip: "fd00:10:244::11", new_port: 30062, nat_type: dnat}
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64722, new_ip: "fd00:10:244::11", new_port: 30063, nat_type: dnat}
 
 test_packet:
   builder: tcp6(src_ip="fd00:10:244::10", dst_ip="2001:db8:1::1", src_port=40000, dst_port=443, syn=true)
@@ -64,10 +120,66 @@ expected:
   masq_stats: {}
   nat_mappings:
     - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65121, new_ip: "fd00:10:244::11", new_port: 30000, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63506, new_ip: "fd00:10:244::11", new_port: 30001, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 61891, new_ip: "fd00:10:244::11", new_port: 30002, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64372, new_ip: "fd00:10:244::11", new_port: 30003, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62757, new_ip: "fd00:10:244::11", new_port: 30004, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65238, new_ip: "fd00:10:244::11", new_port: 30005, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63623, new_ip: "fd00:10:244::11", new_port: 30006, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62008, new_ip: "fd00:10:244::11", new_port: 30007, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62384, new_ip: "fd00:10:244::11", new_port: 30001, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63743, new_ip: "fd00:10:244::11", new_port: 30002, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65102, new_ip: "fd00:10:244::11", new_port: 30003, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62365, new_ip: "fd00:10:244::11", new_port: 30004, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63724, new_ip: "fd00:10:244::11", new_port: 30005, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65083, new_ip: "fd00:10:244::11", new_port: 30006, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62346, new_ip: "fd00:10:244::11", new_port: 30007, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63705, new_ip: "fd00:10:244::11", new_port: 30008, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65064, new_ip: "fd00:10:244::11", new_port: 30009, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62327, new_ip: "fd00:10:244::11", new_port: 30010, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63686, new_ip: "fd00:10:244::11", new_port: 30011, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65045, new_ip: "fd00:10:244::11", new_port: 30012, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62308, new_ip: "fd00:10:244::11", new_port: 30013, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63667, new_ip: "fd00:10:244::11", new_port: 30014, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65026, new_ip: "fd00:10:244::11", new_port: 30015, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62289, new_ip: "fd00:10:244::11", new_port: 30016, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63648, new_ip: "fd00:10:244::11", new_port: 30017, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65007, new_ip: "fd00:10:244::11", new_port: 30018, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62270, new_ip: "fd00:10:244::11", new_port: 30019, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63629, new_ip: "fd00:10:244::11", new_port: 30020, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64988, new_ip: "fd00:10:244::11", new_port: 30021, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62251, new_ip: "fd00:10:244::11", new_port: 30022, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63610, new_ip: "fd00:10:244::11", new_port: 30023, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64969, new_ip: "fd00:10:244::11", new_port: 30024, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62232, new_ip: "fd00:10:244::11", new_port: 30025, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63591, new_ip: "fd00:10:244::11", new_port: 30026, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64950, new_ip: "fd00:10:244::11", new_port: 30027, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62213, new_ip: "fd00:10:244::11", new_port: 30028, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63572, new_ip: "fd00:10:244::11", new_port: 30029, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64931, new_ip: "fd00:10:244::11", new_port: 30030, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62194, new_ip: "fd00:10:244::11", new_port: 30031, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63553, new_ip: "fd00:10:244::11", new_port: 30032, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64912, new_ip: "fd00:10:244::11", new_port: 30033, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62175, new_ip: "fd00:10:244::11", new_port: 30034, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63534, new_ip: "fd00:10:244::11", new_port: 30035, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64893, new_ip: "fd00:10:244::11", new_port: 30036, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62156, new_ip: "fd00:10:244::11", new_port: 30037, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63515, new_ip: "fd00:10:244::11", new_port: 30038, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64874, new_ip: "fd00:10:244::11", new_port: 30039, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62137, new_ip: "fd00:10:244::11", new_port: 30040, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63496, new_ip: "fd00:10:244::11", new_port: 30041, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64855, new_ip: "fd00:10:244::11", new_port: 30042, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62118, new_ip: "fd00:10:244::11", new_port: 30043, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63477, new_ip: "fd00:10:244::11", new_port: 30044, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64836, new_ip: "fd00:10:244::11", new_port: 30045, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62099, new_ip: "fd00:10:244::11", new_port: 30046, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63458, new_ip: "fd00:10:244::11", new_port: 30047, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64817, new_ip: "fd00:10:244::11", new_port: 30048, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62080, new_ip: "fd00:10:244::11", new_port: 30049, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63439, new_ip: "fd00:10:244::11", new_port: 30050, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64798, new_ip: "fd00:10:244::11", new_port: 30051, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62061, new_ip: "fd00:10:244::11", new_port: 30052, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63420, new_ip: "fd00:10:244::11", new_port: 30053, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64779, new_ip: "fd00:10:244::11", new_port: 30054, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62042, new_ip: "fd00:10:244::11", new_port: 30055, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63401, new_ip: "fd00:10:244::11", new_port: 30056, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64760, new_ip: "fd00:10:244::11", new_port: 30057, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62023, new_ip: "fd00:10:244::11", new_port: 30058, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63382, new_ip: "fd00:10:244::11", new_port: 30059, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64741, new_ip: "fd00:10:244::11", new_port: 30060, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62004, new_ip: "fd00:10:244::11", new_port: 30061, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63363, new_ip: "fd00:10:244::11", new_port: 30062, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 64722, new_ip: "fd00:10:244::11", new_port: 30063, nat_type: dnat}

@@ -56,8 +56,8 @@ expected:
   bpf_action: allow
   output_packet:
     src_ip6: "fc00:f853:ccd:e793::3"
-    src_port: 63506
+    src_port: 62384
   masq_stats: {masqueraded: 1}
   nat_mappings:
     - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65121, new_ip: "fd00:10:244::11", new_port: 30000, nat_type: dnat}
-    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63506, new_ip: "fd00:10:244::10", new_port: 40000, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 62384, new_ip: "fd00:10:244::10", new_port: 40000, nat_type: dnat}
