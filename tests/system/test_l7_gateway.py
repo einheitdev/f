@@ -187,6 +187,18 @@ Scenarios, each with its control (`--only` picks):
             ahead (`--no-offers-ahead`, as an f-l7 from before): the
             new programs' copies wait for the handoff, and none is
             reset either.
+  decided   connections f-l7 allowed, held open across a reload that
+            moves the rules that allowed them (four to each of two names
+            on an echo server, pinging every 200 ms): a rule added above
+            theirs, one taken out above theirs, one name's own rule
+            taken out while the other's forwards the same way, and one
+            name's rule taken out where it was the only one forwarding
+            its way (the kernel's, beside the other's XDP redirect).
+            Every connection is forwarded to the end the way it was
+            allowed while some entry forwards that way, wherever it
+            moved; none is where none does; and a denied connection that
+            goes on sending after its RST (raw sockets, as attack.py's)
+            never gets a segment to the server.
   quic      HTTP/3 through the same rules (LAYER7_REDESIGN.md § 4): an
             allowed name connects (aioquic's client, QUIC v1 and v2,
             IPv4 and IPv6, and curl --http3-only with its two-Initial
@@ -226,6 +238,7 @@ PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
 QUIC_PEER = os.path.join(HERE, "l7", "quic_peer.py")
 DNS_PEER = os.path.join(HERE, "l7", "dns_peer.py")
 ATTACK = os.path.join(HERE, "l7", "attack.py")
+HELD = os.path.join(HERE, "l7", "held_peer.py")
 # The evasion client's source: on no interface of the client's
 # namespace, so its own stack never answers the server's segments.
 ATTACK_SRC = "10.0.0.3"
@@ -4345,6 +4358,179 @@ def scenario_reload(b):
   check("f-l7 back as it runs", b.start_l7(), b.l7_text()[-2000:])
 
 
+# `decided`: connections f-l7 allowed, kept open across a reload that
+# moves the entries they were decided by. Entry 1 decides a.good, entry
+# 2 b.good, both forwarding by the redirect to wan; each variant moves
+# them, and `gone` takes a.good's rule out, whose way (the redirect) b's
+# rule still forwards by.
+DECIDED_PORT = 9443
+DECIDED_POLICY = """\
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port == 9443 and tls.sni ends_with ".bad.example"
+redirect to wan if pkt.dst_port == 9443 and tls.sni == "a.good.example"
+redirect to wan if pkt.dst_port == 9443 and tls.sni == "b.good.example"
+drop
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+# `way`: a.good forwarded another way than b.good, by the kernel
+# (`allow`; nothing masquerades, the server routes the client's network
+# back through the box), and then its rule taken out: no entry forwards
+# a.good's connections the way they were allowed any more.
+WAYS_POLICY = DECIDED_POLICY.replace(
+    "masquerade if pkt.src_ip in [10.0.0.0/24]\n", "").replace(
+    'redirect to wan if pkt.dst_port == 9443 and tls.sni == "a.good.example"',
+    'allow if pkt.dst_port == 9443 and tls.sni == "a.good.example"')
+_DECIDED_BAD = ('drop if pkt.dst_port == 9443 and tls.sni ends_with '
+                '".bad.example"\n')
+_DECIDED_A = ('redirect to wan if pkt.dst_port == 9443 and tls.sni == '
+              '"a.good.example"\n')
+_WAYS_A = 'allow if pkt.dst_port == 9443 and tls.sni == "a.good.example"\n'
+# (variant, the policy before, the policy after, the names whose
+# connections its rules still forward the way they were allowed, those
+# whose way it takes out).
+DECIDED_VARIANTS = (
+    ("insert", DECIDED_POLICY, DECIDED_POLICY.replace(
+        _DECIDED_BAD, 'drop if pkt.dst_port == 9443 and tls.sni == '
+        '"inserted.example"\n' + _DECIDED_BAD),
+     ("a.good.example", "b.good.example"), ()),
+    ("remove", DECIDED_POLICY, DECIDED_POLICY.replace(_DECIDED_BAD, ""),
+     ("a.good.example", "b.good.example"), ()),
+    ("gone", DECIDED_POLICY, DECIDED_POLICY.replace(_DECIDED_A, ""),
+     ("a.good.example", "b.good.example"), ()),
+    ("way", WAYS_POLICY, WAYS_POLICY.replace(_WAYS_A, ""),
+     ("b.good.example",), ("a.good.example",)),
+)
+assert all(after != before for _, before, after, _, _ in DECIDED_VARIANTS)
+# How long the held connections ping after they opened; the reload
+# comes a second in.
+DECIDED_S = float(os.environ.get("F_L7_DECIDED_S", "7"))
+# What each of `held_peer.py denied`'s pings carries.
+DENIED_MARK = "DENIED-PING"
+DECIDED_NAMES = ("a.good.example", "b.good.example")
+DECIDED_CONNS = 4
+
+
+def decided_round(b, start, nxt, variant, dst, denied=None):
+  """Connections held open across a reload: `start()` puts fwd and f-l7
+  on the base bundle afresh (False if it cannot), then the client holds
+  connections to `dst`'s echo server, and a second in fwd reloads to
+  the bundle `nxt`. `denied`: (namespace, interface) of a capture on the
+  server's link, where a denied raw connection from ATTACK_SRC (the
+  gateway's client) is counted. Returns (the hold's JSON, whether the
+  reload loaded, the denied pings the capture saw or None, the denied
+  client's JSON)."""
+  if not start():
+    return {}, False, None, {}
+  # The echo server, once.
+  if not any(HELD in p.args for p in b.peer_srvs):
+    echo = b.server.popen([sys.executable, HELD, "echo", str(DECIDED_PORT)],
+                          stdout=subprocess.PIPE, text=True)
+    echo.stdout.readline()
+    b.peer_srvs.append(echo)
+  dump = dproc = None
+  cap = os.path.join(b.work, f"decided-{variant}.pcap")
+  if denied is not None:
+    mac = json.loads(b.client.run("ip -j link show cl0").stdout)[0][
+        "address"]
+    sh(f"ip neigh replace {ATTACK_SRC} lladdr {mac} dev lan0")
+    ns, dev = denied
+    dump = ns.popen(["tcpdump", "-i", dev, "-U", "-n", "-w", cap,
+                     f"tcp port {DECIDED_PORT}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    time.sleep(0.5)
+  hold = b.client.popen(
+      [sys.executable, HELD, "hold", dst, str(DECIDED_PORT),
+       ",".join(DECIDED_NAMES), "--conns", str(DECIDED_CONNS),
+       "--seconds", str(DECIDED_S)], stdout=subprocess.PIPE, text=True)
+  if denied is not None:
+    dproc = b.client.popen(
+        ["env", "ATTACK_IF=cl0", sys.executable, HELD, "denied", dst,
+         str(DECIDED_PORT), "x.bad.example", ATTACK_SRC, "--seconds",
+         str(DECIDED_S)], stdout=subprocess.PIPE, text=True)
+    dproc.stdout.readline()
+  ready = hold.stdout.readline().strip()
+  print(f"       {variant}: {ready}")
+  time.sleep(1.0)
+  root = os.path.join(b.work, "fdroot")
+  name = f"decided_{variant}_v"
+  shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+  shutil.copytree(nxt, os.path.join(root, name))
+  try:
+    r = b.control(28, json.dumps({"version": name}).encode(),
+                  timeout_ms=30000)
+  except Exception as e:  # pylint: disable=broad-except
+    r = {"error": repr(e)}
+  out, _ = hold.communicate(timeout=DECIDED_S + 30)
+  try:
+    res = json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    res = {"raw": out[-500:]}
+  passed, dres = None, {}
+  if dproc is not None:
+    dout, _ = dproc.communicate(timeout=DECIDED_S + 30)
+    time.sleep(0.3)
+    dump.terminate()
+    dump.wait(timeout=5)
+    passed = sh(["tcpdump", "-r", cap, "-n", "-A"]).stdout.count(
+        DENIED_MARK)
+    try:
+      dres = json.loads(dout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+      dres = {"raw": dout[-500:]}
+  return res, r.get("status") == "loaded", passed, dres
+
+
+def decided_checks(variant, kept, cut, res, loaded, passed, dres):
+  """The checks of one `decided_round`: every connection of a name in
+  `kept` forwarded to the end, none of one in `cut`, no denied ping
+  through (where there was a denied client)."""
+  check(f"{variant}: the reload loaded", loaded, res)
+  for n in kept:
+    r = res.get(n, {})
+    check(f"{variant}: {n}: every connection forwarded after the reload "
+          f"the way it was allowed ({r.get('alive')} of "
+          f"{r.get('conns')} alive, slowest ping {r.get('max_ms')} ms)",
+          r.get("conns") == DECIDED_CONNS and r.get("alive") == DECIDED_CONNS,
+          r)
+  for n in cut:
+    r = res.get(n, {})
+    check(f"{variant}: {n}: the way it was allowed gone, no connection "
+          f"forwarded to the end ({r.get('alive')} of {r.get('conns')} alive)",
+          r.get("conns") == DECIDED_CONNS and r.get("alive") == 0, r)
+  if passed is not None:
+    check(f"{variant}: the denied connection's later segments never "
+          f"reach the server ({passed} of {dres.get('sent')} did)",
+          passed == 0 and dres.get("sent", 0) > 10, dres)
+
+
+def scenario_decided(b):
+  """Connections decided before a reload, after it: forwarded the way
+  they were allowed, by whichever entry forwards that way, wherever it
+  moved; cut where no entry does any more; a denied connection's later
+  segments never pass."""
+  print("decided: connections f-l7 allowed, across a reload that moves "
+        "their rules")
+  for variant, before, after, kept, cut in DECIDED_VARIANTS:
+    base = b.compile(before, f"decided_{variant}_base")
+    nxt = b.compile(after, f"decided_{variant}")
+
+    def start(base=base):
+      return b.start_fwd(base) and b.start_l7()
+    decided_checks(variant, kept, cut,
+                   *decided_round(b, start, nxt, variant, SERVER4,
+                                  denied=(b.server, "sv0")))
+  check("fwd and f-l7 back on the bench's policy",
+        b.start_fwd(b.compile(POLICY)) and b.start_l7(),
+        b.l7_text()[-2000:])
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -4378,6 +4564,7 @@ SCENARIOS = {
     "proxymasq": scenario_proxymasq,
     "proxies": scenario_proxies,
     "reload": scenario_reload,
+    "decided": scenario_decided,
 }
 EXTRA = {"debug": scenario_debug}
 

@@ -63,6 +63,11 @@ Scenarios (`--only` picks):
             moves onto each bundle's programs; no allowed connection
             ends other than answered, none denied is answered; then the
             same with f-l7 not taking a reload's ruleset ahead.
+  decided   the gateway's `decided` at the pod's veth: the pod's
+            connections allowed by name, held open across a reload that
+            moves the pods' rules by name or takes one out, forwarded
+            the way they were allowed (the pods' `allow`) wherever it
+            moved.
 
 Run as root; it puts itself in network, mount and pid namespaces of its
 own with a private /run, /sys and bpffs (nothing of the host's is
@@ -760,6 +765,62 @@ def scenario_reload(b):
   check("f-l7 back as it runs", b.start_l7(), b.l7_text()[-2000:])
 
 
+# `decided` (the gateway's): the pods' rules by name for the held
+# connections, entry 1 a.good's and entry 2 b.good's, no datapath tail.
+_PODS_BLOCK = POLICY[POLICY.index("@tc_ingress(pods)"):
+                     POLICY.index("@tc_egress(pods)")]
+_DECIDED_BAD = ('drop if pkt.dst_port in [443, 9443] and tls.sni ends_with '
+                '".bad.example"\n')
+_DECIDED_A = ('allow if pkt.dst_port in [443, 9443] and tls.sni == '
+              '"a.good.example"\n')
+DECIDED_POLICY = POLICY.replace(
+    _PODS_BLOCK, "@tc_ingress(pods)\n"
+    # `senders` read still, for the bench's table writes.
+    "drop if pkt.proto == tcp and pkt.dst_port == 7 and not pkt.endpoint "
+    "in senders\n" +
+    _DECIDED_BAD + _DECIDED_A +
+    'allow if pkt.dst_port in [443, 9443] and tls.sni == "b.good.example"\n'
+    "drop\n\n")
+DECIDED_VARIANTS = (
+    ("insert", DECIDED_POLICY.replace(
+        _DECIDED_BAD, 'drop if pkt.dst_port == 9443 and tls.sni == '
+        '"inserted.example"\n' + _DECIDED_BAD),
+     gw.DECIDED_NAMES, ()),
+    ("remove", DECIDED_POLICY.replace(_DECIDED_BAD, ""), gw.DECIDED_NAMES,
+     ()),
+    # a.good's rule taken out: b.good's forwards the same way (allow).
+    ("gone", DECIDED_POLICY.replace(_DECIDED_A, ""), gw.DECIDED_NAMES, ()),
+)
+
+
+def scenario_decided(b):
+  """The gateway's `decided` at a pod's veth: connections the pod's
+  rules by name allowed, held open across a reload that moves those
+  rules, forwarded the way they were allowed wherever it moved."""
+  print("decided: the pod's allowed connections, across a reload that "
+        "moves their rules")
+  base = b.compile(DECIDED_POLICY, "decided_base")
+
+  def start():
+    if not check("fwd on the decided policy", b.start_fwd(base),
+                 b.fwd_text()[-2000:]):
+      return False
+    pod, up, tables = b.attach()
+    return check("the pod and the uplink attached, f-l7 handed the park",
+                 pod.get("ok") is True and up.get("ok") is True and
+                 tables.get("ok") is True and b.start_l7(),
+                 (pod, up, tables, b.l7_text()[-1000:]))
+  for variant, policy, kept, cut in DECIDED_VARIANTS:
+    nxt = b.compile(policy, f"decided_{variant}")
+    gw.decided_checks(variant, kept, cut,
+                      *gw.decided_round(b, start, nxt, variant, SERVER4))
+  bundle = b.compile(POLICY)
+  ok = b.start_fwd(bundle)
+  b.attach()
+  check("fwd and f-l7 back on the bench's policy", ok and b.start_l7(),
+        b.l7_text()[-2000:])
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -773,6 +834,7 @@ SCENARIOS = {
     "tail": scenario_tail,
     "boxegress": scenario_boxegress,
     "reload": scenario_reload,
+    "decided": scenario_decided,
 }
 
 
