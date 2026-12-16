@@ -50,6 +50,7 @@ from f_agent import events as kevents
 from f_agent import fdctl
 from f_agent import firewall
 from f_agent import fqdn
+from f_agent import gateway as gwctl
 from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import incremental
@@ -2212,6 +2213,12 @@ def main(argv=None):
                              optional=kind in OPTIONAL)
                for kind, path, _f, _a in RESOURCES]
   informers += balancer.informers()
+  # Gateway API TLS passthrough (gateway.py): a thread of its own, idle
+  # while no GatewayClass names f's controller.
+  gateways = gwctl.Controller(
+    kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:], timeout=5.0),
+    store, fd, args.node_name, l7=l7_enabled(args.config_dir))
+  informers += gateways.informers()
   if isinstance(allocator, ids.ClusterAllocator):
     informers.append(identity_informer(client, namespace, allocator, store))
   agent = Agent(args, fd, store, rec, allocator, numbers,
@@ -2273,6 +2280,8 @@ def main(argv=None):
     agent.stop.set()
     balancer.stop_event.set()
     balancer.wake.set()
+    gateways.stop_event.set()
+    gateways.wake.set()
     for i in informers:
       i.stop_event.set()
   signal.signal(signal.SIGTERM, stop)
@@ -2286,7 +2295,8 @@ def main(argv=None):
   # network does not wait for them (lb.py waits itself).
   cluster_informers = [i for i in informers
                        if i.kind not in (IDENTITIES, lbctl.POOLS,
-                                         lbctl.LEASES)]
+                                         lbctl.LEASES)
+                       and i not in gateways.informers_held()]
   said = None
   while not kube.wait_synced(cluster_informers, 30):
     if agent.stop.is_set():
@@ -2312,6 +2322,7 @@ def main(argv=None):
     return 0
   rec.adopt()
   balancer.start()
+  gateways.start()
   try:
     agent.run()
   finally:
@@ -2319,6 +2330,9 @@ def main(argv=None):
     balancer.stop_event.set()
     balancer.wake.set()
     balancer.join(timeout=10)
+    gateways.stop_event.set()
+    gateways.wake.set()
+    gateways.join(timeout=10)
     agent.health.close()
     if proxy_endpoint is not None:
       proxy_endpoint.close()

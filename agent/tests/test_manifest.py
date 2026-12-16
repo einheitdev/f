@@ -72,7 +72,8 @@ def _rules(kind, name):
 
 def test_the_agent_may_do_what_loadbalancer_pools_need_and_no_more():
   # lb.py: read the pools, write their status and the Services' status
-  # (never a Service itself), and keep Leases in f-lb only.
+  # (never a Service itself: only gateway.py makes, changes and deletes
+  # the Services of f's Gateways), and keep Leases in f-lb only.
   rules = _rules("ClusterRole", "f-agent")["rules"]
 
   def verbs(group, resource):
@@ -82,7 +83,8 @@ def test_the_agent_may_do_what_loadbalancer_pools_need_and_no_more():
     "get", "list", "watch"]
   assert verbs("f.einheit.dev", "loadbalancerpools/status") == ["patch"]
   assert verbs("", "services/status") == ["patch"]
-  assert verbs("", "services") == ["get", "list", "watch"]
+  assert verbs("", "services") == [
+    "create", "delete", "get", "list", "patch", "watch"]
   assert not verbs("coordination.k8s.io", "leases")
   role = _rules("Role", "f-agent-lb")
   assert role["metadata"]["namespace"] == lease.NAMESPACE
@@ -95,6 +97,24 @@ def test_the_agent_may_do_what_loadbalancer_pools_need_and_no_more():
                                   "name": "f-agent",
                                   "namespace": "kube-system"}]
   assert _rules("Namespace", lease.NAMESPACE)
+
+def test_the_agent_may_do_what_gateways_need_and_no_more():
+  # gateway.py: read the Gateway API's objects f serves, write their
+  # statuses, and the nodes' EndpointSlices of the Gateways' Services;
+  # never a route, a Gateway or a grant itself.
+  rules = _rules("ClusterRole", "f-agent")["rules"]
+
+  def verbs(group, resource):
+    return sorted(v for r in rules if group in r["apiGroups"]
+                  and resource in r["resources"] for v in r["verbs"])
+  group = "gateway.networking.k8s.io"
+  for kind in ("gatewayclasses", "gateways", "tlsroutes", "referencegrants"):
+    assert verbs(group, kind) == ["get", "list", "watch"], kind
+  for kind in ("gatewayclasses", "gateways", "tlsroutes"):
+    assert verbs(group, kind + "/status") == ["patch", "update"], kind
+  assert not verbs(group, "referencegrants/status")
+  assert verbs("discovery.k8s.io", "endpointslices") == [
+    "create", "delete", "get", "list", "update", "watch"]
 
 def test_the_agent_may_open_the_sockets_that_announce():
   # l2.py's packet sockets need NET_RAW; without it no node can

@@ -31,6 +31,7 @@ OPS = {
   "drops": 29,
   "flows": 30,
   "table_forget": 31,
+  "set_gateway": 38,
 }
 
 _MORE = 0x01
@@ -158,6 +159,11 @@ class FdClient:
   def status(self):
     """`fctl status`'s answer."""
     return self.call("status")
+
+  def set_gateway(self, document, digest):
+    """The routes f-l7 serves for the Gateways (gateway.py): fd's
+    `kSetGateway`."""
+    return self.call("set_gateway", {"gateway": document, "digest": digest})
 
   def table_batch(self, ops):
     """Many adds and dels over several tables, all or none."""

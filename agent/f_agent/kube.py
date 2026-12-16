@@ -186,7 +186,7 @@ class Informer(threading.Thread):
 
   def __init__(self, client, path, kind, sink, page_size=500,
                watch_timeout=300, backoff=(0.5, 30.0), stop=None,
-               field_selector=None, optional=False):
+               field_selector=None, optional=False, label_selector=None):
     super().__init__(name=f"informer-{kind}", daemon=True)
     self.client = client
     self.path = path
@@ -197,6 +197,7 @@ class Informer(threading.Thread):
     self.backoff = backoff
     self.stop_event = stop or threading.Event()
     self.field_selector = field_selector
+    self.label_selector = label_selector
     # A collection whose CRD may not be installed: a 404 is an empty
     # list (said once), and the list is tried again at the longest
     # backoff until the CRD appears.
@@ -213,6 +214,8 @@ class Informer(threading.Thread):
     p = dict(extra)
     if self.field_selector:
       p["fieldSelector"] = self.field_selector
+    if self.label_selector:
+      p["labelSelector"] = self.label_selector
     return p
 
   def list_all(self):

@@ -53,6 +53,26 @@ rules:
   - apiGroups: [""]
     resources: [services/status]
     verbs: [patch]
+  # Gateway API TLS passthrough (f_agent/gateway.py): f's GatewayClasses,
+  # their Gateways, the TLSRoutes and ReferenceGrants read, and their
+  # statuses written by the agent holding the controller's Lease; the
+  # LoadBalancer Service that gives a Gateway its address made, changed
+  # and deleted by it (labelled f.einheit.dev/gateway, owned by the
+  # Gateway), and each node's EndpointSlice for it written by that
+  # node's agent. Nothing of it is written while no GatewayClass names
+  # f's controller.
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, tlsroutes, referencegrants]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status, gateways/status, tlsroutes/status]
+    verbs: [patch, update]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [create, patch, delete]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [create, update, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
