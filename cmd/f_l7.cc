@@ -42,6 +42,7 @@
 #include "f/l7/broker.h"
 #include "f/l7/daemon.h"
 #include "f/l7/decided.h"
+#include "f/l7/gateway.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
 #include "f/l7/policy_store.h"
@@ -167,6 +168,7 @@ class Service {
   ~Service() {
     StopWorkers();
     StopTerms();
+    StopGateway();
   }
 
   /// Takes a handoff: the policy, and the maps and sockets.
@@ -265,6 +267,67 @@ class Service {
         held_->hops ? "sent on the forwarded link where there is one"
                     : "sent by the raw sockets");
     return true;
+  }
+
+  /// A gateway update (f/l7/gateway.h, f/l7/handoff.h): the Gateways'
+  /// routes and listeners it carries replace those before, whatever
+  /// ruleset is held. The connections relayed go on.
+  void Gateway(f::l7::Handoff h) {
+    auto cfg = f::l7::ParseGatewayConfig(
+        h.doc.value("gateway", nlohmann::json()));
+    if (!cfg) {
+      spdlog::error("gateway update refused: {}; no Gateway is served",
+                    cfg.error());
+      h.CloseAll();
+      DropGateway();
+      return;
+    }
+    std::vector<f::l7::GatewayListen> listen;
+    for (const auto& l : cfg->listeners) {
+      int fd = h.Fd(std::format("{}{}", f::l7::kFdGateway, l.port));
+      if (fd >= 0) {
+        listen.push_back({.fd = fd, .port = l.port});
+      }
+    }
+    StopGateway();
+    auto next = std::make_unique<GatewayHeld>();
+    next->handoff = std::move(h);
+    next->broker = std::make_unique<f::l7::FdBroker>(
+        next->handoff.Fd(f::l7::kFdGatewayBroker));
+    next->dialer = std::make_unique<f::l7::KernelDialer>(
+        next->broker.get(), &shared_.counters);
+    if (!gw_slot_) {
+      gw_slot_ = std::make_unique<TermSlot>(&shared_, term_limits_);
+    }
+    size_t listeners = listen.size();
+    size_t total = cfg->listeners.size();
+    gw_slot_->term.SetGateway(
+        std::move(listen),
+        std::make_shared<const f::l7::GatewayConfig>(std::move(*cfg)),
+        next->dialer.get());
+    auto old = std::move(gw_held_);
+    gw_held_ = std::move(next);
+    if (old) {
+      old->handoff.CloseAll();
+    }
+    StartGateway();
+    spdlog::info("gateway: serving {} of {} listener(s)", listeners, total);
+  }
+
+  /// fwd is gone: no Gateway listener is accepted on and no new
+  /// connection routed (they reset until fwd hands them again); the
+  /// connections relayed go on.
+  void DropGateway() {
+    if (!gw_slot_) {
+      return;
+    }
+    StopGateway();
+    gw_slot_->term.SetGateway({}, nullptr, nullptr);
+    if (gw_held_) {
+      gw_held_->handoff.CloseAll();
+      gw_held_.reset();
+    }
+    StartGateway();
   }
 
   /// After a handoff, before the workers turn again: every allowed
@@ -540,6 +603,30 @@ class Service {
     }
   }
 
+  /// The Gateway terminator's thread.
+  void StartGateway() {
+    if (!gw_slot_) {
+      return;
+    }
+    gw_stopping_.store(false);
+    gw_slot_->seen.store(NowNs());
+    gw_slot_->running.store(true);
+    gw_slot_->thread = std::thread([this, slot = gw_slot_.get()] {
+      while (!gw_stopping_.load() && !g_stop.load()) {
+        slot->term.Turn(kTermPollMs);
+        slot->seen.store(NowNs());
+      }
+      slot->running.store(false);
+    });
+  }
+
+  void StopGateway() {
+    gw_stopping_.store(true);
+    if (gw_slot_ && gw_slot_->thread.joinable()) {
+      gw_slot_->thread.join();
+    }
+  }
+
   void StopTerms() {
     terms_stopping_.store(true);
     for (auto& t : terms_) {
@@ -653,6 +740,16 @@ class Service {
   f::l7::TermLimits term_limits_;
   std::vector<std::unique_ptr<TermSlot>> terms_;
   std::atomic<bool> terms_stopping_{false};
+  /// Gateway API passthrough: what the last gateway update handed (its
+  /// listeners and broker), and the terminator that serves it.
+  struct GatewayHeld {
+    f::l7::Handoff handoff;
+    std::unique_ptr<f::l7::FdBroker> broker;
+    std::unique_ptr<f::l7::KernelDialer> dialer;
+  };
+  std::unique_ptr<GatewayHeld> gw_held_;
+  std::unique_ptr<TermSlot> gw_slot_;
+  std::atomic<bool> gw_stopping_{false};
   std::string stats_path_;
   std::string health_path_;
   std::vector<std::unique_ptr<Slot>> workers_;
@@ -867,9 +964,17 @@ auto main(int argc, char** argv) -> int {
         service.Prepare(h->doc);
         continue;
       }
+      if (f::l7::IsGatewayUpdate(h->doc)) {
+        service.Gateway(std::move(*h));
+        continue;
+      }
       service.Take(std::move(*h));
     }
     service.SetConnected(false);
+    // The Gateways' listeners are fwd's to hand: with fwd gone, a new
+    // connection is reset, not routed by what fwd may since have taken
+    // away.
+    service.DropGateway();
     ::close(sock);
   }
   heartbeat.join();

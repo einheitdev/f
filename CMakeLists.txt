@@ -429,6 +429,7 @@ add_library(libf-engine STATIC
   src/engine.cc
   src/health.cc
   src/l7_companion.cc
+  src/l7_gateway.cc
   src/l7_host.cc
   src/l7_tables.cc
   src/l7_guard.cc
@@ -491,6 +492,7 @@ add_dependencies(libf-engine f-version)
 set(F_L7_SOURCES
   src/l7/eval.cc
   src/l7/facts.cc
+  src/l7/gateway.cc
   src/l7/http.cc
   src/l7/name.cc
   src/l7/proxy_v2.cc

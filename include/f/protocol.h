@@ -238,6 +238,16 @@ enum class Cmd : uint8_t {
   /// nobody. Answers `{"ok": true, "enabled": ..., "persisted": ...}`
   /// with the status as `kGetL7` gives it.
   kSetL7 = 37,
+  /// Gateway API TLS passthrough (f/l7_gateway.h): `{"gateway": <the
+  /// document, f/l7/gateway.h>, "digest": "<the sender's digest of
+  /// it>"}`, the routes of every Gateway listener this node serves,
+  /// replacing the ones before whole. Answers `{"ok": true}` with the
+  /// gateway's status, or `{"error": ...}` where the document does not
+  /// read or f-l7's handoff is off, with nothing changed. Not
+  /// persisted: f-agent sends it again when `GetStatus`'s
+  /// `l7.handoff.gateway.digest` is not its own. What f-agent's
+  /// Gateway controller sends.
+  kSetGateway = 38,
 };
 
 /// What this daemon's control socket understands, as one number in
@@ -265,6 +275,9 @@ enum class Cmd : uint8_t {
 ///    `kReloadProg` take `source`, the policy source from then on (a
 ///    file split into the directory, or joined back), which a revert
 ///    and the deadline switch back; `GetStatus` says `policy_form`.
+///
+/// 0.19 also added `kSetGateway`, which an older fd answers `unknown
+/// command`.
 ///
 /// 0.18 also added `kGetL7` and `kSetL7`, and `l7` in `GetStatus`,
 /// which an older fd answers `unknown command` and leaves out.

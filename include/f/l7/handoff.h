@@ -44,8 +44,9 @@ inline constexpr uint32_t kHandoffMagic = 0x464C3748u;
 inline constexpr uint32_t kHandoffVersion = 1;
 /// The document's largest size: a ruleset and every table's entries.
 inline constexpr size_t kHandoffMax = size_t{64} << 20;
-/// Descriptors in one handoff, at most.
-inline constexpr size_t kHandoffFdsMax = 32;
+/// Descriptors in one handoff, at most: a gateway update's listeners
+/// (`kGatewayListenersMax`, f/l7/gateway.h) and its broker fit.
+inline constexpr size_t kHandoffFdsMax = 96;
 
 /// Where fwd listens, unless fd.yaml says otherwise.
 inline constexpr std::string_view kHandoffSocket = "/run/f/l7.sock";
@@ -67,6 +68,10 @@ inline constexpr std::string_view kFdDrops = "drops";
 inline constexpr std::string_view kFdListen4 = "listen4.";
 inline constexpr std::string_view kFdListen6 = "listen6.";
 inline constexpr std::string_view kFdBroker = "broker";
+/// Gateway API passthrough (f/l7/gateway.h): the listener of each node
+/// port (`gw.<port>`), and f-l7's end of the gateway's broker pair.
+inline constexpr std::string_view kFdGateway = "gw.";
+inline constexpr std::string_view kFdGatewayBroker = "gwbroker";
 
 /// A descriptor and its name. Who owns it is the caller's business:
 /// `SendHandoff` only lends them to the kernel, `RecvHandoff` returns
@@ -125,6 +130,16 @@ inline constexpr int kRulesetOfferVersion = 1;
 
 /// Whether `doc` is a ruleset offered ahead of a reload.
 auto IsRulesetOffer(const nlohmann::json& doc) -> bool;
+
+/// A gateway update (f/l7_gateway.h): `{"update": "gateway",
+/// "gateway": <the document, f/l7/gateway.h>}` with the listeners
+/// (`kFdGateway` and the port) and `kFdGatewayBroker`. It replaces the
+/// gateway f-l7 serves whole, whatever ruleset it holds, and needs no
+/// handoff before it: a node may serve Gateways and hold no flow.
+inline constexpr std::string_view kUpdateGateway = "gateway";
+
+/// Whether `doc` is a gateway update.
+auto IsGatewayUpdate(const nlohmann::json& doc) -> bool;
 
 /// `policy` with the tables a table update names read again from it:
 /// every table of the ruleset whose `source` the update carries,

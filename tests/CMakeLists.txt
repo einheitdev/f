@@ -30,7 +30,7 @@ foreach(test_source ${test_sources})
       einheit_ui_adapter_fw_views
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(eval|facts|http|proxy_v2|quic|reassembly|segments|table_delta|tls)$")
+  elseif(test_name MATCHES "^test_l7_(eval|facts|gateway|http|proxy_v2|quic|reassembly|segments|table_delta|tls)$")
     # f-l7's core library alone: no engine, no BPF.
     target_link_libraries(${test_name} PRIVATE
       libf-l7

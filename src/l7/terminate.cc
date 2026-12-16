@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <random>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -32,6 +33,9 @@ constexpr uint64_t kNsPerMs = 1'000'000;
 constexpr uint64_t kTagListen4 = 0;
 constexpr uint64_t kTagListen6 = 1;
 constexpr uint64_t kSideUp = 1;
+// A Gateway listener's tag: this bit and its index. Connections never
+// number this high.
+constexpr uint64_t kTagGateway = uint64_t{1} << 63;
 constexpr int kMaxEvents = 64;
 // Connections taken from one listener per turn at most.
 constexpr int kAcceptBurst = 64;
@@ -166,6 +170,18 @@ auto KernelDialer::ToProxy(const Tuple& flow, const Upstream& up)
   return fd;
 }
 
+auto KernelDialer::ToBackend(const Tuple& flow, const ProxyAddr& to)
+    -> std::expected<int, int> {
+  if (broker_ == nullptr) {
+    return std::unexpected(ENOTCONN);
+  }
+  auto fd = broker_->Backend(flow, to);
+  if (fd) {
+    NoDelay(*fd);
+  }
+  return fd;
+}
+
 Terminator::Terminator(Shared* shared, TermLimits limits, Clock clock)
     : shared_(shared), limits_(limits), clock_(std::move(clock)) {
   epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
@@ -218,6 +234,31 @@ void Terminator::Rebind(int listen4, int listen6, CtMaps maps,
   drops_ = drops;
 }
 
+void Terminator::SetGateway(std::vector<GatewayListen> listeners,
+                            std::shared_ptr<const GatewayConfig> config,
+                            Dialer* dialer) {
+  for (const auto& l : gw_listen_) {
+    if (l.fd >= 0) {
+      ::epoll_ctl(epfd_, EPOLL_CTL_DEL, l.fd, nullptr);
+    }
+  }
+  gw_listen_ = std::move(listeners);
+  for (size_t i = 0; i < gw_listen_.size(); ++i) {
+    int fd = gw_listen_[i].fd;
+    if (fd < 0) {
+      continue;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.u64 = kTagGateway | i;
+    ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev);
+  }
+  gw_ = std::move(config);
+  gw_dialer_ = dialer;
+}
+
 void Terminator::Turn(int timeout_ms) {
   std::array<epoll_event, kMaxEvents> events{};
   int n = ::epoll_wait(epfd_, events.data(), kMaxEvents, timeout_ms);
@@ -227,6 +268,13 @@ void Terminator::Turn(int timeout_ms) {
     uint64_t tag = ev.data.u64;
     if (tag == kTagListen4 || tag == kTagListen6) {
       Accept(tag == kTagListen4 ? listen4_ : listen6_);
+      continue;
+    }
+    if ((tag & kTagGateway) != 0) {
+      size_t i = tag & ~kTagGateway;
+      if (i < gw_listen_.size()) {
+        Accept(gw_listen_[i].fd, gw_listen_[i].port);
+      }
       continue;
     }
     Conn* c = Find(tag >> 1);
@@ -250,7 +298,7 @@ auto Terminator::Find(uint64_t id) -> Conn* {
   return it == conns_.end() ? nullptr : &it->second;
 }
 
-void Terminator::Accept(int listener) {
+void Terminator::Accept(int listener, uint16_t gw_port) {
   if (listener < 0) {
     return;
   }
@@ -268,11 +316,16 @@ void Terminator::Accept(int listener) {
     socklen_t llen = sizeof(local);
     ::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen);
     // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
-    Bump(shared_->counters.term_accepted);
+    Bump(gw_port != 0 ? shared_->counters.gw_accepted
+                      : shared_->counters.term_accepted);
     Tuple flow;
     if (!TupleOfAccepted(peer, local, &flow)) {
       Bump(shared_->counters.term_unverified);
       CloseSocket(fd, true);
+      continue;
+    }
+    if (gw_port != 0) {
+      AdmitGateway(fd, flow, gw_port, Now());
       continue;
     }
     Admit(fd, flow, Now());
@@ -349,6 +402,90 @@ void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
     // To a proxy: the name for its header, if it comes soon.
     c.deadline_ns = now + limits_.authority_wait_ns;
   }
+  Update(c);
+}
+
+void Terminator::AdmitGateway(int fd, const Tuple& flow, uint16_t port,
+                              uint64_t now) {
+  Counters& cnt = shared_->counters;
+  // As a terminated connection: the caps the park's waiting flows are
+  // held to, then the name read before anything is decided.
+  if (conns_.size() >= limits_.max_conns ||
+      shared_->TryPend(flow.family, flow.saddr) != Shared::Pend::kOk) {
+    Bump(cnt.term_capped);
+    CloseSocket(fd, true);
+    return;
+  }
+  NoDelay(fd);
+  uint64_t id = next_id_++;
+  Conn& c = conns_[id];
+  cnt.term_open.fetch_add(1, std::memory_order_relaxed);
+  c.id = id;
+  c.client = fd;
+  c.flow = flow;
+  c.gw_port = port;
+  c.pended = true;
+  c.deadline_ns = now + shared_->GetLimits().hello_timeout_ns;
+  Update(c);
+}
+
+void Terminator::DecideGateway(Conn& c, bool deadline, uint64_t now) {
+  Counters& cnt = shared_->counters;
+  auto r = ExtractFacts(c.head);
+  if (r.status != Extraction::kDone) {
+    if (deadline) {
+      // No ClientHello in time: nothing to route by.
+      Bump(cnt.gw_deadline);
+      Bump(cnt.term_deadline);
+      End(c, true);
+      return;
+    }
+    r = FinalFacts(c.head);
+  }
+  Unpend(c);
+  std::string_view name;
+  if (r.facts.sni_status == FieldStatus::kValid) {
+    name = r.facts.sni;
+  }
+  const GatewayListener* listener =
+      gw_ ? gw_->Listener(c.gw_port) : nullptr;
+  const GatewayRoute* route =
+      listener != nullptr ? RouteFor(*listener, name) : nullptr;
+  if (route == nullptr || route->backends.empty()) {
+    // A name no route of the listener takes: reset, never a hang.
+    Bump(cnt.gw_no_route);
+    End(c, true);
+    return;
+  }
+  if (!draw_) {
+    draw_ = [gen = std::make_shared<std::mt19937_64>(
+                 std::random_device{}())] { return (*gen)(); };
+  }
+  const GatewayEndpoint* ep = PickEndpoint(*route, draw_());
+  if (ep == nullptr) {
+    // The share picked has no endpoint (a Service with none ready, a
+    // reference that does not resolve): that share of connections
+    // fails, as the Gateway API says.
+    Bump(cnt.gw_no_backend);
+    End(c, true);
+    return;
+  }
+  ProxyAddr to{.family = ep->family, .addr = ep->addr, .port = ep->port};
+  auto up = gw_dialer_ != nullptr ? gw_dialer_->ToBackend(c.flow, to)
+                                  : std::unexpected(ENOTCONN);
+  if (!up) {
+    Bump(up.error() == kBackendRefused ? cnt.gw_refused
+                                       : cnt.term_connect_failed);
+    End(c, true);
+    return;
+  }
+  Bump(cnt.gw_routed);
+  c.up = *up;
+  c.phase = Phase::kConnecting;
+  c.deadline_ns = now + limits_.connect_timeout_ns;
+  c.to_up = std::move(c.head);
+  c.to_up_off = 0;
+  c.head = {};
   Update(c);
 }
 
@@ -436,6 +573,10 @@ void Terminator::ReadHead(Conn& c, uint64_t now) {
 }
 
 void Terminator::Decide(Conn& c, bool deadline, uint64_t now) {
+  if (c.gw_port != 0) {
+    DecideGateway(c, deadline, now);
+    return;
+  }
   Counters& cnt = shared_->counters;
   auto policy = shared_->GetPolicy();
   const ZoneRules* zone = nullptr;

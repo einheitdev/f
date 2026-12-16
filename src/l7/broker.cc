@@ -51,6 +51,9 @@ auto OpOf(uint8_t v) -> std::optional<BrokerOp> {
   if (v == static_cast<uint8_t>(BrokerOp::kProxy)) {
     return BrokerOp::kProxy;
   }
+  if (v == static_cast<uint8_t>(BrokerOp::kBackend)) {
+    return BrokerOp::kBackend;
+  }
   return std::nullopt;
 }
 
@@ -85,8 +88,9 @@ auto DecodeBrokerRequest(std::span<const uint8_t> bytes)
   if (!op || (family != kFamilyIpv4 && family != kFamilyIpv6)) {
     return std::nullopt;
   }
-  // A proxy request names an upstream of a family; no other names one.
-  bool proxy = *op == BrokerOp::kProxy;
+  // A proxy or backend request names an upstream (the backend's
+  // endpoint) of a family; no other names one.
+  bool proxy = *op == BrokerOp::kProxy || *op == BrokerOp::kBackend;
   if (proxy != (up_family == kFamilyIpv4 || up_family == kFamilyIpv6) ||
       (!proxy && up_family != 0)) {
     return std::nullopt;
@@ -213,6 +217,17 @@ auto FdBroker::Proxy(const Tuple& flow, const ProxyAddr& up)
     -> std::expected<int, int> {
   OpenedLeg leg;
   int err = Ask({.op = BrokerOp::kProxy, .flow = flow, .upstream = up}, &leg);
+  if (err != 0) {
+    return std::unexpected(err);
+  }
+  return leg.fd;
+}
+
+auto FdBroker::Backend(const Tuple& flow, const ProxyAddr& to)
+    -> std::expected<int, int> {
+  OpenedLeg leg;
+  int err =
+      Ask({.op = BrokerOp::kBackend, .flow = flow, .upstream = to}, &leg);
   if (err != 0) {
     return std::unexpected(err);
   }

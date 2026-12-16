@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
@@ -842,6 +843,270 @@ TEST(L7Terminate, TheTupleOfAnAcceptedConnection) {
   // Mixed families are no connection.
   SockaddrOf(kFamilyIpv4, testing::V4(10, 0, 0, 2), 1, &peer);
   EXPECT_FALSE(TupleOfAccepted(peer, local, &t));
+}
+
+// Gateway API passthrough (f/l7/gateway.h): a listener standing in for
+// a Gateway's node port, two local servers for two backends, and a
+// dialer that connects a backend's endpoint to the server of its port.
+class GatewayDialer : public Dialer {
+ public:
+  auto Onward(const Tuple& /*flow*/) -> std::expected<int, int> override {
+    return std::unexpected(EPERM);
+  }
+  auto ToProxy(const Tuple& /*flow*/, const Upstream& /*up*/)
+      -> std::expected<int, int> override {
+    return std::unexpected(EPERM);
+  }
+  auto ToBackend(const Tuple& flow, const ProxyAddr& to)
+      -> std::expected<int, int> override {
+    {
+      std::lock_guard lock(mu);
+      asked.push_back(to.port);
+      from_port = flow.dport;
+    }
+    if (refuse) {
+      return std::unexpected(kBackendRefused);
+    }
+    LocalDialer d;
+    return d.Start(to.port);
+  }
+  auto Asked() -> std::vector<uint16_t> {
+    std::lock_guard lock(mu);
+    return asked;
+  }
+  bool refuse = false;
+  std::mutex mu;
+  std::vector<uint16_t> asked;
+  uint16_t from_port = 0;
+};
+
+class GatewayTerminatorTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    listener_ = Listen(&port_);
+    one_ = Listen(&one_port_);
+    two_ = Listen(&two_port_);
+  }
+
+  void TearDown() override {
+    stop_.store(true);
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    term_.reset();
+    for (int fd : {listener_, one_, two_}) {
+      ::close(fd);
+    }
+  }
+
+  /// The routes: `one.example.test` to the first server, any other name
+  /// under `example.test` split 3:1 between the two, `nothing.test` to
+  /// a share with no endpoint, and the rest reset.
+  auto Routes() -> json {
+    auto ep = [](uint16_t port) {
+      return json{{"address", "127.0.0.1"}, {"port", port}};
+    };
+    return json{
+        {"v", 1},
+        {"listeners",
+         {{{"port", port_},
+           {"name", "app/gw:443"},
+           {"routes",
+            {{{"route", "app/one"},
+              {"host", "one.example.test"},
+              {"backends",
+               {{{"weight", 1}, {"endpoints", {ep(one_port_)}}}}}},
+             {{"route", "app/split"},
+              {"host", "*.example.test"},
+              {"backends",
+               {{{"weight", 3}, {"endpoints", {ep(one_port_)}}},
+                {{"weight", 1}, {"endpoints", {ep(two_port_)}}}}}},
+             {{"route", "app/none"},
+              {"host", "nothing.test"},
+              {"backends", {{{"weight", 1}}}}},
+             {{"route", ""}, {"host", "*"}, {"backends", json::array()}}}}}}}};
+  }
+
+  void Start(const json& routes, Limits limits = {}) {
+    shared_ = std::make_unique<Shared>(limits);
+    auto cfg = ParseGatewayConfig(routes);
+    ASSERT_TRUE(cfg.has_value()) << cfg.error();
+    term_ = std::make_unique<Terminator>(shared_.get(), TermLimits{});
+    term_->SetDraw([this] { return draws_.fetch_add(uint64_t{1} << 32); });
+    term_->SetGateway({{.fd = listener_, .port = port_}},
+                      std::make_shared<const GatewayConfig>(std::move(*cfg)),
+                      &dialer_);
+    thread_ = std::thread([this] {
+      while (!stop_.load()) {
+        term_->Turn(10);
+      }
+    });
+  }
+
+  /// A client to the listener sending a ClientHello for `name`; the
+  /// backend server's end of it when one is reached, else -1.
+  auto Through(std::string_view name, int* client) -> int {
+    *client = ConnectTo(port_);
+    if (*client < 0) {
+      return -1;
+    }
+    SendAll(*client, testing::TypicalHello(name));
+    return -1;
+  }
+
+  static auto Eventually(const std::function<bool()>& cond) -> bool {
+    for (int i = 0; i < 200; ++i) {
+      if (cond()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return cond();
+  }
+
+  static auto Count(const std::atomic<uint64_t>& c) -> uint64_t {
+    return c.load();
+  }
+
+  uint16_t port_ = 0;
+  uint16_t one_port_ = 0;
+  uint16_t two_port_ = 0;
+  int listener_ = -1;
+  int one_ = -1;
+  int two_ = -1;
+  GatewayDialer dialer_;
+  std::atomic<uint64_t> draws_{0};
+  std::unique_ptr<Shared> shared_;
+  std::unique_ptr<Terminator> term_;
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+};
+
+TEST_F(GatewayTerminatorTest, ANameGoesToItsRoutesBackendBytesUnchanged) {
+  Start(Routes());
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  int b = AcceptFrom(one_);
+  ASSERT_GE(b, 0) << "the route's backend was not connected to";
+  // The ClientHello arrives as the client sent it: no header, nothing
+  // rewritten.
+  auto hello = testing::TypicalHello("one.example.test");
+  EXPECT_EQ(ReadN(b, hello.size()), hello);
+  // Both ways, then a half-close passed on.
+  SendAll(b, Text("server says"));
+  EXPECT_EQ(ReadN(c, 11), Text("server says"));
+  SendAll(c, Text("client says"));
+  EXPECT_EQ(ReadN(b, 11), Text("client says"));
+  ::shutdown(c, SHUT_WR);
+  EXPECT_EQ(EndOf(b), 0);
+  ::close(b);
+  EXPECT_EQ(EndOf(c), 0);
+  ::close(c);
+  EXPECT_EQ(dialer_.from_port, port_)
+      << "fwd is asked by the listener's node port";
+  EXPECT_TRUE(Eventually([&] {
+    return Count(shared_->counters.gw_routed) == 1 &&
+           Count(shared_->counters.gw_accepted) == 1;
+  }));
+}
+
+TEST_F(GatewayTerminatorTest, AWildcardSplitsByWeight) {
+  Start(Routes());
+  // Draws step through the four slots of 3:1: three to the first
+  // server, one to the second, per four connections.
+  std::map<uint16_t, int> got;
+  for (int i = 0; i < 8; ++i) {
+    int c = -1;
+    Through(std::format("n{}.example.test", i), &c);
+    ASSERT_GE(c, 0);
+    ASSERT_TRUE(Eventually([&] { return dialer_.Asked().size() ==
+                                        static_cast<size_t>(i + 1); }));
+    uint16_t to = dialer_.Asked().back();
+    int b = AcceptFrom(to == one_port_ ? one_ : two_);
+    ASSERT_GE(b, 0);
+    got[to]++;
+    ::close(b);
+    ::close(c);
+  }
+  EXPECT_EQ(got[one_port_], 6);
+  EXPECT_EQ(got[two_port_], 2);
+}
+
+TEST_F(GatewayTerminatorTest, ANameNoRouteTakesIsResetNotHeld) {
+  Start(Routes());
+  for (std::string_view name : {"other.test", "example.test"}) {
+    int c = -1;
+    Through(name, &c);
+    ASSERT_GE(c, 0);
+    EXPECT_EQ(EndOf(c), ECONNRESET) << name;
+    ::close(c);
+  }
+  EXPECT_TRUE(dialer_.Asked().empty());
+  EXPECT_EQ(Count(shared_->counters.gw_no_route), 2u);
+}
+
+TEST_F(GatewayTerminatorTest, AListenerWithoutRoutesResets) {
+  auto routes = Routes();
+  routes["listeners"][0]["routes"] = json::array();
+  Start(routes);
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+}
+
+TEST_F(GatewayTerminatorTest, AShareWithNoEndpointResets) {
+  Start(Routes());
+  int c = -1;
+  Through("nothing.test", &c);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.gw_no_backend), 1u);
+}
+
+TEST_F(GatewayTerminatorTest, ALegFwdRefusesResets) {
+  dialer_.refuse = true;
+  Start(Routes());
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.gw_refused), 1u);
+}
+
+TEST_F(GatewayTerminatorTest, NoHelloBeforeTheDeadlineIsAReset) {
+  Limits limits;
+  limits.hello_timeout_ns = 200'000'000;
+  Start(Routes(), limits);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.gw_deadline), 1u);
+}
+
+TEST_F(GatewayTerminatorTest, NoGatewayNoConnection) {
+  Start(Routes());
+  stop_.store(true);
+  thread_.join();
+  // fwd gone: no listener, no routes; a connection already queued is
+  // reset when its hello comes.
+  term_->SetGateway({{.fd = listener_, .port = port_}}, nullptr, nullptr);
+  stop_.store(false);
+  thread_ = std::thread([this] {
+    while (!stop_.load()) {
+      term_->Turn(10);
+    }
+  });
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

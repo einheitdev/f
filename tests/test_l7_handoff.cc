@@ -178,6 +178,18 @@ TEST(L7HandoffTest, PolicyRefusesAMissingTableUnlessWritable) {
   EXPECT_FALSE(PolicyOf({{"ruleset", "{}"}}).has_value());
 }
 
+// A gateway update (f/l7_gateway.h): told apart from a handoff, a
+// table update and a ruleset offered ahead.
+TEST(L7HandoffTest, AGatewayUpdateIsToldApart) {
+  nlohmann::json g = {{"update", "gateway"}, {"gateway", {{"v", 1}}}};
+  EXPECT_TRUE(IsGatewayUpdate(g));
+  EXPECT_FALSE(IsTableUpdate(g));
+  EXPECT_FALSE(IsRulesetOffer(g));
+  EXPECT_FALSE(IsGatewayUpdate({{"update", "ruleset"}}));
+  EXPECT_FALSE(IsGatewayUpdate({{"gateway", {{"v", 1}}}}));
+  EXPECT_FALSE(IsGatewayUpdate(nlohmann::json::array()));
+}
+
 // A ruleset offered ahead of a reload: told apart from a handoff and a
 // table update, and read as a handoff's ruleset and tables are.
 TEST(L7HandoffTest, ARulesetOfferedAheadReadsAsAHandoffsPolicy) {

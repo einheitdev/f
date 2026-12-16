@@ -389,6 +389,9 @@ void L7Host::DropPeer() {
   CloseFd(&peer_drops_fd_);
   broker_.Stop();
   CloseFd(&peer_broker_fd_);
+  // The Gateways' listeners go with f-l7: a SYN to a node port is reset
+  // by the kernel until it is back (fail closed).
+  gateway_.Disconnected();
   // `proxy to`: a connection the listeners took and f-l7 never
   // accepted would wait for an f-l7 that may not come; reset it now.
   // One that comes later queues for the next f-l7, until the heartbeat
@@ -772,6 +775,8 @@ void L7Host::OnListen() {
   }
   spdlog::info("f-l7 connected (pid {}, uid {})", cred.pid, cred.uid);
   SendOffer();
+  // The Gateways it serves, whether or not the policy holds flows.
+  gateway_.Connected(peer_fd_);
 }
 
 void L7Host::OnPeer() {
@@ -947,6 +952,7 @@ auto L7Host::Status() const -> nlohmann::json {
             {"transparent_rules", routes_.Proxies().size()},
             {"broker_refused", broker_.Refused()},
             {"drained", drained_}}},
+          {"gateway", gateway_.Status()},
           {"socket", settings_.socket},
           {"last_error", last_error_}};
 }

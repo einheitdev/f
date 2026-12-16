@@ -30,9 +30,14 @@
 ///   leg's own tuple so the proxy's replies go up to the box, and only
 ///   where they can come back (the upstream on the box, or out of a
 ///   port with the tc companion other than the client's own).
+/// - `kBackend`, a Gateway API passthrough connection's leg to the
+///   backend its route picked (f/l7/gateway.h), which fwd connects from
+///   the node's own address, no mark, only to an endpoint some route of
+///   the listener the connection came in by (its destination port, a
+///   node port fwd listens on for that listener) may send it to.
 ///
 /// So a compromised f-l7 can reach no destination but a terminated
-/// flow's own and the declared proxies, and binds no address but a
+/// flow's own, the declared proxies and the Gateways' backends, and binds no address but a
 /// terminated flow's client's. A request and a reply are fixed records
 /// in host order; a reply carries the socket, connecting, by
 /// `SCM_RIGHTS`.
@@ -61,6 +66,8 @@ enum class BrokerOp : uint8_t {
   /// The leg to an upstream (above). 2 was the destruction of a
   /// TIME_WAIT socket, which fwd now does on its own.
   kProxy = 3,
+  /// A Gateway passthrough connection's leg to its backend (above).
+  kBackend = 4,
 };
 
 /// An upstream's address, as a request names it.
@@ -74,7 +81,7 @@ struct ProxyAddr {
 
 /// A request: the op, the flow (`saddr`:`sport` the client,
 /// `daddr`:`dport` the destination it asked for), and for `kProxy` the
-/// upstream.
+/// upstream, for `kBackend` the backend's endpoint.
 struct BrokerRequest {
   BrokerOp op = BrokerOp::kOnward;
   uint32_t id = 0;
@@ -107,6 +114,10 @@ inline constexpr int32_t kOnwardRouteRefused = EXDEV;
 inline constexpr int32_t kProxyFamilyRefused = EAFNOSUPPORT;
 inline constexpr int32_t kProxyRouteRefused = EXDEV;
 inline constexpr int32_t kProxyTupleTaken = EADDRINUSE;
+
+/// `BrokerReply::error` for a Gateway backend's leg (`kBackend`) fwd
+/// refused: the endpoint is none the listener's routes name.
+inline constexpr int32_t kBackendRefused = EPERM;
 
 /// A reply: 0 or an errno, and what fwd did on the way.
 struct BrokerReply {
@@ -150,6 +161,14 @@ class SocketBroker {
   /// `BrokerOp::kProxy`: `flow`'s leg to `up`, or an errno.
   virtual auto Proxy(const Tuple& flow, const ProxyAddr& up)
       -> std::expected<int, int> = 0;
+  /// `BrokerOp::kBackend`: `flow`'s leg to the Gateway backend `to`, or
+  /// an errno (ENOTSUP where the broker does not do them).
+  virtual auto Backend(const Tuple& flow, const ProxyAddr& to)
+      -> std::expected<int, int> {
+    (void)flow;
+    (void)to;
+    return std::unexpected(ENOTSUP);
+  }
 };
 
 /// The client over the pair fwd handed: one request at a time, each
@@ -162,6 +181,8 @@ class FdBroker : public SocketBroker {
   explicit FdBroker(int fd) : fd_(fd) {}
   auto Onward(const Tuple& flow) -> std::expected<OpenedLeg, int> override;
   auto Proxy(const Tuple& flow, const ProxyAddr& up)
+      -> std::expected<int, int> override;
+  auto Backend(const Tuple& flow, const ProxyAddr& to)
       -> std::expected<int, int> override;
 
  private:

@@ -31,6 +31,7 @@
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
 #include "f/flow_events.h"
+#include "f/l7_gateway.h"
 #include "f/l7_guard.h"
 #include "f/l7_local.h"
 #include "f/l7_status.h"
@@ -150,6 +151,13 @@ class L7Host {
     broker_.SetOnwardPorts(std::move(ports));
   }
 
+  /// Gateway API passthrough (f/l7_gateway.h): the routes f-agent
+  /// sent (`Cmd::kSetGateway`), served by f-l7 while it is connected.
+  auto SetGateway(const nlohmann::json& request)
+      -> std::expected<void, std::string> {
+    return gateway_.Set(request);
+  }
+
   /// The descriptors the engine's loop polls; -1 when there is none.
   [[nodiscard]] auto ListenFd() const -> int { return listen_fd_; }
   [[nodiscard]] auto PeerFd() const -> int { return peer_fd_; }
@@ -255,6 +263,7 @@ class L7Host {
                  const std::string& bundle_dir) -> bool;
 
   L7LinkGuard guard_;
+  L7Gateway gateway_;
   L7Listeners listeners_;
   L7Routes routes_{KernelNetlink()};
   L7Lookup lookup_;

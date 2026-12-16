@@ -60,6 +60,12 @@ TEST(ProtocolTest, TheEndpointAndLoadVerbsHaveTheirOwnNumbers) {
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableForget), 31);
 }
 
+TEST(ProtocolTest, TheGatewayVerbHasItsOwnNumber) {
+  // f-agent's Gateway controller speaks it without linking this header
+  // (agent/f_agent/fdctl.py).
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kSetGateway), 38);
+}
+
 TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
   // 1, 2, 6, 7 and 8 were kApplyConfig, kGetCounters, kGetFirewall,
   // kGetRules and kClearCounters. Handing one of those numbers to a new

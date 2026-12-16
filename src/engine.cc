@@ -410,6 +410,26 @@ auto SetL7(Engine& e, const std::string& payload) -> std::string {
   return out.dump();
 }
 
+// `kSetGateway`: the Gateways' routes f-l7 serves on this node.
+auto SetGateway(Engine& e, const std::string& payload) -> std::string {
+  const json q = json::parse(payload, nullptr, false);
+  if (!e.l7.Enabled()) {
+    return json{{"error",
+                 "Layer 7 (f-l7's handoff) is off on this node: no "
+                 "Gateway is served. Nothing was changed"}}
+        .dump();
+  }
+  if (auto taken = e.l7.SetGateway(q); !taken) {
+    return json{{"error", std::format("gateway refused: {}. Nothing was "
+                                      "changed",
+                                      taken.error())}}
+        .dump();
+  }
+  return json{{"ok", true},
+              {"gateway", e.l7.Status().value("gateway", json::object())}}
+      .dump();
+}
+
 // `kConntrackDelete`: forget every flow, or the one a 5-tuple names.
 auto ConntrackDelete(Engine& e, const std::string& payload)
     -> std::string {
@@ -606,6 +626,8 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return GetL7(e, req_str.substr(1));
     case Cmd::kSetL7:
       return SetL7(e, req_str.substr(1));
+    case Cmd::kSetGateway:
+      return SetGateway(e, req_str.substr(1));
     case Cmd::kSetLogLevel: {
       const std::string level = req_str.substr(1);
       if (!ApplyLogLevel(level)) {

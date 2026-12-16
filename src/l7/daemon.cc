@@ -201,6 +201,12 @@ auto CounterValues(const Counters& c)
       {"term_closed", v(c.term_closed)},
       {"term_reset", v(c.term_reset)},
       {"term_open", c.term_open.load(std::memory_order_relaxed)},
+      {"gw_accepted", v(c.gw_accepted)},
+      {"gw_routed", v(c.gw_routed)},
+      {"gw_no_route", v(c.gw_no_route)},
+      {"gw_no_backend", v(c.gw_no_backend)},
+      {"gw_refused", v(c.gw_refused)},
+      {"gw_deadline", v(c.gw_deadline)},
   };
 }
 

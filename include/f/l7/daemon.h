@@ -311,6 +311,18 @@ struct Counters {
   std::atomic<uint64_t> term_tw_destroyed{0};
   std::atomic<uint64_t> term_closed{0};
   std::atomic<uint64_t> term_reset{0};
+  /// Gateway API passthrough (f/l7/gateway.h): connections accepted on
+  /// a Gateway's node port, sent to a backend, reset for a name no
+  /// route takes, for a share with no endpoint, for a leg fwd refused,
+  /// and at the hello deadline. Their relay is counted with the
+  /// terminated connections' (`term_closed`, `term_reset`,
+  /// `term_connect_failed`, `term_open`).
+  std::atomic<uint64_t> gw_accepted{0};
+  std::atomic<uint64_t> gw_routed{0};
+  std::atomic<uint64_t> gw_no_route{0};
+  std::atomic<uint64_t> gw_no_backend{0};
+  std::atomic<uint64_t> gw_refused{0};
+  std::atomic<uint64_t> gw_deadline{0};
   std::atomic<int64_t> term_open{0};
 };
 
