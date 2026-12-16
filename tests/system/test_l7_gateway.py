@@ -209,6 +209,13 @@ Scenarios, each with its control (`--only` picks):
             handshake times against the box with no rule by name (no
             probe timeout added); f-l7 gone, a new flow held. Needs a
             Python with aioquic (`--quic-python`), else it is skipped.
+  natmove   the XDP masquerade's ports (no rule by name): pairs of LAN
+            clients on one source port to one server, the second of
+            each moved to a port of the NAT's own; the first ended, its
+            mapping is freed within 45 s (with `tcp_closed` 1 s), and
+            the second's later segments keep the port it was moved to:
+            none reset. Twice, the uplink's rules reading conntrack and
+            reading none (only the de-NAT sees the server's FIN).
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -4526,6 +4533,143 @@ def scenario_decided(b):
         b.l7_text()[-2000:])
 
 
+# `natmove`: pairs of LAN clients on one source port to one server
+# through the XDP masquerade. The first of a pair keeps its port, the
+# second is moved to one of the NAT's own; once the first has ended and
+# its mapping is freed, the second's later segments must keep the port
+# they were moved to (the server knows no connection on the other).
+NATMOVE_PORT = 7700
+# Below the client namespace's ephemeral range (32768-60999), so no
+# socket another scenario left behind holds one of them.
+NATMOVE_FIRST_PORT = 20000
+NATMOVE_PAIRS = int(os.environ.get("F_NATMOVE_PAIRS", "16"))
+COLLIDE = os.path.join(HERE, "l7", "collide_peer.py")
+# How long a finished flow's mapping may take to be freed, here: its
+# anchor closed (`tcp_closed`, 1 s on this bench) and swept (every
+# second), then the mapping idle for the collector's grace window
+# (30 s), swept again.
+NATMOVE_FREED_S = 45.0
+# The uplink as the bench has it, stateful (its probe reads the
+# server's FIN and RST on the reply), and with no conntrack read at
+# all, where only the NAT's own de-NAT sees them.
+NATMOVE_POLICIES = (
+    ("stateful", NOL7_POLICY),
+    ("stateless", """\
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+masquerade if pkt.src_ip in [10.0.0.0/24]
+redirect to wan
+
+@xdp(wan)
+redirect to lan if pkt.proto == tcp and pkt.src_ip == 203.0.113.2
+drop
+"""),
+)
+
+
+def natmove_mappings(b):
+  """The XDP NAT's mappings of connections to the natmove echo server,
+  as {(client address, client port): [translated port, ...]}."""
+  out = {}
+  for t in b.control(10).get("translations", []):
+    if (t.get("orig_src") == SERVER4 and
+        t.get("orig_src_port") == NATMOVE_PORT and t.get("type") == "snat"):
+      out.setdefault((t.get("new_addr"), t.get("new_port")), []).append(
+          t.get("orig_dst_port"))
+  return out
+
+
+def natmove_round(b, tag, policy):
+  """One round of `natmove` on `policy`: the pairs opened, the first of
+  each closed, its mapping awaited, the second pinged."""
+  print(f"natmove ({tag}): {NATMOVE_PAIRS} pairs of clients on one "
+        f"source port, the first ended")
+  if not check(f"{tag}: fwd loads the policy",
+               b.start_fwd(b.compile(policy, f"natmove_{tag}"), l7=False),
+               b.fwd_text()[-2000:]):
+    return
+  for setting in (b"tcp_closed:1", b"gc_interval:1"):
+    check(f"{tag}: conntrack {setting.decode()}",
+          b.control(16, setting).get("ok"), setting)
+  ports = [NATMOVE_FIRST_PORT + i for i in range(NATMOVE_PAIRS)]
+  a_src, b_src = "10.0.0.2", CLIENT_2
+  cl = b.client.popen(
+      [sys.executable, COLLIDE, "pairs", SERVER4, str(NATMOVE_PORT), a_src,
+       b_src, "--first-port", str(ports[0]), "--pairs", str(NATMOVE_PAIRS)],
+      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+  def say(cmd):
+    cl.stdin.write(cmd + "\n")
+    cl.stdin.flush()
+    try:
+      return json.loads(cl.stdout.readline())
+    except ValueError:
+      return {}
+  try:
+    try:
+      ready = json.loads(cl.stdout.readline())
+    except ValueError:
+      ready = {}
+    check(f"{tag}: every connection opens and echoes",
+          ready.get("opened") == {"ok": 2 * NATMOVE_PAIRS}, ready)
+    maps = natmove_mappings(b)
+    moved = {p: maps.get((b_src, p), []) for p in ports}
+    check(f"{tag}: the first of each pair keeps its port",
+          all(maps.get((a_src, p)) == [p] for p in ports), maps)
+    check(f"{tag}: the second is moved to one of the NAT's ports",
+          all(len(m) == 1 and m[0] != p and m[0] >= 49152
+              for p, m in moved.items()), moved)
+    closed = say("close")
+    check(f"{tag}: the first of each pair closes cleanly",
+          closed.get("closed") == {"ok": NATMOVE_PAIRS}, closed)
+    t0 = time.monotonic()
+    freed = None
+    while time.monotonic() - t0 < NATMOVE_FREED_S:
+      maps = natmove_mappings(b)
+      if not any((a_src, p) in maps for p in ports):
+        freed = time.monotonic() - t0
+        break
+      time.sleep(1.0)
+    left = sum(1 for p in ports if (a_src, p) in maps)
+    check(f"{tag}: the finished connections' mappings are freed within "
+          f"{NATMOVE_FREED_S:.0f} s ({left} of {NATMOVE_PAIRS} left, "
+          f"{'took ' + format(freed, '.1f') + ' s' if freed else 'waited'})",
+          freed is not None)
+    pinged = say("ping")
+    ends = pinged.get("pinged", {})
+    check(f"{tag}: the second of every pair keeps its port and is not "
+          f"reset ({ends.get('ok', 0)} ok, {ends.get('reset', 0)} reset "
+          f"of {NATMOVE_PAIRS})", ends == {"ok": NATMOVE_PAIRS}, pinged)
+    maps = natmove_mappings(b)
+    check(f"{tag}: each second connection is on the port it was moved "
+          f"to, and on no other",
+          all(maps.get((b_src, p)) == moved[p] for p in ports),
+          {p: (moved[p], maps.get((b_src, p))) for p in ports})
+  finally:
+    if cl.poll() is None:
+      cl.kill()
+    cl.wait()
+
+
+def scenario_natmove(b):
+  """Two LAN clients on one source port to one server: the second is
+  moved to another port, and keeps it once the first has ended and its
+  mapping is freed; the first's mapping is freed soon after it ends,
+  whether or not the uplink's rules read conntrack."""
+  if not any(str(NATMOVE_PORT) in p.args for p in b.peer_srvs):
+    echo = b.server.popen([sys.executable, HELD, "echo", str(NATMOVE_PORT)],
+                          stdout=subprocess.PIPE, text=True)
+    echo.stdout.readline()
+    b.peer_srvs.append(echo)
+  for tag, policy in NATMOVE_POLICIES:
+    natmove_round(b, tag, policy)
+  check("fwd and f-l7 back on the bench's policy",
+        b.start_fwd(b.compile(POLICY)) and b.start_l7(),
+        b.l7_text()[-2000:])
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -4560,6 +4704,7 @@ SCENARIOS = {
     "proxies": scenario_proxies,
     "reload": scenario_reload,
     "decided": scenario_decided,
+    "natmove": scenario_natmove,
 }
 EXTRA = {"debug": scenario_debug}
 
