@@ -1,7 +1,7 @@
-/// @file l7_gateway.cc
-/// @brief fwd's half of Gateway API TLS passthrough (f/l7_gateway.h).
+/// @file l7_gateway_host.cc
+/// @brief fwd's half of Gateway API TLS passthrough (f/l7_gateway_host.h).
 
-#include "f/l7_gateway.h"
+#include "f/l7_gateway_host.h"
 
 #include <fcntl.h>
 #include <netinet/in.h>

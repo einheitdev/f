@@ -1,9 +1,9 @@
-// fwd's half of Gateway API passthrough (f/l7_gateway.h): the document
+// fwd's half of Gateway API passthrough (f/l7_gateway_host.h): the document
 // taken or refused, the listeners made only while f-l7 is connected and
 // handed to it, closed when it goes, and the broker that connects a
 // leg only to an endpoint the listener's routes name.
 
-#include "f/l7_gateway.h"
+#include "f/l7_gateway_host.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

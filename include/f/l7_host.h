@@ -31,7 +31,7 @@
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
 #include "f/flow_events.h"
-#include "f/l7_gateway.h"
+#include "f/l7_gateway_host.h"
 #include "f/l7_guard.h"
 #include "f/l7_local.h"
 #include "f/l7_status.h"
@@ -151,7 +151,7 @@ class L7Host {
     broker_.SetOnwardPorts(std::move(ports));
   }
 
-  /// Gateway API passthrough (f/l7_gateway.h): the routes f-agent
+  /// Gateway API passthrough (f/l7_gateway_host.h): the routes f-agent
   /// sent (`Cmd::kSetGateway`), served by f-l7 while it is connected.
   auto SetGateway(const nlohmann::json& request)
       -> std::expected<void, std::string> {

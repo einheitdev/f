@@ -37,7 +37,8 @@
 ///   node port fwd listens on for that listener) may send it to.
 ///
 /// So a compromised f-l7 can reach no destination but a terminated
-/// flow's own, the declared proxies and the Gateways' backends, and binds no address but a
+/// flow's own, the declared proxies and the Gateways' backends, and binds
+/// no address but a
 /// terminated flow's client's. A request and a reply are fixed records
 /// in host order; a reply carries the socket, connecting, by
 /// `SCM_RIGHTS`.

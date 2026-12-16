@@ -131,7 +131,7 @@ inline constexpr int kRulesetOfferVersion = 1;
 /// Whether `doc` is a ruleset offered ahead of a reload.
 auto IsRulesetOffer(const nlohmann::json& doc) -> bool;
 
-/// A gateway update (f/l7_gateway.h): `{"update": "gateway",
+/// A gateway update (f/l7_gateway_host.h): `{"update": "gateway",
 /// "gateway": <the document, f/l7/gateway.h>}` with the listeners
 /// (`kFdGateway` and the port) and `kFdGatewayBroker`. It replaces the
 /// gateway f-l7 serves whole, whatever ruleset it holds, and needs no

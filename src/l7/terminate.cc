@@ -458,8 +458,8 @@ void Terminator::DecideGateway(Conn& c, bool deadline, uint64_t now) {
     return;
   }
   if (!draw_) {
-    draw_ = [gen = std::make_shared<std::mt19937_64>(
-                 std::random_device{}())] { return (*gen)(); };
+    auto gen = std::make_shared<std::mt19937_64>(std::random_device()());
+    draw_ = [gen] { return (*gen)(); };
   }
   const GatewayEndpoint* ep = PickEndpoint(*route, draw_());
   if (ep == nullptr) {

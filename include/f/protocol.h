@@ -238,7 +238,7 @@ enum class Cmd : uint8_t {
   /// nobody. Answers `{"ok": true, "enabled": ..., "persisted": ...}`
   /// with the status as `kGetL7` gives it.
   kSetL7 = 37,
-  /// Gateway API TLS passthrough (f/l7_gateway.h): `{"gateway": <the
+  /// Gateway API TLS passthrough (f/l7_gateway_host.h): `{"gateway": <the
   /// document, f/l7/gateway.h>, "digest": "<the sender's digest of
   /// it>"}`, the routes of every Gateway listener this node serves,
   /// replacing the ones before whole. Answers `{"ok": true}` with the

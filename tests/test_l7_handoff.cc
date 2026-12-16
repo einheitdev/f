@@ -178,7 +178,7 @@ TEST(L7HandoffTest, PolicyRefusesAMissingTableUnlessWritable) {
   EXPECT_FALSE(PolicyOf({{"ruleset", "{}"}}).has_value());
 }
 
-// A gateway update (f/l7_gateway.h): told apart from a handoff, a
+// A gateway update (f/l7_gateway_host.h): told apart from a handoff, a
 // table update and a ruleset offered ahead.
 TEST(L7HandoffTest, AGatewayUpdateIsToldApart) {
   nlohmann::json g = {{"update", "gateway"}, {"gateway", {{"v", 1}}}};

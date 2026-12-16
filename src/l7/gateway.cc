@@ -34,7 +34,8 @@ auto OnlyKeys(const Json& obj, std::initializer_list<std::string_view> known,
 }
 
 auto UnsignedAt(const Json& obj, std::string_view key, uint64_t max,
-                const std::string& where) -> std::expected<uint64_t, std::string> {
+                const std::string& where)
+    -> std::expected<uint64_t, std::string> {
   auto it = obj.find(key);
   // A whole number, signed or not as the writer had it, never below 0.
   if (it == obj.end() || !it->is_number_integer() ||
@@ -105,7 +106,8 @@ auto ParseBackend(const Json& b, const std::string& where)
         kGatewayEndpointsMax));
   }
   for (size_t i = 0; i < eps->size(); ++i) {
-    auto e = ParseEndpoint(eps->at(i), std::format("{}.endpoints[{}]", where, i));
+    auto e =
+        ParseEndpoint(eps->at(i), std::format("{}.endpoints[{}]", where, i));
     if (!e) {
       return std::unexpected(e.error());
     }

@@ -1,4 +1,4 @@
-/// @file l7_gateway.h
+/// @file l7_gateway_host.h
 /// @brief fwd's half of Gateway API TLS passthrough (f/l7/gateway.h):
 /// the routes f-agent sends (`Cmd::kSetGateway`), a listener on the
 /// node for each Gateway listener, handed to f-l7, and the broker that
@@ -24,8 +24,8 @@
 ///   address (a plain socket, no mark, no bind) to an endpoint some
 ///   route of the listener at the flow's destination port names
 ///   (`ListenerReaches`), and nothing else.
-#ifndef INCLUDE_F_L7_GATEWAY_FWD_H_
-#define INCLUDE_F_L7_GATEWAY_FWD_H_
+#ifndef INCLUDE_F_L7_GATEWAY_HOST_H_
+#define INCLUDE_F_L7_GATEWAY_HOST_H_
 
 #include <atomic>
 #include <cstdint>
@@ -158,4 +158,4 @@ class L7Gateway {
 
 }  // namespace f
 
-#endif  // INCLUDE_F_L7_GATEWAY_FWD_H_
+#endif  // INCLUDE_F_L7_GATEWAY_HOST_H_
