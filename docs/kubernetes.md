@@ -832,6 +832,64 @@ lifted 10.244.1.5 from web-guard's banned on node kind-worker2
 - **`proxy to`** ([above](#handing-connections-to-a-proxy)) hands the selected pods' connections to a proxy by port, destination and name; a connection it ends on the node and does not hand over goes on from the node's address, not the pod's; from the node's address to the proxy; failing closed, and saying so, where a node cannot hand them over.
 - **One Event per node** for a refused version, and one more from each new agent pod on it: a policy every node refuses is reported by every node, and again after each rollout of f.
 
+## Gateway API: TLS passthrough
+
+*Since 0.18*, branch `l7/tlsroute`. f is a Gateway API implementation for one kind of route: `TLSRoute` on a `TLS` listener in `Passthrough` mode. A connection to the Gateway's address is sent, by the name its ClientHello asks for, to a backend Service's endpoints, with its TLS session untouched: the backend's certificate, the backend's keys, f reading nothing past the name. It needs Layer 7 on the nodes (`kubectl f install --l7`, the chart's `l7.enabled`) and a load balancer that gives a Service of type LoadBalancer an address (f's own [LoadBalancerPool](loadbalancer.md), MetalLB, or a cloud's).
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: f
+spec:
+  controllerName: f.einheit.dev/gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: shop
+spec:
+  gatewayClassName: f
+  listeners:
+    - name: tls
+      port: 443
+      protocol: TLS
+      tls: {mode: Passthrough}
+      allowedRoutes:
+        namespaces: {from: All}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: api
+  namespace: shop
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [api.example.com]
+  rules:
+    - backendRefs:
+        - {name: api, port: 443, weight: 9}
+        - {name: api-canary, port: 443, weight: 1}
+```
+
+The Gateway API's CRDs come from its release (`kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml`; `TLSRoute` is in the standard channel since 1.5). `kubectl get gateway -n shop edge` shows the address once it is programmed; a client connecting to it with `api.example.com` as its server name reaches `api` nine times in ten and `api-canary` once.
+
+**What f serves, and what it says it does not:**
+
+- **Listeners.** `TLS` in `Passthrough` mode, on any port. Any other protocol (`HTTP`, `HTTPS`, `TCP`, `UDP`) is `Accepted: False`, `UnsupportedProtocol`, and `tls.mode: Terminate` (the default when `tls` is left out) is `UnsupportedValue`: f does not terminate TLS. Two listeners on one port of different protocols or modes are both `ProtocolConflict`, two with one hostname `HostnameConflict`. A listener's `allowedRoutes.kinds` may name `TLSRoute` alone (another kind is `ResolvedRefs: False`, `InvalidRouteKinds`); `allowedRoutes.namespaces` is honoured (`Same`, `All`, `Selector`). A Gateway whose every listener is refused is `Accepted: False`; `spec.addresses` is not supported (`Programmed: False`, `AddressNotUsable`): the address comes from the load balancer. A Gateway mixing a TLS passthrough listener with HTTP listeners is served for the TLS one only; give the HTTP listeners to a proxy's Gateway ([ingress.md](ingress.md)).
+- **Routes.** A route attaches to the listeners its `parentRefs` name (`sectionName`, `port`) that allow it and whose hostname intersects one of its own (`NoMatchingParent`, `NotAllowedByListeners`, `NoMatchingListenerHostname` otherwise). A name is matched exactly or by a wildcard (`*.example.com` takes `a.example.com` and `a.b.example.com`, never `example.com`). The most specific listener hostname decides first, then within it the most specific route hostname as the route wrote it, then the oldest route, then by namespace and name, as the Gateway API orders them; a name the chosen listener takes and none of its routes do is reset, as is a name no listener takes and a ClientHello with no name.
+- **Backends.** `backendRefs` are Services (another kind is `ResolvedRefs: False`, `InvalidKind`), with a `port`; one in another namespace needs a `ReferenceGrant` there from `TLSRoute`s of the route's namespace (`RefNotPermitted` without, `BackendNotFound` for one that does not exist). Weights split connections between them; within one, its ready endpoints share evenly. The share of a reference that does not resolve, or of a Service with no ready endpoint, is reset: the route is still attached, as the Gateway API says.
+
+**How a connection goes.** The Gateway's address is a LoadBalancer Service the agent makes (`f-gw-<gateway>-<hash>`, in the Gateway's namespace, owned by it and deleted with it, labelled `f.einheit.dev/gateway`; the Gateway's `spec.infrastructure` labels and annotations are carried over, so a load balancer reads what it needs there). Its endpoints are the nodes, at a node port of f's own per listener port (29000 to 29999): f's Services translation sends a connection to the Gateway's address there, from outside the cluster, from a pod, or from a node, as for any LoadBalancer Service. On every node with Layer 7, `fd` listens on those node ports and f-l7 accepts the connection, reads its ClientHello's name, picks a backend by the routes and the weights, and connects to it **from the node's own address**; it then moves the bytes both ways unchanged. The node port is open on every node with Layer 7 (`<node address>:<node port>` reaches the Gateway too, as a NodePort would): keep 29000 to 29999 free of host-network listeners.
+
+- **The backend sees a node's address**, never the client's: the connection to it is the node's. A NetworkPolicy isolating the backends must admit the nodes (an `ipBlock` of the nodes' addresses; a node's traffic to its own pods is always admitted). PROXY protocol to the backend is not sent.
+- **Every byte passes f-l7 in user space** on the node that accepted it (as `proxy to`'s relay does): not the datapath's speed. f-l7 holds the connections; a restart of f-l7, or of the f pod, resets those on its node.
+- **Fail closed.** While f-l7 is gone on a node, `fd` does not listen on the node ports there (a SYN is reset by the node's kernel, and connections it had queued are reset), and the node's EndpointSlice for the Gateway goes not ready, so the Services translation sends new connections to the other nodes. A node without Layer 7 is never an endpoint. With no node serving it, the Gateway is `Programmed: False` (`Pending`).
+- **Status** is written by one agent at a time (the Lease `f-lb/gateway`). `kubectl exec -n kube-system ds/f -c fd -- fctl status` says under `l7.handoff.gateway` which node ports the node listens on and what its broker connected and refused; f-l7's counters `gw_accepted`, `gw_routed`, `gw_no_route`, `gw_no_backend`, `gw_refused`, `gw_deadline` say what became of each connection.
+
+**Verified** on kind, natively routed and through the tunnel, both families (`tests/e2e/kind_gateway.py`), and with the Gateway API's own conformance suite for `TLSRoute` ([kubernetes-internals.md § Gateway API TLSRoute](kubernetes-internals.md#gateway-api-tlsroute)).
+
 ## Operating
 
 **Seeing what f does.**
@@ -1104,5 +1162,5 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **LoadBalancer addresses** (*since 0.16*; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.
 - **hostPort** is not served: a pod's `hostPort` is ignored, without an error. Expose a controller through a LoadBalancer or NodePort Service, or run it on the host network ([ingress.md](ingress.md#hostport-is-not-served)).
-- **Beyond a CNI:** name-based TLS and HTTP policy since 0.18 ([Names in TLS](#names-in-tls)); no per-request HTTP policy (methods, paths, headers); hand-off of pods' connections to a proxy of yours, by port, destination and name, since 0.18 ([Handing connections to a proxy](#handing-connections-to-a-proxy)); no Ingress controller or Gateway API implementation of its own (not even TLS passthrough by SNI, `TLSRoute`, which the hand-off's terminate path could carry: [kubernetes-internals.md § Gateway API TLSRoute](kubernetes-internals.md#gateway-api-tlsroute-not-built) says what it would take): f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
+- **Beyond a CNI:** name-based TLS and HTTP policy since 0.18 ([Names in TLS](#names-in-tls)); no per-request HTTP policy (methods, paths, headers); hand-off of pods' connections to a proxy of yours, by port, destination and name, since 0.18 ([Handing connections to a proxy](#handing-connections-to-a-proxy)); no Ingress controller, and of the Gateway API only `TLSRoute` passthrough since 0.18 ([Gateway API: TLS passthrough](#gateway-api-tls-passthrough)): f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).

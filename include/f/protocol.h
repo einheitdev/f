@@ -276,7 +276,7 @@ enum class Cmd : uint8_t {
 ///    file split into the directory, or joined back), which a revert
 ///    and the deadline switch back; `GetStatus` says `policy_form`.
 ///
-/// 0.19 also added `kSetGateway`, which an older fd answers `unknown
+/// 0.18 also added `kSetGateway`, which an older fd answers `unknown
 /// command`.
 ///
 /// 0.18 also added `kGetL7` and `kSetL7`, and `l7` in `GetStatus`,

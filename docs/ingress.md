@@ -1,6 +1,6 @@
 # Ingress controllers and Gateways on f
 
-f is not an HTTP proxy and does not become one. It reads no Host header, terminates no TLS and has no Ingress controller or Gateway API implementation of its own. HTTP routing is the work of a proxy that runs in pods; f is the network under it and the firewall in front of it. This page is how that fits together with the two proxies it was verified with: **ingress-nginx** (the `Ingress` API) and **Envoy Gateway** (the Gateway API). *Since 0.16*; [Verified](#verified) has the versions, the date and what was checked.
+f is not an HTTP proxy and does not become one. It reads no Host header, terminates no TLS and has no Ingress controller of its own; of the Gateway API it serves `TLSRoute` passthrough alone, by the name a connection asks for, since 0.18 ([kubernetes.md § Gateway API: TLS passthrough](kubernetes.md#gateway-api-tls-passthrough)). HTTP routing is the work of a proxy that runs in pods; f is the network under it and the firewall in front of it. This page is how that fits together with the two proxies it was verified with: **ingress-nginx** (the `Ingress` API) and **Envoy Gateway** (the Gateway API). *Since 0.16*; [Verified](#verified) has the versions, the date and what was checked.
 
 | | who does it |
 |---|---|
@@ -374,7 +374,7 @@ The e2e script passed all 17 of its checks on 2026-12-06 in three shapes: withou
 
 ## Limits
 
-- **No L7 in f.** No HTTP-aware policy, no Ingress controller, no Gateway API implementation. A FirewallPolicy sees addresses, ports and TCP flags, never a Host header or a path.
+- **No HTTP in f.** No HTTP-aware policy, no Ingress controller, of the Gateway API only `TLSRoute` passthrough (a Gateway with HTTP listeners is a proxy's). A FirewallPolicy sees addresses, ports and TCP flags, never a Host header or a path.
 - **hostPort is not served**, silently ([above](#hostport-is-not-served)).
 - **No PROXY protocol** from f ([The client's address](#the-clients-address)).
 - **One node carries a pool address's traffic**, and with it all of the proxy's ([loadbalancer.md § Limits of f's pools](loadbalancer.md#limits-of-fs-pools)). Spreading it over nodes needs BGP, which f does not speak yet, or a load balancer in front.
