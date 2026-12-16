@@ -26,6 +26,9 @@ def test_the_held_connection_asks_twice_on_one_connection():
   assert line.count("busybox nc") == 1 and line.endswith("10.96.0.7 80")
   assert line.count("GET /hostname HTTP/1.1") == 2
   assert "sleep 12" in line
+  # No idle timeout on nc (it would close the connection while it
+  # waits); the whole is bounded past the wait instead.
+  assert "nc -w" not in line and "timeout 32 busybox nc" in line
   # The second closes it, so nc ends when the server answers.
   assert line.index("Connection: close") > line.index("sleep 12")
 

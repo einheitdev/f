@@ -371,12 +371,16 @@ def unready_workload(node):
 def held_script(ip, hold=HOLD):
   """A shell line for a client pod: one TCP connection to `ip`:80, a
   request on it, `hold` seconds of nothing, a second request on the
-  same connection. Prints both answers."""
+  same connection. Prints both answers.
+
+  busybox nc's `-w` is an idle timeout, which would close the connection
+  during the wait: `timeout` bounds the whole instead, so a connection
+  that hangs ends with what it got."""
   first = r"GET /hostname HTTP/1.1\r\nHost: unready\r\n\r\n"
   last = (r"GET /hostname HTTP/1.1\r\nHost: unready\r\n"
           r"Connection: close\r\n\r\n")
   return (f"(printf '{first}'; sleep {hold}; printf '{last}'; sleep 5) "
-          f"| busybox nc -w 10 {ip} 80")
+          f"| timeout {hold + 20} busybox nc {ip} 80")
 
 
 def answered(output, name):
