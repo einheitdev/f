@@ -748,20 +748,19 @@ def scenario_reload(b):
     eps = listed.get("endpoints", listed)
     return sorted(e.get("endpoint", e.get("ifname", "")) for e in
                   (eps.values() if isinstance(eps, dict) else eps))
-  # A pod's rapid connections through the masquerade stall now and
-  # then (a few in a thousand time out at 5 s, with no reload at all,
-  # at 07890ce6 too): a stall is not a reset, which is what is counted.
-  stalls = 0.03
+  # Every allowed connection answered, none timed out: the pod's rapid
+  # connections through the masquerade once found every port the
+  # masquerade probed taken, a few in a thousand (`fwl_masq_walk`).
   gw.reload_checks("offered ahead",
                    *gw.reload_round(b, tail, plain, "rla", streams),
-                   ahead=True, allowed=allowed, denied=denied, stalls=stalls)
+                   ahead=True, allowed=allowed, denied=denied)
   check("both endpoints still attached", len(moved()) >= 2, moved())
   if not check("f-l7 back without offers ahead",
                b.start_l7("--no-offers-ahead"), b.l7_text()[-2000:]):
     return
   gw.reload_checks("the handoff awaited",
                    *gw.reload_round(b, tail, plain, "rlb", streams),
-                   ahead=False, allowed=allowed, denied=denied, stalls=stalls)
+                   ahead=False, allowed=allowed, denied=denied)
   check("f-l7 back as it runs", b.start_l7(), b.l7_text()[-2000:])
 
 

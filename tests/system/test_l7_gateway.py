@@ -4284,11 +4284,9 @@ def reload_round(b, tail, plain, tag, streams):
 
 
 def reload_checks(label, outs, answers, before, after, ahead,
-                  allowed=("good",), denied=("bad",), stalls=0.0):
+                  allowed=("good",), denied=("bad",)):
   """The checks of one `reload_round`: every stream in `allowed` all
-  answered, none in `denied` answered. `stalls`: the share of an
-  allowed stream's connections that may time out (a stall the bench
-  shows with no reload at all), never one reset."""
+  answered (none reset, none timed out), none in `denied` answered."""
   def grew(k):
     return after.get(k, 0) - before.get(k, 0)
   check(f"{label}: every reload loaded",
@@ -4296,14 +4294,11 @@ def reload_checks(label, outs, answers, before, after, ahead,
         answers)
   for key in allowed:
     out = outs[key]
-    ends = dict(out.get("ends", {}))
+    ends = out.get("ends", {})
     total = out.get("total", 0)
-    stalled = ends.pop("TimeoutError", 0) if stalls else 0
     check(f"{label}: {out.get('sni')}: no allowed connection reset or lost "
-          f"across {RELOADS} reloads ({total} connections"
-          + (f", {stalled} stalled" if stalls else "") + ")",
-          total >= 50 and set(ends) == {"ok"}
-          and stalled <= stalls * total, out)
+          f"across {RELOADS} reloads ({total} connections)",
+          total >= 50 and set(ends) == {"ok"}, out)
   for key in denied:
     out = outs[key]
     ends = out.get("ends", {})
