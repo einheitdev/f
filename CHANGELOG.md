@@ -88,6 +88,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 ### Security
 
 - **f-l7 runs under a seccomp filter of its own** ([docs/security.md](docs/security.md#filtering-by-name-f-l7-on-an-appliance)). Installed before it reads a byte and before its first thread, wherever it runs: `bpf(2)` only for map lookups and updates and the ring buffers' object information (a program load, a map create, an attach or any other command answers EPERM), `socket(2)` only for `AF_UNIX`, threads but no new process, and a system call off its allow-list kills it (SIGSYS; the zone's fail mode decides held connections until it is back). f-l7 does not start without the filter; `--seccomp log` logs instead of killing, for a new platform.
+- **The seal on f-l7's frames into a generic-XDP port is drawn again when `fd` starts and every ten minutes** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#where-f-l7s-packets-leave)). It was drawn once and kept until its pin was gone, so a seal that ever reached a wire would have let a LAN host send frames past the zone's rules for as long as the box ran. `fwl_l7_seal` now has two slots: the link guard seals with the new one, the zone's program also takes the one it replaced for two seconds, so a frame sealed just before a draw is not held. The map changes shape: `fd` makes a new one on its next start (a reload of a newer bundle by an `fd` that has not restarted is refused, and the running policy stays).
 
 ## [0.17.0] - 2026-12-11
 

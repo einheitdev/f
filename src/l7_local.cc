@@ -201,17 +201,28 @@ auto EraseInject(int fd, uint32_t ifindex) -> int {
   return -errno;
 }
 
-auto ReadSeal(int fd) -> std::optional<Seal> {
-  const uint32_t slot = 0;
+auto ReadSeal(int fd, uint32_t slot) -> std::optional<Seal> {
   Seal seal{};
   if (bpf_map_lookup_elem(fd, &slot, seal.data()) != 0) return std::nullopt;
   return seal;
 }
 
-auto WriteSeal(int fd, const Seal& seal) -> int {
-  const uint32_t slot = 0;
+auto WriteSeal(int fd, uint32_t slot, const Seal& seal) -> int {
   return bpf_map_update_elem(fd, &slot, seal.data(), BPF_ANY) == 0 ? 0
                                                                    : -errno;
+}
+
+auto IsNoSeal(const Seal& seal) -> bool {
+  return std::ranges::all_of(seal, [](uint8_t b) { return b == 0; });
+}
+
+// A new seal from `ops.random`; all zero is no seal and is drawn again.
+auto DrawSeal(const InjectSealOps& ops) -> std::optional<Seal> {
+  Seal seal{};
+  do {
+    if (!ops.random(&seal)) return std::nullopt;
+  } while (IsNoSeal(seal));
+  return seal;
 }
 
 auto RandomSeal(Seal* out) -> bool {
@@ -297,20 +308,62 @@ auto KernelInjectSealOps() -> InjectSealOps {
 
 auto EnsureInjectSeal(int fd, const InjectSealOps& ops) -> std::string {
   if (fd < 0) return "";
-  const auto have = ops.read(fd);
+  const auto have = ops.read(fd, l7::kSealCurrent);
   if (!have) return "the map cannot be read";
-  if (std::ranges::any_of(*have, [](uint8_t b) { return b != 0; })) {
-    return "";
-  }
-  Seal seal{};
-  // All zero is no seal: a draw of all zero is drawn again.
-  do {
-    if (!ops.random(&seal)) return "no random bytes";
-  } while (std::ranges::all_of(seal, [](uint8_t b) { return b == 0; }));
-  if (int err = ops.write(fd, seal); err != 0) {
+  if (!IsNoSeal(*have)) return "";
+  const auto seal = DrawSeal(ops);
+  if (!seal) return "no random bytes";
+  if (int err = ops.write(fd, l7::kSealCurrent, *seal); err != 0) {
     return std::format("writing it failed: {}", std::strerror(-err));
   }
   return "";
+}
+
+auto RotateInjectSeal(int fd, const InjectSealOps& ops) -> std::string {
+  if (fd < 0) return "";
+  const auto have = ops.read(fd, l7::kSealCurrent);
+  if (!have) return "the map cannot be read";
+  const auto seal = DrawSeal(ops);
+  if (!seal) return "no random bytes";
+  // The one in use first: from the moment the guard seals with the new
+  // one, the zone's program takes either.
+  if (!IsNoSeal(*have)) {
+    if (int err = ops.write(fd, l7::kSealPrevious, *have); err != 0) {
+      return std::format("keeping the previous one failed: {}",
+                         std::strerror(-err));
+    }
+  }
+  if (int err = ops.write(fd, l7::kSealCurrent, *seal); err != 0) {
+    return std::format("writing the new one failed: {}",
+                       std::strerror(-err));
+  }
+  return "";
+}
+
+auto ClearPreviousSeal(int fd, const InjectSealOps& ops) -> std::string {
+  if (fd < 0) return "";
+  if (int err = ops.write(fd, l7::kSealPrevious, Seal{}); err != 0) {
+    return std::format("clearing the previous one failed: {}",
+                       std::strerror(-err));
+  }
+  return "";
+}
+
+auto SealRotation::Tick(int fd, uint64_t now_ns, const InjectSealOps& ops)
+    -> std::string {
+  if (fd < 0) return "";
+  if (keeping_ && drawn_ns_ && now_ns - *drawn_ns_ >= kGraceNs) {
+    // Not tried again on failure: the next draw overwrites the slot.
+    keeping_ = false;
+    return ClearPreviousSeal(fd, ops);
+  }
+  if (drawn_ns_ && now_ns - *drawn_ns_ < kEveryNs) return "";
+  drawn_ns_ = now_ns;
+  auto err = RotateInjectSeal(fd, ops);
+  // Whatever was written to the previous slot is cleared in time, even
+  // when the new one was not written.
+  keeping_ = true;
+  return err;
 }
 
 }  // namespace f

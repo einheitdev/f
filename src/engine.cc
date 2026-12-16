@@ -2227,6 +2227,15 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
       zmq::poll(items, 5, wait);
       e.l7.FlushTables(MonoNowNs());
+      // The seal: a new one at start and every ten minutes, the one it
+      // replaced cleared two seconds later (the loop turns at least
+      // every 100 ms).
+      if (const auto err =
+              e.seal_rotation.Tick(e.zone_bundle.l7_seal_fd, MonoNowNs(),
+                                   KernelInjectSealOps());
+          !err.empty()) {
+        spdlog::warn("Layer 7: the seal: {}", err);
+      }
       // A new interface gets the link guard before anything else, and a
       // deleted one leaves the zone ports' map.
       if (e.l7.GuardLinkFd() >= 0 && (items[4].revents & ZMQ_POLLIN)) {

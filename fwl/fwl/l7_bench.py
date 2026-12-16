@@ -499,10 +499,12 @@ class L7Bench:
     self.map_put(l7_abi.INJECT_MAP, struct.pack("<I", ifindex),
                  bytes([l7_abi.INJECT_GENERIC]))
 
-  def seal(self, value: bytes) -> None:
-    """Writes the seal (`fwl_l7_seal`), as fwd does once."""
+  def seal(self, value: bytes, slot: int = l7_abi.SEAL_CURRENT) -> None:
+    """Writes a seal (`fwl_l7_seal`) into `slot`, as fwd does: the
+    current one, or the previous one it keeps for a moment after it
+    draws a new one (all zero: none)."""
     assert len(value) == l7_abi.SEAL_SIZE
-    self.map_put(l7_abi.SEAL_MAP, struct.pack("<I", 0), value)
+    self.map_put(l7_abi.SEAL_MAP, struct.pack("<I", slot), value)
 
   def heartbeat(self, ns: int) -> None:
     """f-l7's heartbeat: the time it last said it was there (0: never)."""

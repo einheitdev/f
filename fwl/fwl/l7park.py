@@ -205,11 +205,12 @@ struct {{
 }} {l7_abi.INJECT_MAP} SEC(".maps");
 """
 
-# The seal (`l7_abi.SEAL_MAP`), which fwd writes once.
+# The seal (`l7_abi.SEAL_MAP`), which fwd writes: the current one, and
+# the one it replaced while frames sealed with it may still be queued.
 SEAL_DECL = f"""\
 struct {{
   __uint(type, BPF_MAP_TYPE_ARRAY);
-  __uint(max_entries, 1);
+  __uint(max_entries, {l7_abi.SEAL_SLOTS});
   __type(key, __u32);
   __type(value, struct fwl_l7_seal);
 }} {l7_abi.SEAL_MAP} SEC(".maps");
@@ -2211,8 +2212,18 @@ def early(tc: bool = False, udp: bool = False, stamp: int = 0) -> str:
 # park, which held the flow's bytes once already. A host's frame cannot
 # carry the seal, which only fwd and the datapath read, so it goes on to
 # the rules as every frame does. Any other frame costs a few loads and a
-# compare of two lengths; one of the seal's length a lookup and a copy.
+# compare of two lengths; one of the seal's length a copy and up to two
+# lookups. The seal it ends in is the current one or, while fwd keeps it
+# after drawing a new one, the previous: a frame the guard sealed just
+# before the draw may still be queued for this port (`fwl_l7_seal_is`).
 SEALED_HELPER = """\
+static __always_inline int fwl_l7_seal_is(const struct fwl_l7_seal *t,
+                                          __u32 slot) {
+  struct fwl_l7_seal *s = bpf_map_lookup_elem(&fwl_l7_seal, &slot);
+  if (!s || !(s->w[0] | s->w[1])) return 0;
+  return !((t->w[0] ^ s->w[0]) | (t->w[1] ^ s->w[1]));
+}
+
 static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
@@ -2227,13 +2238,12 @@ static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
     return 0;
   __u32 len = (__u32)(data_end - data);
   if (len != 14 + ip + FWL_L7_SEAL_SIZE) return 0;
-  __u32 z = 0;
-  struct fwl_l7_seal *s = bpf_map_lookup_elem(&fwl_l7_seal, &z);
-  if (!s || !(s->w[0] | s->w[1])) return 0;
   struct fwl_l7_seal t;
   if (bpf_xdp_load_bytes(ctx, len - FWL_L7_SEAL_SIZE, &t, sizeof(t)))
     return 0;
-  if ((t.w[0] ^ s->w[0]) | (t.w[1] ^ s->w[1])) return 0;
+  if (!fwl_l7_seal_is(&t, FWL_L7_SEAL_CURRENT) &&
+      !fwl_l7_seal_is(&t, FWL_L7_SEAL_PREVIOUS))
+    return 0;
   // Should the seal not come off, the frame is held as any other: it
   // must not go up with the seal on it.
   if (bpf_xdp_adjust_tail(ctx, -FWL_L7_SEAL_SIZE)) return 0;

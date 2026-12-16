@@ -350,12 +350,17 @@ INJECT_MAP = "fwl_l7_inject"
 INJECT_MAX = 1024
 INJECT_NATIVE = 1
 INJECT_GENERIC = 2
-# The seal (LAYER7_REDESIGN.md § 2.6): 16 random bytes fwd writes once
-# (one slot, an array), which neither f-l7 nor anything off the box can
-# read. The link guard appends them after the IP packet of a frame it
-# turns into a generic-XDP port's ingress, where the Ethernet trailer
-# is (IPv4 and IPv6 cut a frame to the length their header says, so
-# the stack never reads them), and the zone's XDP program, finding a
+# The seal (LAYER7_REDESIGN.md § 2.6): 16 random bytes fwd writes (an
+# array of two slots), which neither f-l7 nor anything off the box can
+# read. The link guard seals with the current one (SEAL_CURRENT); the
+# zone's program takes either, the previous one (SEAL_PREVIOUS) being
+# the one fwd replaced last, kept for frames the guard sealed with it
+# that are still queued, until fwd clears it a moment later (all zero).
+# fwd draws a new seal at its start and every ten minutes. The link
+# guard appends it after the IP packet of a frame it turns into a
+# generic-XDP port's ingress, where the Ethernet trailer is (IPv4 and
+# IPv6 cut a frame to the length their header says, so the stack never
+# reads them), and the zone's XDP program, finding a
 # frame exactly that much longer than its IP packet ending in the
 # seal, cuts it off and passes the frame up untouched, as native XDP
 # never sees such a frame at all. A host sending the same frame cannot
@@ -363,6 +368,9 @@ INJECT_GENERIC = 2
 # nothing passes by it.
 SEAL_MAP = "fwl_l7_seal"
 SEAL_SIZE = 16
+SEAL_SLOTS = 2
+SEAL_CURRENT = 0
+SEAL_PREVIOUS = 1
 # The last frame the link guard refused (one slot), for fwd to name in
 # its log and as a drop event; how many it refused is the
 # `link_refused` slot of the tally.
@@ -668,6 +676,9 @@ def c_defines() -> str:
     f"#define FWL_L7_INJECT_NATIVE {INJECT_NATIVE}",
     f"#define FWL_L7_INJECT_GENERIC {INJECT_GENERIC}",
     f"#define FWL_L7_SEAL_SIZE {SEAL_SIZE}",
+    f"#define FWL_L7_SEAL_SLOTS {SEAL_SLOTS}",
+    f"#define FWL_L7_SEAL_CURRENT {SEAL_CURRENT}",
+    f"#define FWL_L7_SEAL_PREVIOUS {SEAL_PREVIOUS}",
     f"#define FWL_L7_CFG_LINK_MARK {CFG_LINK_MARK}",
     f"#define FWL_L7_CFG_TERMINATE_MARK {CFG_TERMINATE_MARK}",
   ]

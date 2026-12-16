@@ -135,14 +135,18 @@ inline constexpr std::string_view kInjectMap = "fwl_l7_inject";
 inline constexpr uint32_t kInjectMax = 1024;
 inline constexpr uint8_t kInjectNative = 1;
 inline constexpr uint8_t kInjectGeneric = 2;
-/// The seal (`l7_abi.SEAL_MAP`): one slot of 16 random bytes, which fwd
-/// writes once and nothing but the datapath reads. The link guard
-/// appends it to a frame it turns into a generic-XDP port's ingress;
-/// the zone's program takes a frame ending in it, exactly that much
-/// longer than its IP packet, for the guard's and cuts it off. All
-/// zero: no seal.
+/// The seal (`l7_abi.SEAL_MAP`): two slots of 16 random bytes, which fwd
+/// writes and nothing but the datapath reads. The link guard appends
+/// the current one (`kSealCurrent`) to a frame it turns into a
+/// generic-XDP port's ingress; the zone's program takes a frame ending
+/// in it, or in the previous one (`kSealPrevious`, which fwd keeps for
+/// a moment after drawing a new one), exactly that much longer than its
+/// IP packet, for the guard's and cuts it off. All zero: no seal.
 inline constexpr std::string_view kSealMap = "fwl_l7_seal";
 inline constexpr size_t kSealSize = 16;
+inline constexpr uint32_t kSealSlots = 2;
+inline constexpr uint32_t kSealCurrent = 0;
+inline constexpr uint32_t kSealPrevious = 1;
 /// The last frame the link guard refused (`l7_abi.REFUSAL_MAP`), and
 /// the guard's program (`l7_guard.PROGRAM`).
 inline constexpr std::string_view kRefusalMap = "fwl_l7_refusal";

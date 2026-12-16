@@ -146,19 +146,22 @@ auto ForgetDeletedInjectPorts(int fd, const LinkDrain& drain,
                               const std::vector<int>& present,
                               const InjectPortOps& ops) -> std::string;
 
-/// The seal (`f::l7::kSealMap`): 16 random bytes in one slot, which
-/// the link guard appends to a frame it turns into a generic-XDP
-/// port's ingress, and by which the zone's program knows that frame
-/// from any a host could send. Only fwd and the datapath read it: the
-/// map is not among what f-l7 is handed, and its pin is root's.
+/// The seal (`f::l7::kSealMap`): 16 random bytes, which the link guard
+/// appends to a frame it turns into a generic-XDP port's ingress, and
+/// by which the zone's program knows that frame from any a host could
+/// send. Only fwd and the datapath read it: the map is not among what
+/// f-l7 is handed, and its pin is root's. Two slots: the guard seals
+/// with the current one (`l7::kSealCurrent`), and the zone's program
+/// also takes the previous one (`l7::kSealPrevious`), which fwd keeps
+/// for a moment after it draws a new one (`SealRotation`).
 using Seal = std::array<uint8_t, l7::kSealSize>;
 
 /// The map calls, and where the random bytes come from.
 struct InjectSealOps {
-  /// The slot's bytes, or nullopt where it cannot be read.
-  std::function<std::optional<Seal>(int fd)> read;
-  /// Write the slot; 0 or a negative errno.
-  std::function<int(int fd, const Seal& seal)> write;
+  /// The bytes of slot `slot`, or nullopt where it cannot be read.
+  std::function<std::optional<Seal>(int fd, uint32_t slot)> read;
+  /// Write slot `slot`; 0 or a negative errno.
+  std::function<int(int fd, uint32_t slot, const Seal& seal)> write;
   /// Fill `out` with random bytes (getrandom); false on failure.
   std::function<bool(Seal* out)> random;
 };
@@ -166,13 +169,61 @@ struct InjectSealOps {
 /// The kernel's own: the bpf map calls and getrandom(2).
 auto KernelInjectSealOps() -> InjectSealOps;
 
-/// Write a seal into the map `fd` (-1: the bundle has none) where it
-/// holds none (all zero), and keep the one it holds otherwise: the map
-/// is pinned and kept across reloads, and a frame the guard sealed with
-/// it may be on its way. "" on success, or what failed; nothing is
-/// written then, and the guard refuses every frame into a generic port
-/// (`no_inject`), which f-l7 sends by the raw socket.
+/// Write a seal into the map `fd`'s current slot (-1: the bundle has
+/// none) where it holds none (all zero), and keep the one it holds
+/// otherwise: the map is pinned and kept across reloads, and a frame
+/// the guard sealed with it may be on its way. "" on success, or what
+/// failed; nothing is written then, and the guard refuses every frame
+/// into a generic port (`no_inject`), which f-l7 sends by the raw
+/// socket.
 auto EnsureInjectSeal(int fd, const InjectSealOps& ops) -> std::string;
+
+/// Draw a new seal into the map `fd` (-1: none): the current one into
+/// the previous slot first, so that a frame the guard sealed with it a
+/// moment ago still goes up, then the new one into the current slot,
+/// which the guard seals with from then on. Where the current slot
+/// holds none, only the new one is written. "" on success, or what
+/// failed (the slot written before it stays).
+auto RotateInjectSeal(int fd, const InjectSealOps& ops) -> std::string;
+
+/// Clear the map `fd`'s previous slot (-1: none): the seal it held is
+/// worth nothing from then on. "" on success, or what failed.
+auto ClearPreviousSeal(int fd, const InjectSealOps& ops) -> std::string;
+
+/// When fwd draws a new seal, and when the one it replaced stops
+/// counting. A seal is only as good as its secrecy: should one ever
+/// leave the box (a sealed frame reaching a wire, as one did through a
+/// port whose XDP was gone while fwd still marked it generic), a host
+/// that has it can send frames the zone's rules never see. So fwd draws
+/// a new one when it starts (the first turn of its loop that has the
+/// map) and every `kEveryNs` after, and keeps the one it replaced for
+/// `kGraceNs`: a frame sealed with it waits between the guard and the
+/// port's generic XDP only in the receiving CPU's backlog, which the
+/// kernel drains within a softirq round (at most `netdev_budget_usecs`,
+/// 2 ms by default, before ksoftirqd takes over), so 2 s is three
+/// orders more than any such wait and still short beside `kEveryNs`.
+class SealRotation {
+ public:
+  static constexpr uint64_t kEveryNs = 600ULL * 1'000'000'000ULL;
+  static constexpr uint64_t kGraceNs = 2ULL * 1'000'000'000ULL;
+
+  /// One turn of fwd's loop at `now_ns` (CLOCK_MONOTONIC), with the
+  /// running bundle's seal map `fd` (-1: none): draws, or clears the
+  /// previous slot, when it is time. "" when nothing failed, or what
+  /// did (it is not tried again before its next time).
+  auto Tick(int fd, uint64_t now_ns, const InjectSealOps& ops)
+      -> std::string;
+  /// When the last seal was drawn; nothing before the first.
+  [[nodiscard]] auto DrawnAt() const -> std::optional<uint64_t> {
+    return drawn_ns_;
+  }
+  /// Whether the previous slot is still to be cleared.
+  [[nodiscard]] auto KeepingPrevious() const -> bool { return keeping_; }
+
+ private:
+  std::optional<uint64_t> drawn_ns_;
+  bool keeping_ = false;
+};
 
 }  // namespace f
 

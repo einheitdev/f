@@ -61,6 +61,9 @@ class TestTheText:
     assert pinned in files["lan.bpf.c"]
     assert pinned in files[l7_guard.SOURCE]
     assert l7_abi.SEAL_SIZE == 16
+    # The current seal and the one it replaced.
+    assert "__uint(max_entries, 2);" in l7park.SEAL_DECL
+    assert (l7_abi.SEAL_CURRENT, l7_abi.SEAL_PREVIOUS) == (0, 1)
 
   def test_every_entry_lets_a_sealed_frame_by_first(self):
     src = emitter.emit(with_park(REDIRECT, "lan", 0))
@@ -73,6 +76,8 @@ class TestTheText:
     helper = helper[:helper.index("\n}\n")]
     assert "len != 14 + ip + FWL_L7_SEAL_SIZE" in helper
     assert "bpf_xdp_adjust_tail(ctx, -FWL_L7_SEAL_SIZE)" in helper
+    assert "fwl_l7_seal_is(&t, FWL_L7_SEAL_CURRENT)" in helper
+    assert "fwl_l7_seal_is(&t, FWL_L7_SEAL_PREVIOUS)" in helper
 
   def test_an_endpoints_zones_tc_park_has_none(self):
     files = emitter.emit_bundle(_pods())
@@ -209,6 +214,52 @@ class TestAHostsCopy:
     bench.seal(bytes(16))
     seg = _pending(bench)
     assert _held(bench, seg + bytes(16))
+
+
+NEW = bytes(range(0xC0, 0xD0))
+
+
+@_SKIP_NO_BPF
+class TestARotation:
+  """fwd draws a new seal (at its start, and every ten minutes): the
+  previous one into slot 1, the new one into slot 0, and slot 1 cleared
+  two seconds later (`SealRotation`, `src/l7_local.cc`). The guard
+  seals with slot 0; the zone's program takes either, so a frame sealed
+  just before the draw and still queued goes up, and once slot 1 is
+  cleared that seal is worth nothing."""
+
+  def test_the_guard_seals_with_the_new_one(self, bench):
+    bench.seal(SEAL, l7_abi.SEAL_PREVIOUS)
+    bench.seal(NEW)
+    seg = _pending(bench)
+    assert _guard(bench, seg) == (INTO, seg + NEW)
+
+  def test_a_frame_sealed_before_the_draw_goes_up(self, bench):
+    seg = _pending(bench)
+    _, queued = _guard(bench, seg)
+    assert queued == seg + SEAL
+    bench.seal(SEAL, l7_abi.SEAL_PREVIOUS)
+    bench.seal(NEW)
+    assert bench.run(queued) == (XdpAction.PASS, seg)
+    assert bench.run(seg + NEW) == (XdpAction.PASS, seg)
+    assert bench.stats()["sealed"] == 2
+
+  def test_once_cleared_the_old_seal_is_a_hosts_guess(self, bench):
+    bench.seal(SEAL, l7_abi.SEAL_PREVIOUS)
+    bench.seal(NEW)
+    bench.seal(bytes(l7_abi.SEAL_SIZE), l7_abi.SEAL_PREVIOUS)
+    seg = _pending(bench)
+    assert _held(bench, seg + SEAL)
+    assert bench.stats()["sealed"] == 0
+
+  def test_a_previous_seal_alone_seals_nothing_new(self, bench):
+    """No current seal: the guard refuses, though the previous one
+    still lets by what it sealed."""
+    bench.seal(SEAL, l7_abi.SEAL_PREVIOUS)
+    bench.seal(bytes(l7_abi.SEAL_SIZE))
+    seg = _pending(bench)
+    assert _guard(bench, seg)[0] == 2
+    assert bench.run(seg + SEAL) == (XdpAction.PASS, seg)
 
 
 @_SKIP_NO_NETNS

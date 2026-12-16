@@ -203,6 +203,9 @@ class TestTheCppHeader:
     assert f"kInjectGeneric = {l7_abi.INJECT_GENERIC};" in header
     assert f'kSealMap = "{l7_abi.SEAL_MAP}"' in header
     assert f"kSealSize = {l7_abi.SEAL_SIZE};" in header
+    assert f"kSealSlots = {l7_abi.SEAL_SLOTS};" in header
+    assert f"kSealCurrent = {l7_abi.SEAL_CURRENT};" in header
+    assert f"kSealPrevious = {l7_abi.SEAL_PREVIOUS};" in header
     assert f'kRefusalMap = "{l7_abi.REFUSAL_MAP}"' in header
 
   def test_refusal_reasons(self, header):

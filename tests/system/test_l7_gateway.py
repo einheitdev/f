@@ -2870,7 +2870,12 @@ def kfwd_forge(b, seal):
   try:
     for how, label, evades in (("none", "bare", False),
                                ("guess", "with a guessed seal", False),
-                               (seal.hex(), "with the seal (control)", True)):
+                               ("seal", "with the seal (control)", True)):
+      if how == "seal":
+        # Read again now: fwd draws a new one every ten minutes, and
+        # the one it replaced counts for two seconds only.
+        now = current_seal()
+        how = (now if any(now) else seal).hex()
       log = os.path.join(b.work, f"forge-{how[:5]}.jsonl")
       srv = b.isp2.popen([sys.executable, ATTACK, "server", "8443", log,
                           hello_file, "0"], stdout=subprocess.PIPE,
@@ -2940,7 +2945,7 @@ def scenario_kernelfwd(b):
   check("fwd wrote the LAN port into fwl_l7_inject with its mode",
         inject.get(lan0.to_bytes(4, "little")) ==
         bytes([2 if b.args.lan_generic else 1]), inject)
-  seal = pinned_map_items("fwl_l7_seal", 4, 16).get(bytes(4), bytes(16))
+  seal = current_seal()
   check("fwd wrote a seal (16 bytes, not all zero)", any(seal), seal.hex())
   sealed0 = b.park_stats().get("sealed", 0)
   kfwd_up(b)
@@ -2956,6 +2961,25 @@ def scenario_kernelfwd(b):
   else:
     check("native XDP met none of f-l7's frames: no seal was needed "
           "(only the forged control's)", sealed == KFWD_FORGE_N, sealed)
+  # fwd drew a new seal when it started, keeping the one it replaced
+  # for two seconds; by now only the new one counts.
+  slots = {}
+  for _ in range(50):
+    slots = pinned_map_items("fwl_l7_seal", 4, 16)
+    if not any(slots.get((1).to_bytes(4, "little"), b"")):
+      break
+    time.sleep(0.1)
+  check("the seal has two slots, the one in use and the previous one "
+        "cleared (fwd drew at its start and cleared the old one 2 s "
+        "later)", len(slots) == 2 and any(slots.get(bytes(4), b"")) and
+        not any(slots.get((1).to_bytes(4, "little"), b"x")),
+        {k.hex(): v.hex() for k, v in slots.items()})
+
+
+def current_seal():
+  """The seal the link guard seals with now (slot 0 of the pinned
+  `fwl_l7_seal`); all zero where there is none."""
+  return pinned_map_items("fwl_l7_seal", 4, 16).get(bytes(4), bytes(16))
 
 
 def kfwd_checks(b):

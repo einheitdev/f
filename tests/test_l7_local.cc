@@ -322,20 +322,28 @@ TEST(L7InjectTest, EveryZonePortWithItsMode) {
             (std::map<uint32_t, uint8_t>{{2, kN}, {3, kG}, {5, kN}}));
 }
 
-// The seal's slot, in memory, and the random bytes drawn.
+// The seal's two slots, in memory (`slot` the current one), the order
+// they were written in, and the random bytes drawn.
 struct FakeSeal {
   std::optional<Seal> slot = Seal{};
+  Seal previous{};
   std::vector<Seal> draws;
+  std::vector<uint32_t> order;
   int writes = 0;
   int fail_write = 0;
 
   auto Ops() -> InjectSealOps {
-    return {.read = [this](int) { return slot; },
+    return {.read =
+                [this](int, uint32_t s) -> std::optional<Seal> {
+                  if (s == l7::kSealPrevious) return previous;
+                  return slot;
+                },
             .write =
-                [this](int, const Seal& seal) {
+                [this](int, uint32_t s, const Seal& seal) {
                   ++writes;
                   if (fail_write != 0) return fail_write;
-                  slot = seal;
+                  order.push_back(s);
+                  (s == l7::kSealPrevious ? previous : *slot) = seal;
                   return 0;
                 },
             .random =
@@ -400,6 +408,98 @@ TEST(L7SealTest, NoMapNothingToDo) {
   k.draws = {Bytes(1)};
   EXPECT_EQ(EnsureInjectSeal(-1, k.Ops()), "");
   EXPECT_EQ(k.writes, 0);
+}
+
+TEST(L7SealTest, ARotationKeepsTheOneInUseThenWritesTheNew) {
+  FakeSeal k;
+  k.slot = Bytes(0x10);
+  k.draws = {Bytes(0xA0)};
+  EXPECT_EQ(RotateInjectSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0xA0));
+  EXPECT_EQ(k.previous, Bytes(0x10));
+  // The previous slot before the current one: a frame the guard seals
+  // with the new one meets a zone that takes it, and one it sealed
+  // with the old one too.
+  EXPECT_EQ(k.order, (std::vector<uint32_t>{l7::kSealPrevious,
+                                            l7::kSealCurrent}));
+  EXPECT_EQ(ClearPreviousSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.previous, Seal{});
+  EXPECT_EQ(k.slot, Bytes(0xA0));
+}
+
+TEST(L7SealTest, ARotationWithNoSealWritesOnlyTheNew) {
+  FakeSeal k;
+  k.draws = {Seal{}, Bytes(0x40)};
+  EXPECT_EQ(RotateInjectSeal(3, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x40));
+  EXPECT_EQ(k.order, std::vector<uint32_t>{l7::kSealCurrent});
+}
+
+TEST(L7SealTest, ARotationThatFailsSaysSo) {
+  FakeSeal k;
+  k.slot = Bytes(0x10);
+  EXPECT_EQ(RotateInjectSeal(3, k.Ops()), "no random bytes");
+  EXPECT_EQ(k.writes, 0);
+  k.draws = {Bytes(0xA0)};
+  k.fail_write = -EPERM;
+  EXPECT_NE(RotateInjectSeal(3, k.Ops()).find("keeping the previous"),
+            std::string::npos);
+  EXPECT_EQ(k.slot, Bytes(0x10));
+  EXPECT_NE(ClearPreviousSeal(3, k.Ops()).find("clearing"),
+            std::string::npos);
+  k.slot.reset();
+  EXPECT_EQ(RotateInjectSeal(3, k.Ops()), "the map cannot be read");
+  EXPECT_EQ(RotateInjectSeal(-1, k.Ops()), "");
+  EXPECT_EQ(ClearPreviousSeal(-1, k.Ops()), "");
+}
+
+constexpr uint64_t kSec = 1'000'000'000ULL;
+
+TEST(L7SealTest, ANewSealAtStartAndEveryTenMinutesTheOldOneForTwoSeconds) {
+  EXPECT_EQ(SealRotation::kEveryNs, 600 * kSec);
+  EXPECT_EQ(SealRotation::kGraceNs, 2 * kSec);
+  FakeSeal k;
+  k.slot = Bytes(0x10);
+  k.draws = {Bytes(0x20), Bytes(0x30)};
+  SealRotation r;
+  // No map yet (a bundle without a park): nothing, and not yet started.
+  EXPECT_EQ(r.Tick(-1, 5 * kSec, k.Ops()), "");
+  EXPECT_FALSE(r.DrawnAt().has_value());
+  // The first turn with the map draws, whatever fwd found there.
+  const uint64_t t0 = 7 * kSec;
+  EXPECT_EQ(r.Tick(3, t0, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x20));
+  EXPECT_EQ(k.previous, Bytes(0x10));
+  EXPECT_TRUE(r.KeepingPrevious());
+  // Within the grace the old one still counts.
+  EXPECT_EQ(r.Tick(3, t0 + SealRotation::kGraceNs - 1, k.Ops()), "");
+  EXPECT_EQ(k.previous, Bytes(0x10));
+  EXPECT_EQ(r.Tick(3, t0 + SealRotation::kGraceNs, k.Ops()), "");
+  EXPECT_EQ(k.previous, Seal{});
+  EXPECT_FALSE(r.KeepingPrevious());
+  // Nothing more until ten minutes from the draw.
+  const int writes = k.writes;
+  EXPECT_EQ(r.Tick(3, t0 + SealRotation::kEveryNs - 1, k.Ops()), "");
+  EXPECT_EQ(k.writes, writes);
+  EXPECT_EQ(r.Tick(3, t0 + SealRotation::kEveryNs, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x30));
+  EXPECT_EQ(k.previous, Bytes(0x20));
+  EXPECT_EQ(r.DrawnAt(), t0 + SealRotation::kEveryNs);
+}
+
+TEST(L7SealTest, AFailedDrawIsNotTriedEveryTurn) {
+  FakeSeal k;
+  k.slot = Bytes(0x10);
+  SealRotation r;
+  EXPECT_EQ(r.Tick(3, kSec, k.Ops()), "no random bytes");
+  // Its previous slot is cleared in time all the same, and the next
+  // draw waits for its time.
+  EXPECT_EQ(r.Tick(3, kSec + 1, k.Ops()), "");
+  EXPECT_EQ(r.Tick(3, kSec + SealRotation::kGraceNs, k.Ops()), "");
+  EXPECT_EQ(k.previous, Seal{});
+  k.draws = {Bytes(0x50)};
+  EXPECT_EQ(r.Tick(3, 3 * kSec, k.Ops()), "");
+  EXPECT_EQ(k.slot, Bytes(0x10));
 }
 
 TEST(L7SealTest, TheKernelsRandomBytesAreNotZero) {

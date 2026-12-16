@@ -361,7 +361,9 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
 #endif
   if (!mode) return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);
   if (*mode == FWL_L7_INJECT_GENERIC) {
-    __u32 z = 0;
+    // Always the current seal; the zone's program also takes the one
+    // fwd replaced last, for a frame still queued when it was replaced.
+    __u32 z = FWL_L7_SEAL_CURRENT;
     struct fwl_l7_seal *seal = bpf_map_lookup_elem(&fwl_l7_seal, &z);
     if (!seal || !(seal->w[0] | seal->w[1]))
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_INJECT);

@@ -211,6 +211,10 @@ struct Engine {
   /// Layer 7 rules is loaded only where f-l7 can be handed its park.
   L7Settings l7_settings;
   L7Host l7;
+  /// When the generic-XDP seal (`fwl_l7_seal`, f/l7_local.h) is drawn
+  /// again, and the one it replaced cleared: on the loop's first turn
+  /// with the map, then every ten minutes.
+  SealRotation seal_rotation;
 };
 
 // PID lock. Under /run/f, never /tmp: a root daemon writing a
