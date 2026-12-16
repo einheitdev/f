@@ -254,7 +254,9 @@ print(word, addr[0], round(time.monotonic() - t0, 2))
 # JSON {"<sni> IPv<f>": {<word>: count}}. What L13 runs while policies
 # are deleted, to meet the reloads that follow. The others are dropped
 # names, made seldom so their drop events do not crowd L14's out of
-# the agent's last 500.
+# the agent's last 500. Each connection is from a port of its own below
+# the kernel's ephemeral range, never used twice, so no tuple of the
+# stream's is one a later check's connection is given.
 STREAM = r"""
 import hashlib, json, socket, ssl, sys, time
 host, seconds = sys.argv[1], float(sys.argv[2])
@@ -270,12 +272,15 @@ def hello_of(sni):
   except ssl.SSLWantReadError:
     pass
   return outb.read()
+port = [20000]
 def one(af, sni):
   hello = hello_of(sni)
   try:
     addr = socket.getaddrinfo(host, 443, af, socket.SOCK_STREAM)[0][4]
     s = socket.socket(af)
     s.settimeout(3)
+    port[0] = 20000 + (port[0] - 19999) % 12000
+    s.bind(("::" if af == socket.AF_INET6 else "0.0.0.0", port[0]))
     s.connect(addr)
   except OSError:
     return "NOCONN"
