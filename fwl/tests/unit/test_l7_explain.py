@@ -202,3 +202,28 @@ def test_without_a_name_the_proxy_is_among_what_it_decides(tmp_path):
   assert l7["terminated"] is True and l7["decision"] is None
   assert [d.get("upstream") for d in l7["depends"]] == ["squid"]
   assert l7["otherwise"]["action"] == "redirect"
+
+
+TRANSPARENT_POLICY = PROXY_POLICY.replace(
+  "upstream squid { address = 10.0.2.5 port = 3128 }",
+  "upstream squid {\n  address = 10.0.2.5 # the DMZ\n  port = 3129\n"
+  "  mode = transparent\n}").replace(
+    'proxy to squid if pkt.dst_port == 80 and http.host ends_with '
+    '".proxied"',
+    'proxy to squid if pkt.dst_port == 80 and pkt.src_ip in '
+    '[192.168.1.0/24] and http.host ends_with ".proxied"')
+
+
+def test_a_transparent_proxy_is_handed_it_from_the_client(tmp_path):
+  first, l7 = _run(tmp_path, "--host", "www.proxied", dport=80,
+                   policy=TRANSPARENT_POLICY)
+  assert "handed to the proxy squid from the client's own address " \
+    "(transparent)" in first
+  assert l7["decision"]["mode"] == "transparent"
+
+
+def test_upstream_mode_reads_the_declaration():
+  assert l7_explain.upstream_mode(TRANSPARENT_POLICY, "squid") == \
+    "transparent"
+  assert l7_explain.upstream_mode(PROXY_POLICY, "squid") == "proxy_v2"
+  assert l7_explain.upstream_mode(PROXY_POLICY, "nope") == "proxy_v2"

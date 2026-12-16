@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import hashlib
+import ipaddress
 
 from . import ast
 from . import rulemeta
@@ -969,10 +970,92 @@ def _stmt_bodies(s):
       yield s.else_body
 
 
+# The address fields of each family: a `proxy to` a transparent upstream
+# reads one of its upstream's family, positively, so that it takes no
+# connection of the other (`_check_transparent_rule`).
+_FAMILY_FIELDS = {
+  4: frozenset({ast.FIELD_SRC_IP, ast.FIELD_DST_IP}),
+  6: frozenset({ast.FIELD_SRC_IP6, ast.FIELD_DST_IP6}),
+}
+
+
+def _check_transparent_address(u: ast.UpstreamDecl) -> None:
+  """A transparent upstream's address: one a connection from a client's
+  address can be made to and answered from. The leg to it leaves from
+  the client's own address and port, so its replies are addressed to
+  the client; the box catches them by the upstream's own address and
+  port (on the box) or by the leg's conntrack entry (behind a zone's
+  port). Loopback is refused: the kernel will not route a reply from
+  127.0.0.0/8 or ::1 to a client's address. So are addresses nothing
+  listens on as one host (unspecified, multicast, broadcast), IPv6
+  link-local (the leg names no interface) and IPv4-mapped IPv6."""
+  addr = ipaddress.ip_address(u.address)
+  why = None
+  if addr.is_loopback:
+    why = ("a loopback address: the kernel routes no reply from it to a "
+           "client's address; give the proxy one of the box's own "
+           "addresses (a LAN or DMZ address) to listen on")
+  elif addr.is_unspecified or addr.is_multicast or (
+      addr.version == 4 and addr == ipaddress.IPv4Address(
+        "255.255.255.255")):
+    why = "not the address of one host"
+  elif addr.version == 6 and addr.is_link_local:
+    why = ("IPv6 link-local: the leg from a client's address names no "
+           "interface; use a global or unique-local address")
+  elif addr.version == 6 and addr.ipv4_mapped is not None:
+    why = "IPv4-mapped: write the IPv4 address itself"
+  if why is not None:
+    raise _err(f"upstream '{u.name}': mode = transparent to {u.address}, "
+               f"{why}", dict(u.attr_spans).get("address", u.span))
+
+
+def _pins_family(rule: ast.Rule, family: int) -> bool:
+  """Whether `rule` can only match connections of `family`: a conjunct
+  of its packet part compares an address field of that family with
+  `==` or `in` (a read of the other family's field never matches)."""
+  fields = _FAMILY_FIELDS[family]
+  for c in packet_part(rule.condition):
+    if (isinstance(c, ast.Comparison) and c.lookup is None
+        and c.field.name in fields and c.op in ("==", "in")):
+      return True
+  return False
+
+
+def _check_transparent_rule(zp: ast.ZoneProgram, r: ast.Rule,
+                            u: ast.UpstreamDecl) -> None:
+  """A `proxy to` a transparent upstream (LAYER7_REDESIGN.md § 12,
+  "Modes"): fwd connects the leg to the proxy from the client's own
+  address and port, so the proxy sees the client as a proxy that reads
+  no PROXY protocol header can. The proxy's replies are addressed to
+  the client and must come back to the box: only a gateway's @xdp block
+  is built for it, and only for connections of the upstream's own
+  family (a client's IPv6 address cannot connect to an IPv4 proxy)."""
+  if zp.hook.is_tc:
+    raise _err(
+      f"proxy to {u.name} in @{zp.hook.kind}({zp.zone_name}): upstream "
+      f"'{u.name}' is mode = transparent, which an endpoints zone does "
+      f"not build. In a cluster the proxy's replies to a pod's address "
+      f"are routed to the pod, never back through f-l7, so a leg from "
+      f"the pod's address cannot work; use mode = proxy_v2, whose "
+      f"header carries the pod's address", r.span)
+  if not _pins_family(r, u.family):
+    other = 6 if u.family == 4 else 4
+    field = "pkt.src_ip" if u.family == 4 else "pkt.src_ip6"
+    raise _err(
+      f"proxy to {u.name}: upstream '{u.name}' is mode = transparent at "
+      f"an IPv{u.family} address, so it can take only IPv{u.family} "
+      f"connections (the leg to it leaves from the client's own "
+      f"address), and this rule can match IPv{other} ones too. Select "
+      f"the family in the rule (`and {field} in [<your clients>]`), and "
+      f"hand IPv{other} connections to an upstream with an IPv{other} "
+      f"address in a rule of their own", r.span)
+
+
 def _check_upstreams(program: ast.Program) -> None:
   """The `upstream` declarations and the `proxy to` rules that name
   them (LAYER7_REDESIGN.md § 12): names unique, each `proxy to` naming
-  one, the modes built. An upstream no rule names is a warning."""
+  one, a transparent one only where its replies can come back. An
+  upstream no rule names is a warning."""
   seen: dict[str, ast.UpstreamDecl] = {}
   for u in program.upstreams:
     if u.name in seen:
@@ -981,13 +1064,19 @@ def _check_upstreams(program: ast.Program) -> None:
         f"{seen[u.name].span.line} and line {u.span.line})", u.span)
     seen[u.name] = u
     if u.mode == ast.UPSTREAM_TRANSPARENT:
+      _check_transparent_address(u)
+    # fwd tells the modes apart by the proxy's address and port.
+    same = next((o for o in seen.values() if o is not u
+                 and ipaddress.ip_address(o.address)
+                 == ipaddress.ip_address(u.address)
+                 and o.port == u.port and o.mode != u.mode), None)
+    if same is not None:
       raise _err(
-        f"upstream '{u.name}': mode = transparent (a proxy on this box "
-        f"listening with IP_TRANSPARENT, handed the connection as it "
-        f"came) is not built yet; use mode = proxy_v2, which sends the "
-        f"client's address, its original destination and the name in a "
-        f"PROXY protocol v2 header, and which Envoy, HAProxy and Squid "
-        f"read", dict(u.attr_spans).get("mode", u.span))
+        f"upstream '{u.name}' is {u.address} port {u.port} in mode = "
+        f"{u.mode}, and upstream '{same.name}' (line {same.span.line}) "
+        f"is the same proxy in mode = {same.mode}: a proxy's port takes "
+        f"connections one way; give the other mode a port of its own",
+        u.span)
   used = set()
   for zp in program.programs:
     for r in zp.rules:
@@ -1000,6 +1089,8 @@ def _check_upstreams(program: ast.Program) -> None:
           f"declare it as `upstream {r.upstream} {{ address = <ip> port "
           f"= <port> }}`", r.span)
       used.add(r.upstream)
+      if seen[r.upstream].mode == ast.UPSTREAM_TRANSPARENT:
+        _check_transparent_rule(zp, r, seen[r.upstream])
   for u in program.upstreams:
     if u.name not in used:
       program.warnings.append(FwlWarning(

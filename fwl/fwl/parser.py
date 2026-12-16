@@ -1531,7 +1531,7 @@ class _ToAst(Transformer):
     """`upstream <name> { address = <ip> port = <n> mode = <mode> }`
     (LAYER7_REDESIGN.md § 12). The attribute set and each value's form
     are checked here: they are shape errors. `mode` defaults to
-    `proxy_v2`; the analyzer says which modes are built."""
+    `proxy_v2`; the analyzer says where `transparent` may be used."""
     up_tok, name_tok = children[0], children[1]
     name = str(name_tok)
     span = _span(up_tok)

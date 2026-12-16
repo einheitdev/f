@@ -14,6 +14,8 @@ this answers as the oracles do.
 """
 from __future__ import annotations
 
+import re
+
 from fwl import ast
 from fwl import interpreter
 from fwl import l7_abi
@@ -48,6 +50,18 @@ def _line_text(source: str, line: int) -> str:
   return lines[line - 1].strip() if 0 < line <= len(lines) else ""
 
 
+def upstream_mode(source: str, name: str) -> str:
+  """The `mode` the policy text `source` declares upstream `name`
+  with: `proxy_v2` where it says none (the parser's default)."""
+  m = re.search(r"(?m)^\s*upstream\s+" + re.escape(name)
+                + r"\s*\{([^}]*)\}", source)
+  if m is None:
+    return ast.UPSTREAM_PROXY_V2
+  body = re.sub(r"#[^\n]*", "", m.group(1))
+  mode = re.search(r"\bmode\s*=\s*([A-Za-z0-9_]+)", body)
+  return mode.group(1) if mode else ast.UPSTREAM_PROXY_V2
+
+
 def _entry(program, k: int, source: str, locate=None) -> dict:
   """Entry `k` of the block's decided rules (counted from the park; the
   default is the last) as the answer names it."""
@@ -59,6 +73,7 @@ def _entry(program, k: int, source: str, locate=None) -> dict:
            "action": rule.action.value, "l7": l7_rules.is_l7_rule(rule)}
     if l7_rules.is_proxy_rule(rule):
       out["upstream"] = rule.upstream
+      out["mode"] = upstream_mode(source, rule.upstream)
   else:
     default = program.default
     line = default.span.line if default is not None else 0
@@ -174,8 +189,10 @@ def verdict_line(out: dict) -> str:
   how = "decided by f-l7 by name"
   if out.get("terminated"):
     how = ("terminated: decided by f-l7 on the bytes it reads, "
-           + (f"handed to the proxy {d.get('upstream')} with a PROXY v2 "
-              f"header"
+           + (f"handed to the proxy {d.get('upstream')} "
+              + ("from the client's own address (transparent)"
+                 if d.get("mode") == ast.UPSTREAM_TRANSPARENT
+                 else "with a PROXY v2 header")
               if d["verdict"] == "proxy" else
               "connected onward by fwd" if d["verdict"] == "allow" else
               "reset"))

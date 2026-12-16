@@ -62,7 +62,7 @@
         "address": {"description": "The proxy's address, IPv4 or IPv6, as text.", "type": "string", "minLength": 2},
         "family": {"enum": [4, 6]},
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-        "mode": {"description": "`proxy_v2`: f-l7 connects to the proxy and sends a PROXY protocol v2 header first (the client's address, the original destination, the name as PP2_TYPE_AUTHORITY).", "enum": ["proxy_v2"]}
+        "mode": {"description": "`proxy_v2`: fwd connects the leg to the proxy from the box's own address and f-l7 sends a PROXY protocol v2 header first (the client's address, the original destination, the name as PP2_TYPE_AUTHORITY). `transparent` (since 0.18): fwd connects the leg from the client's own address and port, and f-l7 sends no header; the proxy's replies come back to the box by the leg's conntrack entry or, for a proxy on the box, by a policy route for the upstream's own address and port.", "enum": ["proxy_v2", "transparent"]}
       }
     },
     "table": {

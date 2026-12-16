@@ -125,12 +125,85 @@ class TestTheAnalyzer:
   def test_refusals(self, rules, words):
     assert words in _refused(_block(rules))
 
-  def test_transparent_mode_is_parsed_and_refused(self):
-    words = _refused(
-      "upstream local { address = 127.0.0.1 port = 3129 "
+  def test_transparent_mode_is_built_for_a_rule_of_its_family(self):
+    prog = _analyze(
+      "upstream sq { address = 10.0.2.5 port = 3129 mode = transparent }\n"
+      "upstream sq6 { address = fd00:c::5 port = 3129 "
       "mode = transparent }\n@xdp(eth0)\n"
-      "proxy to local if pkt.dst_port == 80\nallow\n")
-    assert "not built yet" in words and "proxy_v2" in words
+      "proxy to sq if pkt.dst_port == 80 and pkt.src_ip in [10.0.0.0/24]\n"
+      "proxy to sq6 if pkt.dst_port == 80 and pkt.src_ip6 in "
+      "[fd00:a::/64]\nallow\n")
+    assert prog.programs[0].l7_park.terminate is not None
+    assert [u.mode for u in prog.upstreams] == ["transparent"] * 2
+
+  def test_transparent_mode_by_the_destination_family_too(self):
+    _analyze(
+      "upstream sq { address = 10.0.2.5 port = 3129 mode = transparent }\n"
+      "@xdp(eth0)\nproxy to sq if pkt.dst_ip == 203.0.113.2 and "
+      "pkt.dst_port == 80\nallow\n")
+
+  @pytest.mark.parametrize("rule,words", [
+    # Either family could match: the other's connections cannot be
+    # connected from their client's address to this proxy.
+    ("proxy to sq if pkt.dst_port == 80\n",
+     "can take only IPv4 connections"),
+    # A negative read does not select a family.
+    ("proxy to sq if pkt.dst_port == 80 and not pkt.src_ip in "
+     "[10.0.0.66/32]\n", "and pkt.src_ip in [<your clients>]"),
+    # The other family's field selects the other family.
+    ("proxy to sq if pkt.dst_port == 80 and pkt.src_ip6 in "
+     "[fd00:a::/64]\n", "can take only IPv4 connections"),
+  ])
+  def test_transparent_mode_refuses_a_rule_of_either_family(self, rule,
+                                                            words):
+    words_got = _refused(
+      "upstream sq { address = 10.0.2.5 port = 3129 mode = transparent }\n"
+      "@xdp(eth0)\n" + rule + "allow\n")
+    assert words in words_got and "transparent" in words_got
+
+  @pytest.mark.parametrize("address,words", [
+    ("127.0.0.1", "a loopback address"),
+    ("::1", "a loopback address"),
+    ("0.0.0.0", "not the address of one host"),
+    ("224.0.0.5", "not the address of one host"),
+    ("255.255.255.255", "not the address of one host"),
+    ("fe80::5", "IPv6 link-local"),
+    ("::ffff:10.0.2.5", "IPv4-mapped"),
+  ])
+  def test_transparent_mode_refuses_an_address_no_reply_comes_from(
+      self, address, words):
+    field = "pkt.src_ip6" if ":" in address else "pkt.src_ip"
+    net = "::/0" if ":" in address else "0.0.0.0/0"
+    got = _refused(
+      f"upstream sq {{ address = {address} port = 3129 "
+      f"mode = transparent }}\n@xdp(eth0)\n"
+      f"proxy to sq if pkt.dst_port == 80 and {field} in [{net}]\n"
+      f"allow\n")
+    assert words in got and "mode = transparent" in got
+
+  def test_transparent_mode_is_refused_at_an_endpoints_zone(self):
+    # In a cluster the proxy's replies to a pod's address go to the pod.
+    got = _refused(
+      "upstream sq { address = 10.96.0.50 port = 3128 "
+      "mode = transparent }\nendpoints pods\n@tc_ingress(pods)\n"
+      "proxy to sq if pkt.dst_port == 80 and pkt.src_ip in "
+      "[10.244.0.0/16]\nallow\n")
+    assert "endpoints zone does not build" in got
+    assert "routed to the pod" in got and "proxy_v2" in got
+
+  def test_one_proxy_port_in_two_modes_is_refused(self):
+    got = _refused(
+      "upstream a { address = 10.0.2.5 port = 3129 }\n"
+      "upstream b { address = 10.0.2.5 port = 3129 mode = transparent }\n"
+      "@xdp(eth0)\nproxy to a if pkt.dst_port == 80\n"
+      "proxy to b if pkt.dst_port == 81 and pkt.src_ip in [0.0.0.0/0]\n"
+      "allow\n")
+    assert "the same proxy in mode = proxy_v2" in got
+
+  def test_proxy_v2_takes_either_family(self):
+    # The header carries the client of either family: no selection.
+    _analyze("upstream sq { address = 10.0.2.5 port = 3128 }\n"
+             "@xdp(eth0)\nproxy to sq if pkt.dst_port == 80\nallow\n")
 
   def test_a_source_rewrite_above_it_terminates_before_it(self):
     prog = _analyze(UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n"
@@ -372,6 +445,19 @@ class TestTheRuleset:
       "(proxy_v2 to [2001:db8:2::5]:10000)")
     assert lines[1].startswith(
       "l7: zone 'lan' holds tcp/443 (rule 4), udp/443 (rule 4) for f-l7")
+
+  def test_a_transparent_upstream_is_in_the_ruleset_and_the_report(self):
+    text = ("upstream sq { address = 10.0.2.5 port = 3129 "
+            "mode = transparent }\nzone lan = [lan0]\nzone wan = [wan0]\n"
+            "@xdp(lan)\nproxy to sq if pkt.dst_port == 80 and pkt.src_ip "
+            "in [10.0.0.0/24]\nredirect to wan\n")
+    rs = self._rs(text)
+    _jsonschema().validate(rs, _schema())
+    assert rs["upstreams"] == {"sq": {"address": "10.0.2.5", "family": 4,
+                                      "port": 3129, "mode": "transparent"}}
+    assert l7ruleset.report(_analyze(text))[0].startswith(
+      "l7: zone 'lan' terminates tcp/80 (rule 0) in f-l7 for proxy to sq "
+      "(transparent to 10.0.2.5:3129)")
 
 
 class TestTheBundle:

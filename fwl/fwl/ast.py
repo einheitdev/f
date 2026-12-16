@@ -1411,10 +1411,12 @@ class TableAlias:
   span: Span
 
 
-# `upstream` modes (LAYER7_REDESIGN.md § 12). `proxy_v2`: f-l7 connects
-# to the upstream and sends a PROXY protocol v2 header first.
-# `transparent`: a proxy on the box itself, given the connection as it
-# came (not yet built: refused by the analyzer).
+# `upstream` modes (LAYER7_REDESIGN.md § 12). `proxy_v2`: fwd connects
+# the leg to the upstream from the box's own address and f-l7 sends a
+# PROXY protocol v2 header first. `transparent`: fwd connects the leg
+# from the client's own address and port and f-l7 sends no header; the
+# proxy must route its replies to clients through the box (on the box
+# itself, or behind a zone's port), `l7_rules._check_transparent_rule`.
 UPSTREAM_PROXY_V2 = "proxy_v2"
 UPSTREAM_TRANSPARENT = "transparent"
 UPSTREAM_MODES = (UPSTREAM_PROXY_V2, UPSTREAM_TRANSPARENT)
