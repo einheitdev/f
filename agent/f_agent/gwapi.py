@@ -43,7 +43,7 @@ WEIGHT_MAX = 1000000
 # What f labels and names its own objects with.
 LABEL_GATEWAY = "f.einheit.dev/gateway"
 LABEL_NODE = "f.einheit.dev/node"
-MANAGED_BY = "f.einheit.dev/gateway"
+MANAGED_BY = "gateway.f.einheit.dev"
 # Node ports f's listeners are given, unless f-cni-config says otherwise
 # (`gateway-ports`): below Kubernetes' NodePort range and Linux's
 # ephemeral ports.

@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Gateway API TLS passthrough (`TLSRoute`) served by f itself, on kind.
+
+docs/kubernetes.md, "Gateway API: TLS passthrough". Creates a dual-stack
+kind cluster of two nodes with f as `kubectl f install --l7` renders it
+(NodePorts and LoadBalancer addresses f's own, `--routing` as asked), a
+default LoadBalancerPool at the top of kind's network, the Gateway API's
+standard CRDs (`--gateway-api`, from its release), and:
+
+  * the GatewayClass `f` (controllerName f.einheit.dev/gateway) and the
+    Gateway `gw/gw` with one listener, `tls`: TLS, Passthrough, port
+    443, routes from every namespace;
+  * TLS servers (Python's ssl, a certificate for *.example.test) that
+    answer with their own name, the name the ClientHello asked for and
+    the peer's address: `gw/one` (two replicas, one per node),
+    `gw/two`, and `far/far` in another namespace;
+  * TLSRoutes: `one.example.test` to one, `two.example.test` to two,
+    `*.wild.example.test` to two, `split.example.test` to one (weight
+    3) and two (weight 1), `far.example.test` to far/far.
+
+A client outside the cluster (a container on kind's network, which is
+no node) and a pod on each node connect to the Gateway's addresses with
+a name, and check:
+
+  G1. the GatewayClass is accepted; the Gateway is accepted and
+      programmed with an address of each family from the pool, its
+      listener says 5 routes; every route is accepted, and all but the
+      one to far/far resolve their references;
+  G2. from outside, both families: one.example.test reaches one and
+      two.example.test reaches two, the TLS session the backend's own
+      (its certificate, the name it was asked) and the bytes unchanged;
+  G3. a wildcard: x.wild.example.test and a.b.wild.example.test reach
+      two; wild.example.test itself is reset;
+  G4. a name no route takes (other.example.org) and a ClientHello with
+      no name are reset within a second, never held;
+  G5. split.example.test over 60 connections: one and two in about 3:1
+      (one between 33 and 54);
+  G6. far.example.test: without a ReferenceGrant the route's
+      ResolvedRefs is False (RefNotPermitted) and the connection is
+      reset; with one in `far` it resolves and reaches far/far;
+  G7. from a pod on each node, both families: one.example.test reaches
+      one through the Gateway's address;
+  G8. every node serves it: an EndpointSlice of each family for the
+      Gateway's Service, ready, at the listener's node port; fd says
+      f-l7 listens on it; the backend sees a node's address, never the
+      client's.
+
+Never touches the machine's own network: the cluster and the client are
+containers on kind's network. `--delete` removes them.
+"""
+
+import argparse
+import ipaddress
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import kind_cni as base  # noqa: E402
+import kind_dualstack as dual  # noqa: E402
+import kind_lbpool as lbp  # noqa: E402
+
+REPO = base.REPO
+sys.path.insert(0, str(REPO / "kubectl-f"))
+from kubectl_f import render  # noqa: E402
+
+GATEWAY_API = "1.7.0"
+CONTROLLER = "f.einheit.dev/gateway"
+GW_NS = "gw"
+FAR_NS = "far"
+CHECKS = 8
+
+# The backend: TLS on 8443, both families; for each connection its own
+# name, the SNI it was asked for, and the peer's address, then close.
+SERVER = r"""
+import os, socket, ssl, threading
+NAME = os.environ["NAME"]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+asked = {}
+def sni(sock, name, _ctx):
+  asked[id(sock)] = name
+ctx.sni_callback = sni
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 8443))
+s.listen(256)
+def one(c, peer):
+  try:
+    t = ctx.wrap_socket(c, server_side=True)
+    t.settimeout(5)
+    data = t.recv(64)
+    name = asked.pop(id(t), None) or asked.pop(id(c), None)
+    host = peer[0].removeprefix("::ffff:")
+    t.sendall(f"{NAME} {name} {host} {data.decode(errors='replace')}\n"
+              .encode())
+    t.close()
+  except Exception:
+    c.close()
+while True:
+  c, peer = s.accept()
+  threading.Thread(target=one, args=(c, peer), daemon=True).start()
+"""
+
+# The client: argv address, port, name ("-" for none); prints one word
+# and what the backend said: OK <name> <sni> <peer> <echo>, or RST, EOF,
+# TIMEOUT, ERR, with the seconds it took last.
+CLIENT = r"""
+import socket, ssl, sys, time
+addr, port, name = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+t0 = time.monotonic()
+s = socket.socket(fam, socket.SOCK_STREAM)
+s.settimeout(8)
+try:
+  s.connect((addr, port))
+  t = ctx.wrap_socket(s, server_hostname=None if name == "-" else name)
+  t.sendall(b"ping")
+  got = t.recv(4096).decode().strip()
+  cert = t.getpeercert(binary_form=True) or b""
+  print("OK", got, len(cert), round(time.monotonic() - t0, 3))
+except ConnectionResetError:
+  print("RST", round(time.monotonic() - t0, 3))
+except (ssl.SSLEOFError, ssl.SSLZeroReturnError, EOFError):
+  print("EOF", round(time.monotonic() - t0, 3))
+except socket.timeout:
+  print("TIMEOUT", round(time.monotonic() - t0, 3))
+except Exception as exc:
+  print("ERR", type(exc).__name__, round(time.monotonic() - t0, 3))
+"""
+
+def manifest(args, api_host=""):
+  """f as `kubectl f install --l7` renders it, NodePorts and
+  LoadBalancer addresses its own."""
+  config = {"nodeports": "1"}
+  if api_host:
+    config.update({"api-host": api_host, "api-port": "6443"})
+  if args.routing != "native":
+    config["routing"] = args.routing
+  settings = render.Settings(config=config, image=args.image,
+                             compiler_image=args.compiler_image, l7=True)
+  return render.to_yaml(render.render(settings))
+
+def crds(work):
+  """The Gateway API's standard CRDs, fetched once into `work`."""
+  path = work / f"gateway-api-{GATEWAY_API}.yaml"
+  if not path.exists():
+    url = ("https://github.com/kubernetes-sigs/gateway-api/releases/"
+           f"download/v{GATEWAY_API}/standard-install.yaml")
+    with urllib.request.urlopen(url, timeout=60) as r:  # noqa: S310
+      path.write_bytes(r.read())
+  return path
+
+def certificate(work):
+  """A self-signed certificate for *.example.test: (crt, key)."""
+  crt, key = work / "tls.crt", work / "tls.key"
+  if not crt.exists():
+    subprocess.run(
+      ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days",
+       "30", "-keyout", str(key), "-out", str(crt), "-subj",
+       "/CN=example.test", "-addext",
+       "subjectAltName=DNS:*.example.test,DNS:*.wild.example.test"],
+      check=True, capture_output=True)
+  return crt, key
+
+def backend(ns, name, image, replicas=1):
+  """A TLS server Deployment and its Service on 443."""
+  labels = {"app": name}
+  return [
+    {"apiVersion": "apps/v1", "kind": "Deployment",
+     "metadata": {"name": name, "namespace": ns},
+     "spec": {"replicas": replicas, "selector": {"matchLabels": labels},
+              "template": {"metadata": {"labels": labels}, "spec": {
+                "topologySpreadConstraints": [{
+                  "maxSkew": 1, "topologyKey": "kubernetes.io/hostname",
+                  "whenUnsatisfiable": "DoNotSchedule",
+                  "labelSelector": {"matchLabels": labels}}],
+                "tolerations": [{"operator": "Exists"}],
+                "containers": [{
+                  "name": "c", "image": image, "imagePullPolicy": "Never",
+                  "command": ["python3", "-c", SERVER],
+                  "env": [{"name": "NAME", "value": name}],
+                  "readinessProbe": {"tcpSocket": {"port": 8443},
+                                     "periodSeconds": 2},
+                  "volumeMounts": [{"name": "tls", "mountPath": "/tls"}]}],
+                "volumes": [{"name": "tls",
+                             "secret": {"secretName": "tls"}}]}}}},
+    {"apiVersion": "v1", "kind": "Service",
+     "metadata": {"name": name, "namespace": ns},
+     "spec": {"selector": labels, "ipFamilyPolicy": "PreferDualStack",
+              "ports": [{"name": "tls", "port": 443,
+                         "targetPort": 8443}]}}]
+
+def gateway_objects():
+  """The GatewayClass, the Gateway and its routes."""
+  gw = "gateway.networking.k8s.io/v1"
+
+  def route(name, hosts, refs):
+    return {"apiVersion": gw, "kind": "TLSRoute",
+            "metadata": {"name": name, "namespace": GW_NS},
+            "spec": {"parentRefs": [{"name": "gw"}], "hostnames": hosts,
+                     "rules": [{"backendRefs": refs}]}}
+  return [
+    {"apiVersion": gw, "kind": "GatewayClass", "metadata": {"name": "f"},
+     "spec": {"controllerName": CONTROLLER}},
+    {"apiVersion": gw, "kind": "Gateway",
+     "metadata": {"name": "gw", "namespace": GW_NS},
+     "spec": {"gatewayClassName": "f", "listeners": [{
+       "name": "tls", "port": 443, "protocol": "TLS",
+       "tls": {"mode": "Passthrough"},
+       "allowedRoutes": {"namespaces": {"from": "All"}}}]}},
+    route("one", ["one.example.test"], [{"name": "one", "port": 443}]),
+    route("two", ["two.example.test"], [{"name": "two", "port": 443}]),
+    route("wild", ["*.wild.example.test"], [{"name": "two", "port": 443}]),
+    route("split", ["split.example.test"],
+          [{"name": "one", "port": 443, "weight": 3},
+           {"name": "two", "port": 443, "weight": 1}]),
+    route("far", ["far.example.test"],
+          [{"name": "far", "namespace": FAR_NS, "port": 443}]),
+  ]
+
+GRANT = {"apiVersion": "gateway.networking.k8s.io/v1",
+         "kind": "ReferenceGrant",
+         "metadata": {"name": "from-gw", "namespace": FAR_NS},
+         "spec": {"from": [{"group": "gateway.networking.k8s.io",
+                            "kind": "TLSRoute", "namespace": GW_NS}],
+                  "to": [{"group": "", "kind": "Service"}]}}
+
+def clients(nodes, image):
+  """A client pod on each node."""
+  return [{"apiVersion": "v1", "kind": "Pod",
+           "metadata": {"name": f"client-{i}", "namespace": GW_NS,
+                        "labels": {"role": "client"}},
+           "spec": {"nodeName": n, "tolerations": [{"operator": "Exists"}],
+                    "containers": [{"name": "c", "image": image,
+                                    "imagePullPolicy": "Never",
+                                    "command": ["sleep", "infinity"]}]}}
+          for i, n in enumerate(nodes)]
+
+def parse(out):
+  """A client's line: (word, [fields])."""
+  words = (out or "").split()
+  if not words:
+    return ("ERR", [])
+  return (words[0], words[1:])
+
+class World:
+  """The cluster, the outside client and what they say."""
+
+  def __init__(self, run, args, outside):
+    self.run = run
+    self.args = args
+    self.outside = outside
+
+  def from_outside(self, addr, name):
+    r = subprocess.run([self.args.docker, "exec", self.outside, "python3",
+                        "-c", CLIENT, addr, "443", name],
+                       capture_output=True, text=True, check=False)
+    return parse(r.stdout)
+
+  def from_pod(self, pod, addr, name):
+    r = subprocess.run([self.run.kubectl, "exec", "-n", GW_NS, pod, "--",
+                        "python3", "-c", CLIENT, addr, "443", name],
+                       capture_output=True, text=True, env=self.run.env(),
+                       check=False)
+    return parse(r.stdout)
+
+  def gateway(self):
+    return self.run.kj("get", "gateway", "-n", GW_NS, "gw")
+
+  def routes(self):
+    return {r["metadata"]["name"]: r for r in self.run.kj(
+      "get", "tlsroutes", "-n", GW_NS)["items"]}
+
+def cond(conds, kind):
+  """The condition of `kind` among `conds`, or {}."""
+  return next((c for c in conds or [] if c.get("type") == kind), {})
+
+def parent_cond(route, kind):
+  parents = (route.get("status") or {}).get("parents") or []
+  mine = [p for p in parents if p.get("controllerName") == CONTROLLER]
+  return cond(mine[0]["conditions"], kind) if mine else {}
+
+def addresses(gw):
+  return [a["value"] for a in (gw.get("status") or {}).get("addresses") or []]
+
+def programmed(w):
+  gw = w.gateway()
+  st = gw.get("status") or {}
+  addrs = addresses(gw)
+  ok = (cond(st.get("conditions"), "Programmed").get("status") == "True"
+        and {ipaddress.ip_address(a).version for a in addrs} >= {4, 6})
+  return addrs if ok else None
+
+def until(fetch, good, timeout=90):
+  return dual.settle(fetch, good, timeout=timeout)
+
+def scenario(run, results, args, w, nodes):
+  """Every check, into `results`."""
+  # A run on a cluster reused starts without G6's grant.
+  run.k("delete", "referencegrant", "-n", FAR_NS, "from-gw",
+        "--ignore-not-found", quiet=True)
+  addrs = base.wait("the Gateway programmed with both families",
+                    lambda: programmed(w), timeout=300)
+  print(f"the Gateway's addresses: {addrs}", flush=True)
+  gw = w.gateway()
+  cls = run.kj("get", "gatewayclass", "f")
+  [listener] = gw["status"]["listeners"]
+  routes = until(w.routes, lambda rs: all(
+    parent_cond(r, "Accepted").get("status") == "True" for r in rs.values())
+    and len(rs) == 5)
+  resolved = {n: parent_cond(r, "ResolvedRefs") for n, r in routes.items()}
+  results["G1. the class accepted, the Gateway programmed with both "
+          "families, 5 routes attached and resolved but far's"] = (
+    cond(cls["status"]["conditions"], "Accepted").get("status") == "True"
+    and listener["attachedRoutes"] == 5
+    and all(resolved[n].get("status") == "True"
+            for n in ("one", "two", "wild", "split"))
+    and resolved["far"].get("reason") == "RefNotPermitted",
+    f"addresses {addrs}, listener {listener['attachedRoutes']} routes, "
+    f"resolved {[(n, c.get('reason')) for n, c in resolved.items()]}")
+
+  got = until(lambda: {(a, n): w.from_outside(a, n) for a in addrs
+                       for n in ("one.example.test", "two.example.test")},
+              lambda g: all(v[0] == "OK" for v in g.values()))
+  ok = all(v[0] == "OK" and v[1][0] == n.split(".")[0] and v[1][1] == n
+           and v[1][3] == "ping" and int(v[1][4]) > 0
+           for (a, n), v in got.items())
+  results["G2. from outside, both families: each name to its backend, "
+          "the backend's own TLS session, bytes unchanged"] = (ok, f"{got}")
+
+  wild = {(a, n): w.from_outside(a, n) for a in addrs
+          for n in ("x.wild.example.test", "a.b.wild.example.test",
+                    "wild.example.test")}
+  ok = all((v[0] == "RST") if n == "wild.example.test"
+           else (v[0] == "OK" and v[1][0] == "two")
+           for (a, n), v in wild.items())
+  results["G3. *.wild.example.test takes x. and a.b., not the bare "
+          "name"] = (ok, f"{wild}")
+
+  none = {(a, n): w.from_outside(a, n) for a in addrs
+          for n in ("other.example.org", "-")}
+  ok = all(v[0] == "RST" and float(v[1][-1]) < 1.0 for v in none.values())
+  results["G4. a name no route takes, and no name, reset within a "
+          "second"] = (ok, f"{none}")
+
+  counts = {}
+  for i in range(60):
+    word, f = w.from_outside(addrs[i % len(addrs)], "split.example.test")
+    key = f[0] if word == "OK" else word
+    counts[key] = counts.get(key, 0) + 1
+  results["G5. split.example.test 3:1 over 60 connections"] = (
+    33 <= counts.get("one", 0) <= 54
+    and counts.get("one", 0) + counts.get("two", 0) == 60, f"{counts}")
+
+  before = {a: w.from_outside(a, "far.example.test") for a in addrs}
+  run.k("apply", "-f", "-", stdin=json.dumps(GRANT))
+  route = until(lambda: w.routes()["far"], lambda r: parent_cond(
+    r, "ResolvedRefs").get("status") == "True")
+  after = until(lambda: {a: w.from_outside(a, "far.example.test")
+                         for a in addrs},
+                lambda g: all(v[0] == "OK" for v in g.values()))
+  results["G6. a backend in another namespace: reset without a "
+          "ReferenceGrant, reached with one"] = (
+    all(v[0] == "RST" for v in before.values())
+    and parent_cond(route, "ResolvedRefs").get("status") == "True"
+    and all(v[0] == "OK" and v[1][0] == "far" for v in after.values()),
+    f"before {before}, after {after}")
+
+  pods = sorted(base.pods(run, GW_NS, "role=client"))
+  inside = {(p, a): w.from_pod(p, a, "one.example.test")
+            for p in pods for a in addrs}
+  results["G7. from a pod on each node, both families"] = (
+    len(pods) == len(nodes)
+    and all(v[0] == "OK" and v[1][0] == "one" for v in inside.values()),
+    f"{inside}")
+
+  node_addrs = set()
+  for n in run.kj("get", "nodes")["items"]:
+    node_addrs |= {a["address"] for a in n["status"]["addresses"]
+                   if a["type"] == "InternalIP"}
+  svc = next(s for s in run.kj("get", "svc", "-n", GW_NS)["items"]
+             if s["metadata"].get("labels", {}).get("f.einheit.dev/gateway")
+             == "gw")
+  node_port = svc["spec"]["ports"][0]["targetPort"]
+  slices = run.kj("get", "endpointslices", "-n", GW_NS, "-l",
+                  "kubernetes.io/service-name=" + svc["metadata"]["name"])
+  ready = {(s["endpoints"][0]["nodeName"], s["addressType"])
+           for s in slices["items"]
+           if s["endpoints"][0]["conditions"].get("ready")
+           and s["ports"][0]["port"] == node_port}
+  listening = {}
+  for pod, (_ip, node) in base.pods(run, "kube-system",
+                                    "app.kubernetes.io/name=f").items():
+    out = run.k("exec", "-n", "kube-system", pod, "-c", "fd", "--", "fctl",
+                "status", quiet=True, check=False)
+    try:
+      gwst = json.loads(out)["l7"]["handoff"]["gateway"]
+      listening[node] = [li["listening"] for li in gwst["listeners"]]
+    except (ValueError, KeyError, TypeError):
+      listening[node] = out[-200:]
+  peers = {v[1][2] for v in list(got.values()) + list(inside.values())
+           if v[0] == "OK"}
+  results["G8. every node serves the node port, ready, and the backend "
+          "sees a node's address"] = (
+    ready == {(n, f) for n in nodes for f in ("IPv4", "IPv6")}
+    and all(v == [True] for v in listening.values())
+    and len(listening) == len(nodes) and peers <= node_addrs,
+    f"node port {node_port}, ready {sorted(ready)}, fd {listening}, "
+    f"peers {peers}")
+
+def main():
+  """Create the cluster and the outside, deploy, check, report."""
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--kind", required=True)
+  ap.add_argument("--kubectl", required=True)
+  ap.add_argument("--work", default=tempfile.gettempdir())
+  ap.add_argument("--name", default="f-gateway")
+  ap.add_argument("--image", default="docker.io/library/f:gw-dev")
+  ap.add_argument("--compiler-image",
+                  default="docker.io/library/f-compiler:gw-dev")
+  ap.add_argument("--routing", choices=("native", "tunnel"),
+                  default="native")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd under DIR/<role>")
+  ap.add_argument("--reuse", action="store_true",
+                  help="the cluster exists and f is deployed on it")
+  ap.add_argument("--delete", action="store_true",
+                  help="delete the cluster and the client at the end")
+  ap.add_argument("--docker", default="docker")
+  args = ap.parse_args()
+  work = pathlib.Path(args.work)
+  work.mkdir(parents=True, exist_ok=True)
+  run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
+  outside = f"{args.name}-outside"
+  compiler = args.compiler_image.split("/")[-1]
+  results = {}
+  try:
+    if not args.reuse:
+      no_proxy = args.routing == "tunnel"
+      for role in ("control-plane", "worker"):
+        if args.node_storage:
+          (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                         exist_ok=True)
+      (work / "kind.yaml").write_text(dual.kind_config(
+        args.node_storage, no_kube_proxy=no_proxy))
+      run.sh(args.kind, "create", "cluster", "--name", args.name,
+             "--config", work / "kind.yaml", "--kubeconfig",
+             work / "kubeconfig")
+      run.sh(args.kind, "load", "docker-image", "--name", args.name,
+             args.image.split("/")[-1], compiler)
+      api = ""
+      if no_proxy:
+        cp = next(n for n in run.kj("get", "nodes")["items"]
+                  if n["metadata"]["name"].endswith("-control-plane"))
+        api = next(a["address"] for a in cp["status"]["addresses"]
+                   if a["type"] == "InternalIP" and ":" not in a["address"])
+      run.k("apply", "-f", "-", stdin=manifest(args, api))
+      run.k("apply", "--server-side", "-f", crds(work), quiet=True)
+    nodes = sorted(n["metadata"]["name"] for n in
+                   run.kj("get", "nodes")["items"])
+    base.wait("every node Ready", lambda: all(
+      any(c["type"] == "Ready" and c["status"] == "True"
+          for c in n["status"]["conditions"])
+      for n in run.kj("get", "nodes")["items"]), timeout=300)
+    ranges, _ends = lbp.pool_ranges(args.docker)
+    crt, key = certificate(work)
+    docs = [lbp.pool(ranges, default=True)]
+    for ns in (GW_NS, FAR_NS):
+      docs.append({"apiVersion": "v1", "kind": "Namespace",
+                   "metadata": {"name": ns}})
+    lbp.apply(run, *docs)
+    for ns in (GW_NS, FAR_NS):
+      run.k("create", "secret", "tls", "tls", "-n", ns, f"--cert={crt}",
+            f"--key={key}", check=False, quiet=True)
+    lbp.apply(run, *backend(GW_NS, "one", compiler, replicas=2),
+              *backend(GW_NS, "two", compiler),
+              *backend(FAR_NS, "far", compiler),
+              *clients(nodes, compiler), *gateway_objects())
+    for ns, d in ((GW_NS, "one"), (GW_NS, "two"), (FAR_NS, "far")):
+      run.k("rollout", "status", "-n", ns, f"deployment/{d}",
+            "--timeout=300s", quiet=True)
+    subprocess.run([args.docker, "rm", "-f", outside], capture_output=True,
+                   check=False)
+    run.sh(args.docker, "run", "-d", "--name", outside, "--network", "kind",
+           "--entrypoint", "sleep", compiler, "infinity")
+    scenario(run, results, args, World(run, args, outside), nodes)
+  except Exception as exc:  # noqa: BLE001 - report what ran, then why
+    print(f"\nstopped: {exc}", flush=True)
+  finally:
+    if args.delete:
+      subprocess.run([args.docker, "rm", "-f", outside], capture_output=True,
+                     check=False)
+      run.sh(args.kind, "delete", "cluster", "--name", args.name,
+             check=False)
+  print()
+  ok = len(results) == CHECKS
+  for name, (passed, detail) in results.items():
+    print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
+    ok &= passed
+  print(f"\n{sum(p for p, _d in results.values())}/{CHECKS}")
+  return 0 if ok else 1
+
+if __name__ == "__main__":
+  sys.exit(main())

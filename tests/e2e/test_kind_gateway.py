@@ -1,0 +1,63 @@
+"""kind_gateway.py's own parts: the objects it applies, read by the
+agent's Gateway logic as the controller would, and how it reads its
+client's answers."""
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "agent"))
+import kind_gateway as kg  # noqa: E402
+
+from f_agent import gwapi  # noqa: E402
+from f_agent import model  # noqa: E402
+
+def test_the_gateway_and_routes_are_what_f_serves():
+  objs = kg.gateway_objects()
+  [cls] = [o for o in objs if o["kind"] == "GatewayClass"]
+  [gw] = [o for o in objs if o["kind"] == "Gateway"]
+  routes = [o for o in objs if o["kind"] == "TLSRoute"]
+  assert cls["spec"]["controllerName"] == gwapi.CONTROLLER
+  services = {f"{ns}/{n}": model.Service(
+    ns, n, ports=(model.ServicePort("tls", 443, "TCP", 8443),))
+    for ns, n in ((kg.GW_NS, "one"), (kg.GW_NS, "two"), (kg.FAR_NS, "far"))}
+  p = gwapi.plan([cls], [gw], routes, [], services, [], {}, {}, {}, {})
+  [listener] = p.gateways[f"{kg.GW_NS}/gw"]["listeners"]
+  assert listener["attachedRoutes"] == 5
+  reasons = {k.split("/")[1]: v[0]["conditions"][1]["reason"]
+             for k, v in p.routes.items()}
+  assert reasons == {"one": "ResolvedRefs", "two": "ResolvedRefs",
+                     "wild": "ResolvedRefs", "split": "ResolvedRefs",
+                     "far": "RefNotPermitted"}
+  # The grant the script applies makes the far route resolve.
+  p = gwapi.plan([cls], [gw], routes, [kg.GRANT], services, [], {}, {}, {},
+                 {})
+  assert p.routes[f"{kg.GW_NS}/far"][0]["conditions"][1]["status"] == "True"
+
+def test_the_backends_and_clients_run_the_image_asked():
+  objs = kg.backend("gw", "one", "img:x", replicas=2)
+  dep, svc = objs
+  pod = dep["spec"]["template"]["spec"]
+  assert dep["spec"]["replicas"] == 2
+  assert pod["containers"][0]["image"] == "img:x"
+  assert pod["containers"][0]["command"][:2] == ["python3", "-c"]
+  assert svc["spec"]["ports"] == [{"name": "tls", "port": 443,
+                                   "targetPort": 8443}]
+  pods = kg.clients(["n1", "n2"], "img:x")
+  assert [p["spec"]["nodeName"] for p in pods] == ["n1", "n2"]
+
+def test_the_clients_answers_are_read_by_their_first_word():
+  assert kg.parse("OK one one.example.test 172.18.0.3 ping 812 0.01") == (
+    "OK", ["one", "one.example.test", "172.18.0.3", "ping", "812", "0.01"])
+  assert kg.parse("RST 0.002") == ("RST", ["0.002"])
+  assert kg.parse("") == ("ERR", [])
+
+def test_conditions_are_found_by_type():
+  route = {"status": {"parents": [
+    {"controllerName": "other", "conditions": [
+      {"type": "Accepted", "status": "False"}]},
+    {"controllerName": kg.CONTROLLER, "conditions": [
+      {"type": "Accepted", "status": "True"}]}]}}
+  assert kg.parent_cond(route, "Accepted")["status"] == "True"
+  assert kg.parent_cond({}, "Accepted") == {}
+  assert kg.cond([], "Programmed") == {}
