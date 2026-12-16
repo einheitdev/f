@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,6 +39,29 @@ class BpfUnavailable(RuntimeError):
   Reasons include: libbpf not installed, kernel
   unprivileged_bpf_disabled=2 with no CAP_BPF, missing clang.
   """
+
+
+class ClockBeforeBoot(BpfUnavailable):
+  """Raised when a case needs an entry older than the host has been up.
+
+  The program's clock is `bpf_ktime_get_ns`, CLOCK_MONOTONIC, which
+  starts near 0 at boot and which no test can move. The oracles make
+  time pass by moving an entry's timestamp back instead (`age_map`, a
+  seeded `age`), and a timestamp cannot go below 0: on a host up for
+  12 hours, an entry aged a day would read 12 hours old, and a case
+  about a day's lifetime would fail for the host's sake, not the
+  program's. A real clock offset would mean compiling another program
+  than the one under test, so the BPF oracle skips such a case instead,
+  saying why; the specification and the interpreter still run it.
+  """
+
+
+def before_boot(age_ns: int, now_ns: int) -> str:
+  """What `ClockBeforeBoot` says: the age a case asks for, and how long
+  the host has been up."""
+  return (f"this case ages an entry {age_ns / 1e9:,.0f} s, and the host "
+          f"has been up {now_ns / 1e9:,.0f} s: bpf_ktime_get_ns cannot "
+          f"read a time before boot")
 
 
 @dataclass(frozen=True)
@@ -1257,17 +1281,27 @@ def age_map(libbpf, obj, name, ns: int) -> None:
   affinity maps, `fwl_svc_aff` / `fwl_svc6_aff`), which is moved back,
   never below 0. The oracles cannot move the program's clock, so this
   is how time passes between two steps. A map the object lacks is left
-  alone.
+  alone. Raises ClockBeforeBoot when an entry would have to go before
+  boot (`aged_value`).
   """
   key_name = name if isinstance(name, bytes) else name.encode()
   dump = dump_map(libbpf, obj, key_name)
   if not dump:
     return
-  aged = {}
-  for k, v in dump.items():
-    seen = int.from_bytes(v[:8], sys.byteorder)
-    aged[k] = max(0, seen - ns).to_bytes(8, sys.byteorder) + v[8:]
+  aged = {k: aged_value(v, ns) for k, v in dump.items()}
   _populate_map(libbpf, obj, key_name.decode(), aged)
+
+
+def aged_value(value: bytes, ns: int, now_ns: int | None = None) -> bytes:
+  """`value`, whose first 8 bytes are a `bpf_ktime_get_ns` timestamp,
+  made `ns` older. An unset timestamp (0) stays 0; one that would go
+  below 0 cannot be written, as the entry would then read younger than
+  asked, and raises ClockBeforeBoot."""
+  seen = int.from_bytes(value[:8], sys.byteorder)
+  if 0 < seen < ns:
+    now = time.monotonic_ns() if now_ns is None else now_ns
+    raise ClockBeforeBoot(before_boot(ns + now - seen, now))
+  return max(0, seen - ns).to_bytes(8, sys.byteorder) + value[8:]
 
 
 def _read_counter_totals(

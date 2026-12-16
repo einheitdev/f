@@ -312,6 +312,22 @@ def _service_lb_init(program: ast.Program,
   return out
 
 
+def _seed_before_boot(case: pkt.PktCase,
+                      now_ns: int | None = None) -> str | None:
+  """Why the BPF oracle cannot seed `case`'s flows as old as it says
+  (`bpf_runner.ClockBeforeBoot`): a reverse or affinity entry whose
+  `age` is longer than the host has been up, which would be written as
+  of boot and read younger. None when it can."""
+  now = time.monotonic_ns() if now_ns is None else now_ns
+  _, rev = case.service_seed
+  ages = [v.age or 0 for v in rev.values()]
+  ages += [v.age for v in case.affinity_seed.values()]
+  oldest = int(max(ages, default=0) * 1e9)
+  if oldest and oldest >= now:
+    return bpf_runner.before_boot(oldest, now)
+  return None
+
+
 def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   """The case's `state.services` as seeds of the two flow maps."""
   fwd, rev = case.service_seed
@@ -1086,6 +1102,9 @@ def _bpf_oracle(
 
   program = _zone_program(program, case.ingress_zone, case.hook)
   c_source = emitter.emit(program)
+  young = _seed_before_boot(case)
+  if young:
+    return OracleResult("bpf", "skip", young)
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
     program, case.geoip_data or {}
@@ -1913,6 +1932,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     return OracleResult(
       "bpf", "skip", "skipped because compile failed (see interpreter)"
     )
+  # An entry seeded older than the host, or one a step's `advance`
+  # would age past boot (`bpf_runner.age_map` raises), cannot be shown.
+  young = _seed_before_boot(case)
+  if young:
+    return OracleResult("bpf", "skip", young)
   inp = _seq_bpf_inputs(program, case)
   if emitter.bundle_holds_l7(inp.program):
     return _seq_l7_bpf_oracle(case, inp)
@@ -1943,6 +1967,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         "bpf", "fail",
         f"clang failed to compile emitter output:\n{stderr}",
       )
+    if isinstance(exc, bpf_runner.ClockBeforeBoot):
+      return OracleResult("bpf", "skip", f"{exc}; clang compile passed")
     return OracleResult(
       "bpf", "skip",
       f"BPF_PROG_RUN unavailable ({exc}); clang compile passed",
