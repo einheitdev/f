@@ -281,6 +281,12 @@ auto IsTableUpdate(const nlohmann::json& doc) -> bool {
          doc["update"].get<std::string>() == kUpdateTables;
 }
 
+auto IsRulesetOffer(const nlohmann::json& doc) -> bool {
+  return doc.is_object() && doc.contains("update") &&
+         doc["update"].is_string() &&
+         doc["update"].get<std::string>() == kUpdateRuleset;
+}
+
 auto ApplyTableUpdate(const Policy& policy, const nlohmann::json& doc)
     -> std::expected<Policy, std::string> {
   if (!IsTableUpdate(doc) || !doc.contains("tables") ||

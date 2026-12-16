@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <chrono>
@@ -145,8 +146,10 @@ auto ListenersOf(const f::l7::Handoff& h) -> std::vector<ListenPair> {
 class Service {
  public:
   Service(f::l7::Limits limits, f::l7::TermLimits term_limits,
-          size_t workers, std::string stats_path, std::string health_path)
+          size_t workers, std::string stats_path, std::string health_path,
+          bool offers_ahead)
       : shared_(limits),
+        offers_ahead_(offers_ahead),
         term_limits_(term_limits),
         stats_path_(std::move(stats_path)),
         health_path_(std::move(health_path)) {
@@ -249,9 +252,10 @@ class Service {
     resync_asked_ = UINT64_MAX;
     SayTables(false);
     spdlog::info(
-        "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
-        "{} proxy listener(s), mark 0x{:x}, {}",
-        zones, shared_.GetPolicy()->ruleset.policy_id, workers_.size(),
+        "handoff taken: {} zone(s) held, policy {:08x} stamp {:06x}, {} "
+        "worker(s), {} proxy listener(s), mark 0x{:x}, {}",
+        zones, shared_.GetPolicy()->ruleset.policy_id,
+        shared_.GetPolicy()->ruleset.stamp, workers_.size(),
         pairs.size(), held_->handoff.doc.value("mark", 0U),
         held_->hops ? "sent on the forwarded link where there is one"
                     : "sent by the raw sockets");
@@ -306,13 +310,40 @@ class Service {
   }
 
   /// Tells fwd the table delta format f-l7 reads and the generation it
-  /// holds, asking for every table whole with `resync` (f/l7/report.h).
+  /// holds, asking for every table whole with `resync` (f/l7/report.h);
+  /// and that it reads a ruleset offered ahead of a reload.
   void SayTables(bool resync) {
     drops_.Send(f::l7::EncodeTagged(
-        f::l7::kTablesTag, {{"v", f::l7::kReportVersion},
-                            {"delta", f::l7::kTableDeltaVersion},
-                            {"generation", store_.Generation()},
-                            {"resync", resync}}));
+        f::l7::kTablesTag,
+        {{"v", f::l7::kReportVersion},
+         {"delta", f::l7::kTableDeltaVersion},
+         {"ruleset_offer", offers_ahead_ ? f::l7::kRulesetOfferVersion : 0},
+         {"generation", store_.Generation()},
+         {"resync", resync}}));
+  }
+
+  /// A ruleset fwd offered ahead of a reload (f/l7/handoff.h): kept
+  /// beside the one in force for the copies the reload's programs
+  /// stamp with it, until the handoff puts it in force. Nothing else
+  /// changes; one that does not read is refused and changes nothing.
+  void Prepare(const nlohmann::json& doc) {
+    auto& c = shared_.counters;
+    auto policy = f::l7::PolicyOf(doc);
+    if (!policy) {
+      c.ruleset_offer_errors.fetch_add(1, std::memory_order_relaxed);
+      spdlog::error("ruleset offered ahead refused: {}; its copies wait "
+                    "for the handoff",
+                    policy.error());
+      return;
+    }
+    uint32_t stamp = policy->ruleset.stamp;
+    uint32_t id = policy->ruleset.policy_id;
+    shared_.Prepare(std::make_shared<const f::l7::Policy>(std::move(*policy)),
+                    NowNs());
+    c.rulesets_offered.fetch_add(1, std::memory_order_relaxed);
+    spdlog::info("ruleset offered ahead: policy {:08x} stamp {:06x} of {}, "
+                 "kept until its handoff",
+                 id, stamp, doc.value("bundle", std::string{}));
   }
 
   /// Writes the heartbeat while every worker turns; and the stats.
@@ -354,6 +385,10 @@ class Service {
         {"pid", ::getpid()},
         {"workers", workers_.size()},
         {"policy_id", policy ? policy->ruleset.policy_id : 0},
+        {"stamp", policy ? policy->ruleset.stamp : 0},
+        // Rulesets kept beside the one in force, for copies a reload's
+        // programs stamped with them.
+        {"rulesets_kept", shared_.Kept(NowNs())},
         {"zones", policy ? policy->ruleset.zones.size() : 0},
         {"counters", counters},
         {"limits",
@@ -548,9 +583,12 @@ class Service {
   }
 
   f::l7::Shared shared_;
+  /// Whether fwd is told f-l7 reads a ruleset offered ahead of a reload
+  /// (`--no-offers-ahead` says not, as an f-l7 from before them).
+  bool offers_ahead_ = true;
   /// The policy in force, whole or by deltas; published into `shared_`.
   f::l7::PolicyStore store_{[this](std::shared_ptr<const f::l7::Policy> p) {
-    shared_.SetPolicy(std::move(p));
+    shared_.SetPolicy(std::move(p), NowNs());
   }};
   /// The generation a whole update was last asked for at.
   uint64_t resync_asked_ = UINT64_MAX;
@@ -635,6 +673,7 @@ auto main(int argc, char** argv) -> int {
   std::string log_level = "info";
   std::string seccomp = "enforce";
   std::string probe;
+  bool no_offers_ahead = false;
   app.add_option("-s,--socket", socket_path, "fwd's handoff socket");
   app.add_option("-w,--workers", workers, "worker threads (1 to 4)")
       ->check(CLI::Range(1, static_cast<int>(f::l7::kRings)));
@@ -655,6 +694,10 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--max-relayed", max_relayed,
                  "proxy to: terminated connections one worker holds at "
                  "most");
+  app.add_flag("--no-offers-ahead", no_offers_ahead,
+               "do not take a reload's ruleset before its programs are "
+               "attached (as an f-l7 from before that): their copies "
+               "wait for the handoff after the attach; for tests");
   app.add_option("--health", health_path,
                  "write f-l7's state here as JSON, once a second: what "
                  "--probe reads (f/l7/health.h)");
@@ -710,9 +753,13 @@ auto main(int argc, char** argv) -> int {
   limits.global = global;
   limits.stall_release_ns = uint64_t{stall_ms} * kNsPerMs;
   limits.names_per_s = names_per_s;
+  // A ruleset a reload replaced is kept for the flows its programs
+  // parked, which wait at most their deadline.
+  limits.keep_ns = std::max(limits.keep_ns, 3 * limits.hello_timeout_ns);
   term_limits.authority_wait_ns = uint64_t{authority_wait_ms} * kNsPerMs;
   term_limits.max_conns = max_relayed;
-  Service service(limits, term_limits, workers, stats_path, health_path);
+  Service service(limits, term_limits, workers, stats_path, health_path,
+                  !no_offers_ahead);
 
   std::thread heartbeat([&service] {
     uint64_t ticks = 0;
@@ -755,6 +802,11 @@ auto main(int argc, char** argv) -> int {
       if (f::l7::IsTableUpdate(h->doc) || f::l7::IsTableDelta(h->doc)) {
         h->CloseAll();
         service.Update(h->doc);
+        continue;
+      }
+      if (f::l7::IsRulesetOffer(h->doc)) {
+        h->CloseAll();
+        service.Prepare(h->doc);
         continue;
       }
       service.Take(std::move(*h));

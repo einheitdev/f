@@ -110,6 +110,22 @@ inline constexpr std::string_view kUpdateTables = "tables";
 /// Whether `doc` is a table update rather than a handoff.
 auto IsTableUpdate(const nlohmann::json& doc) -> bool;
 
+/// A ruleset offered ahead of a reload: a document with no descriptors,
+/// `{"update": "ruleset", "bundle": <dir>, "ruleset": <l7.json's text>,
+/// "tables": {<source>: <the file's text>}}`, the ruleset and tables a
+/// handoff would carry (`L7RulesetOffer`, f/l7_host.h). fwd attaches a
+/// reload's programs hook by hook and hands f-l7 the new ruleset only
+/// after; it sends this first, so f-l7 has the ruleset the new programs
+/// stamp their copies with before the first of them comes, and keeps it
+/// beside the one in force (`Shared::Prepare`) until the handoff. Sent
+/// only to an f-l7 that said it reads it (`kRulesetOfferVersion` in
+/// its "FL7T", f/l7/report.h); an older f-l7 waits for the handoff.
+inline constexpr std::string_view kUpdateRuleset = "ruleset";
+inline constexpr int kRulesetOfferVersion = 1;
+
+/// Whether `doc` is a ruleset offered ahead of a reload.
+auto IsRulesetOffer(const nlohmann::json& doc) -> bool;
+
 /// `policy` with the tables a table update names read again from it:
 /// every table of the ruleset whose `source` the update carries,
 /// emptied and refilled. Tables it does not name keep their entries.

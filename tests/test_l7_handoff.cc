@@ -178,6 +178,24 @@ TEST(L7HandoffTest, PolicyRefusesAMissingTableUnlessWritable) {
   EXPECT_FALSE(PolicyOf({{"ruleset", "{}"}}).has_value());
 }
 
+// A ruleset offered ahead of a reload: told apart from a handoff and a
+// table update, and read as a handoff's ruleset and tables are.
+TEST(L7HandoffTest, ARulesetOfferedAheadReadsAsAHandoffsPolicy) {
+  nlohmann::json offer = {
+      {"update", "ruleset"},
+      {"bundle", "/var/lib/f/compiled/b"},
+      {"ruleset", RulesetWithTable(true)},
+      {"tables", {{"/var/lib/f/tables/names.txt", "*.bad.example = 1\n"}}}};
+  EXPECT_TRUE(IsRulesetOffer(offer));
+  EXPECT_FALSE(IsTableUpdate(offer));
+  EXPECT_FALSE(IsRulesetOffer({{"update", "tables"}}));
+  EXPECT_FALSE(IsRulesetOffer({{"ruleset", "{}"}}));
+  EXPECT_FALSE(IsRulesetOffer(nlohmann::json::array()));
+  auto p = PolicyOf(offer);
+  ASSERT_TRUE(p.has_value()) << p.error();
+  EXPECT_TRUE(p->tables.NameIn(0, "x.bad.example"));
+}
+
 // A runtime write to a table f-l7 reads: fwd sends the table's file
 // again, with no descriptors, and f-l7 reads it into the policy in
 // force without a reload.

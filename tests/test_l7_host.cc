@@ -70,6 +70,21 @@ TEST(L7OfferTest, NoRulesetNoOffer) {
   EXPECT_TRUE(L7OfferDocument(bundle, "/b", 1, Reader({})).is_null());
 }
 
+TEST(L7OfferTest, ARulesetOfferedAheadOfAReload) {
+  auto doc = L7RulesetOffer(
+      "/b",
+      Reader({{"/b/l7.json", kRuleset}, {"/t/b.txt", "443\n"}}));
+  ASSERT_TRUE(doc.is_object());
+  EXPECT_TRUE(l7::IsRulesetOffer(doc));
+  EXPECT_EQ(doc["bundle"], "/b");
+  EXPECT_EQ(doc["ruleset"], kRuleset);
+  EXPECT_EQ(doc["tables"].size(), 1U);
+  EXPECT_EQ(doc["tables"]["/t/b.txt"], "443\n");
+  // No descriptors and no mark: it changes nothing but what f-l7 keeps.
+  EXPECT_FALSE(doc.contains("mark"));
+  EXPECT_TRUE(L7RulesetOffer("/b", Reader({})).is_null());
+}
+
 TEST(L7TablesTest, TheTablesARulesetReads) {
   auto names = L7TableNamesOf(nlohmann::json::parse(kRuleset));
   EXPECT_EQ(names, (std::set<std::string>{"a", "b"}));
@@ -314,6 +329,22 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   ASSERT_EQ(drops.size(), 1U);
   EXPECT_EQ(drops[0].name, "x.bad.example");
   EXPECT_EQ(drops[0].rule_index, 2U);
+  // A ruleset offered ahead of a reload goes only to an f-l7 that said
+  // it reads one: an older f-l7 would take it for a handoff.
+  EXPECT_FALSE(host.OfferAhead(dir.string()));
+  auto told = l7::EncodeTagged(
+      l7::kTablesTag,
+      {{"v", 1}, {"delta", 1}, {"ruleset_offer", l7::kRulesetOfferVersion}});
+  ASSERT_EQ(::send(h->Fd(l7::kFdDrops), told.data(), told.size(), 0),
+            static_cast<ssize_t>(told.size()));
+  EXPECT_EQ(host.DrainDrops(&drops, 124), 0U);
+  EXPECT_TRUE(host.OfferAhead(dir.string()));
+  auto ahead = l7::RecvHandoff(client);
+  ASSERT_TRUE(ahead.has_value()) << ahead.error();
+  EXPECT_TRUE(l7::IsRulesetOffer(ahead->doc));
+  EXPECT_TRUE(ahead->fds.empty());
+  EXPECT_EQ(ahead->doc["ruleset"], R"({"tables": {}})");
+  EXPECT_EQ(host.Status()["offers_ahead"], 1);
   // f-l7 goes: the peer is dropped, the next connection is handed the
   // same offer.
   h->CloseAll();

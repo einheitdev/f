@@ -219,6 +219,33 @@ auto ReadL7Datapath(int stats_fd) -> std::vector<uint64_t> {
   return out;
 }
 
+namespace {
+
+/// The entries of every table ruleset `text` names, by path, read with
+/// `read`: f-l7 opens no file of fwd's. One that cannot be read is left
+/// out.
+auto L7TablesOf(const std::string& text, const L7FileReader& read)
+    -> nlohmann::json {
+  nlohmann::json tables = nlohmann::json::object();
+  auto ruleset = nlohmann::json::parse(text, nullptr, false);
+  if (ruleset.is_object() && ruleset.contains("tables") &&
+      ruleset["tables"].is_object()) {
+    for (const auto& [id, t] : ruleset["tables"].items()) {
+      if (!t.is_object() || !t.contains("source") ||
+          !t["source"].is_string()) {
+        continue;
+      }
+      auto source = t["source"].get<std::string>();
+      if (auto entries = read(source)) {
+        tables[source] = *entries;
+      }
+    }
+  }
+  return tables;
+}
+
+}  // namespace
+
 auto L7OfferDocument(const ZoneBundleHandles& bundle,
                      const std::string& bundle_dir, uint32_t mark,
                      const L7FileReader& read) -> nlohmann::json {
@@ -239,23 +266,23 @@ auto L7OfferDocument(const ZoneBundleHandles& bundle,
   doc["bundle"] = bundle_dir;
   doc["zones"] = bundle.l7_manifest.value("zones", nlohmann::json::object());
   doc["ruleset"] = *text;
-  // The tables' entries, by path: f-l7 opens no file of fwd's.
-  nlohmann::json tables = nlohmann::json::object();
-  auto ruleset = nlohmann::json::parse(*text, nullptr, false);
-  if (ruleset.is_object() && ruleset.contains("tables") &&
-      ruleset["tables"].is_object()) {
-    for (const auto& [id, t] : ruleset["tables"].items()) {
-      if (!t.is_object() || !t.contains("source") ||
-          !t["source"].is_string()) {
-        continue;
-      }
-      auto source = t["source"].get<std::string>();
-      if (auto entries = read(source)) {
-        tables[source] = *entries;
-      }
-    }
+  doc["tables"] = L7TablesOf(*text, read);
+  return doc;
+}
+
+auto L7RulesetOffer(const std::string& bundle_dir, const L7FileReader& read)
+    -> nlohmann::json {
+  std::string path =
+      (std::filesystem::path(bundle_dir) / "l7.json").string();
+  auto text = read(path);
+  if (!text) {
+    return nullptr;
   }
-  doc["tables"] = std::move(tables);
+  nlohmann::json doc;
+  doc["update"] = l7::kUpdateRuleset;
+  doc["bundle"] = bundle_dir;
+  doc["ruleset"] = *text;
+  doc["tables"] = L7TablesOf(*text, read);
   return doc;
 }
 
@@ -356,6 +383,7 @@ void L7Host::Disable() {
 
 void L7Host::DropPeer() {
   tables_.Disconnected();
+  offers_ahead_ok_ = false;
   CloseFd(&peer_fd_);
   CloseFd(&drops_fd_);
   CloseFd(&peer_drops_fd_);
@@ -610,6 +638,35 @@ void L7Host::OnGuardLinks() {
   }
 }
 
+auto L7Host::OfferAhead(const std::string& bundle_dir) -> bool {
+  if (!settings_.enabled || peer_fd_ < 0 || !offers_ahead_ok_) {
+    return false;
+  }
+  auto doc = L7RulesetOffer(bundle_dir, ReadWhole);
+  if (doc.is_null()) {
+    return false;
+  }
+  // As a table update goes: no descriptors, blocking for the send.
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
+  int flags = ::fcntl(peer_fd_, F_GETFL);
+  ::fcntl(peer_fd_, F_SETFL, flags & ~O_NONBLOCK);
+  auto sent = l7::SendHandoff(peer_fd_, std::move(doc), {});
+  ::fcntl(peer_fd_, F_SETFL, flags);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+  if (!sent) {
+    last_error_ = sent.error();
+    spdlog::warn("f-l7: offering the ruleset of {} ahead failed: {}; "
+                 "waiting for f-l7 to reconnect",
+                 bundle_dir, sent.error());
+    DropPeer();
+    return false;
+  }
+  ++offers_ahead_;
+  spdlog::info("f-l7: offered the ruleset of {} ahead of its programs",
+               bundle_dir);
+  return true;
+}
+
 void L7Host::SendOffer() {
   if (peer_fd_ < 0 || offer_.is_null()) {
     return;
@@ -708,6 +765,8 @@ auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
   }
   if (kind == l7::Datagram::kTables) {
     tables_.Told(*doc);
+    offers_ahead_ok_ =
+        doc->value("ruleset_offer", 0) == l7::kRulesetOfferVersion;
     return true;
   }
   if (kind == l7::Datagram::kReport) {
@@ -833,6 +892,7 @@ auto L7Host::Status() const -> nlohmann::json {
           {"offering", !offer_.is_null()},
           {"connections", connections_},
           {"handoffs", handoffs_},
+          {"offers_ahead", offers_ahead_},
           {"table_updates", table_updates_},
           {"table_sends", tables_.Status()},
           {"tables", table_names_},

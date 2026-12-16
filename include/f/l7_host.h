@@ -76,6 +76,13 @@ auto L7OfferDocument(const ZoneBundleHandles& bundle,
                      const std::string& bundle_dir, uint32_t mark,
                      const L7FileReader& read) -> nlohmann::json;
 
+/// A ruleset offered ahead of a reload (f/l7/handoff.h,
+/// `kUpdateRuleset`): `bundle_dir`'s `l7.json` and the entries of every
+/// table it names, read with `read`, as a handoff carries them. Null
+/// when the bundle has no `l7.json`, or it cannot be read.
+auto L7RulesetOffer(const std::string& bundle_dir, const L7FileReader& read)
+    -> nlohmann::json;
+
 /// The names of the tables a ruleset (`l7.json`, parsed) reads: what
 /// f-l7 must be told of when they are written at runtime. Empty for
 /// one that is not a ruleset.
@@ -129,6 +136,11 @@ class L7Host {
   /// What to hand f-l7 from the bundle just loaded: sent now to a
   /// connected f-l7, and to the next one that connects.
   void Offer(const ZoneBundleHandles& bundle, const std::string& bundle_dir);
+  /// Before a reload attaches `bundle_dir`'s programs: its ruleset to a
+  /// connected f-l7 that reads it (`L7RulesetOffer`), so the copies the
+  /// new programs stamp are decided by it at once rather than when the
+  /// handoff comes after the attach. True when it was sent.
+  auto OfferAhead(const std::string& bundle_dir) -> bool;
   /// The interfaces an endpoints zone's onward leg from the node may
   /// leave by (`OnwardPorts`, f/l7_term.h): fwd's broker refuses a leg
   /// whose route goes anywhere else. Given again whenever the attached
@@ -268,6 +280,10 @@ class L7Host {
   nlohmann::json zones_ = nlohmann::json::array();
   uint64_t unreadable_ = 0;
   std::set<std::string> table_names_;
+  /// The connected f-l7 reads a ruleset offered ahead of a reload
+  /// (said in its "FL7T"); and how many were sent.
+  bool offers_ahead_ok_ = false;
+  uint64_t offers_ahead_ = 0;
   L7TableSender tables_;
   uint64_t table_updates_ = 0;
   std::vector<FlowRecord> flows_;

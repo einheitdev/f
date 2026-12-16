@@ -345,6 +345,12 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
                  pins.adopted.size(), pins.discarded.size());
     const ZoneBundleHandles* old =
         e.zone_bundle.programs.empty() ? nullptr : &e.zone_bundle;
+    // The new programs go on hook by hook below, and f-l7 is handed
+    // their ruleset only after (OfferL7). Each copy names the ruleset
+    // its program was compiled with, and f-l7 decides it by that one or
+    // waits for it; offered now, it is there before the first copy of
+    // the new programs is, and a flow they park waits for nothing.
+    e.l7.OfferAhead(dir.string());
     auto loaded = LoadZoneBundle(dir.string(), e.pin_path, old,
                                  e.l7.Enabled());
     if (!loaded) {
