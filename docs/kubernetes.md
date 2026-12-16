@@ -220,7 +220,7 @@ What IPv6 does not do yet, and the details: [kubernetes-internals.md § IPv6](ku
 
 ### Leaving the cluster: masquerade
 
-A pod's packet to an address outside the cluster leaves its node with the node's address, and the reply is given back to the pod. Traffic inside the cluster (pod to pod, pod to node, pod to the API server, and `cluster-cidrs`) keeps the pod's address, so NetworkPolicy still sees the pod. Path-MTU discovery works for a pod behind its node. Masqueraded flows use ports 61440-65535 on the node, which allows 4,096 concurrent flows from one node to one server address and port.
+A pod's packet to an address outside the cluster leaves its node with the node's address, and the reply is given back to the pod. Traffic inside the cluster (pod to pod, pod to node, pod to the API server, and `cluster-cidrs`) keeps the pod's address, so NetworkPolicy still sees the pod. Path-MTU discovery works for a pod behind its node. Masqueraded flows use ports 61440-65535 on the node, which allows 4,096 concurrent flows from one node to one server address and port; a finished connection's port is free again within a minute, so a node sustains some 60 new connections a second to one server address and port.
 
 `masquerade: "0"` turns it off, for a network that routes the pod ranges. Details: [kubernetes-internals.md § Leaving the cluster](kubernetes-internals.md#leaving-the-cluster-masquerade).
 
