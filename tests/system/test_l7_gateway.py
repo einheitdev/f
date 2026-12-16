@@ -183,8 +183,12 @@ Scenarios, each with its control (`--only` picks):
             the box's own to the box's proxy and an unproxied port are
             untouched; connections over two source ports again and
             again, none lost; the reply rules leave with the policy and
-            with fwd.
-  reload    reloads while connections open: fwd swaps between two
+            with fwd. Then both IPv4 proxies below the LAN's masquerade
+            (the server with no route to the LAN): each still sees the
+            client's own address and port, by port and by name, with
+            no NAT mapping; an unproxied port leaves by the
+            masquerade's address; none of 20 connections lost.
+  reload   reloads while connections open: fwd swaps between two
             bundles twenty times (`load bundle`) while clients open TLS
             connections on eight threads, an allowed name on six and a
             denied one on two, each hello in two segments. The two
@@ -808,6 +812,39 @@ drop
 """
 # The rule handing port 82 to the proxy on the clients' segment.
 TP_NEAR_RULE = 4
+# The same proxies below the LAN's masquerade (the typical IPv4 home
+# gateway): a terminated flow is taken before the rewrite, so each proxy
+# sees the client's own address; what no rule hands a proxy leaves by
+# the masquerade's address. The server has no route to the LAN here.
+TRANSPARENT_MASQ_POLICY = f"""\
+upstream dmz4 {{ address = {DMZ_SERVER} port = {TP_DMZ_PORT} \
+mode = transparent }}
+upstream box4 {{ address = {BOX4} port = {TP_BOX_PORT} mode = transparent }}
+zone lan = [lan0]
+zone wan = [wan0]
+zone dmz = [dmz0]
+
+@xdp(lan)
+allow if pkt.dst_ip == {BOX4}
+allow if pkt.dst_ip in [10.0.2.0/24]
+masquerade if pkt.src_ip in [10.0.0.0/24]
+proxy to dmz4 if pkt.dst_port == 80 and pkt.src_ip in [10.0.0.0/24]
+proxy to box4 if pkt.dst_port == 81 and pkt.src_ip in [10.0.0.0/24]
+proxy to dmz4 if pkt.dst_port == 8080 and pkt.src_ip in [10.0.0.0/24] and \
+http.host == "t.example"
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.2.0/24]
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+
+@xdp(dmz)
+allow if pkt.dst_ip in [10.0.0.0/24]
+drop
+"""
 # A socket as fwd makes an onward leg (transparent, f-l7's mark, bound
 # to a client's address) connected where no terminated flow goes:
 # prints "timeout", "connected" or the error.
@@ -4231,6 +4268,55 @@ def transparent_checks(b):
     transparent_routed(b)
   finally:
     b.server.run("ip route del 10.0.0.0/16")
+  # Below the LAN's masquerade: the server has no route to the LAN.
+  transparent_masq(b)
+
+
+def transparent_masq(b):
+  """The transparent scenario's checks below the LAN's masquerade. Its
+  clients' source ports (445xx, 446xx) are its own."""
+  if not use_policy(b, TRANSPARENT_MASQ_POLICY, "transparentmasq"):
+    return
+  rules = wait_reply_rules(2)
+  check("below a masquerade: a reply rule for each transparent upstream",
+        len(rules) == 2 and any(
+            f"from {BOX4} iif lo ipproto tcp sport {TP_BOX_PORT} lookup 247"
+            in r for r in rules), rules)
+  for port, want, what in ((80, DMZ_SERVER, "the DMZ proxy"),
+                           (81, BOX4, "the proxy on the box")):
+    sport = 44500 + port
+    r = echo_client(b.client, SERVER4, port, "--source", "10.0.0.2",
+                    "--sport", str(sport), "--send", "ping")
+    check(f"below a masquerade: {what} sees the client's own address and "
+          "port", r.get("peer") == "10.0.0.2" and
+          r.get("sport") == str(sport) and r.get("local") == want and
+          r.get("echo") is True, r)
+    ts = b.control(10).get("translations", [])
+    check(f"and {what}'s connection made no NAT mapping",
+          not any(t.get("orig_src_port") == sport or
+                  t.get("orig_dst_port") == sport for t in ts), ts)
+  r = echo_client(b.client, SERVER4, 8080, "--source", "10.0.0.2",
+                  "--first", "GET / HTTP/1.1\\r\\nHost: t.example\\r\\n"
+                  "\\r\\n")
+  check("below a masquerade, by name: the DMZ proxy sees the client and "
+        "the request from its first byte", r.get("peer") == "10.0.0.2" and
+        r.get("echo") is True, r)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("below a masquerade: a port nothing terminates leaves by the "
+        "masquerade's address", rc == 0 and recs and
+        recs[-1].get("peer") == WAN1, f"curl {rc} {recs[-1:]}")
+  lost = []
+  for i in range(20):
+    port = 44600 + i % 2
+    extra = ["--send", "x"] if i % 4 < 2 else []
+    r = echo_client(b.client, SERVER4, 80 if i % 5 else 81, "--source",
+                    "10.0.0.2", "--sport", str(port), *extra)
+    if not r.get("ok") or r.get("peer") != "10.0.0.2":
+      lost.append((i, r))
+  check("below a masquerade: 20 connections over two source ports, "
+        "either proxy, none lost", not lost, lost[:3])
+  use_policy(b, POLICY, "bundle")
 
 
 def transparent_routed(b):
