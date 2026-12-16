@@ -170,6 +170,20 @@ Scenarios, each with its control (`--only` picks):
             listener filter into its metadata and its original-
             destination cluster; Squid's `proxy_protocol::>h`), IPv4 and
             IPv6, Envoy over TLS too. Each skipped without its root.
+  transparent `proxy to` an upstream in `mode = transparent`, to a proxy
+            that reads no PROXY header (tests/system/l7/peer_echo.py,
+            which says the peer it sees): one in the DMZ (its default
+            route the box, its replies caught by the leg's TERMINATE
+            entry at the DMZ's companion) and one on the box itself
+            (its replies caught by the reply rule, `iif lo from <it>
+            sport <port>`), IPv4 and IPv6; each sees the client's own
+            address and port, by port and by name (a Host); a proxy on
+            the clients' own segment is refused by fwd (a reset and a
+            drop); the LAN's direct connections to the DMZ proxy's port,
+            the box's own to the box's proxy and an unproxied port are
+            untouched; connections over two source ports again and
+            again, none lost; the reply rules leave with the policy and
+            with fwd.
   reload    reloads while connections open: fwd swaps between two
             bundles twenty times (`load bundle`) while clients open TLS
             connections on eight threads, an allowed name on six and a
@@ -274,6 +288,9 @@ CLIENT_B = "10.0.1.2"
 DMZ_SERVER = "10.0.2.5"
 # The box's address on the DMZ.
 DMZ_BOX = "10.0.2.1"
+# Both on IPv6.
+DMZ6_BOX = "fd00:c::1"
+DMZ6_SERVER = "fd00:c::5"
 # The client's addresses the cap flood comes from.
 FLOOD_SOURCES = [f"10.0.0.{i}" for i in range(10, 16)]
 
@@ -734,6 +751,55 @@ pid_filename /tmp/squid.pid
 coredump_dir /tmp
 """
 PROXY_LOOP = os.path.join(HERE, "l7", "proxy_loop.py")
+# `mode = transparent`: proxies that read no PROXY header and say the
+# peer they see, in the DMZ and on the box itself; one on the clients'
+# own segment, which fwd refuses (it would answer the client directly),
+# and one behind the second uplink, which is no zone's (no companion
+# there to send its replies up). Each rule selects its upstream's
+# family.
+PEER_ECHO = os.path.join(HERE, "l7", "peer_echo.py")
+TP_DMZ_PORT = 8090
+TP_BOX_PORT = 8091
+BOX6 = "fd00:a::1"
+TRANSPARENT_POLICY = f"""\
+upstream dmz4 {{ address = {DMZ_SERVER} port = {TP_DMZ_PORT} \
+mode = transparent }}
+upstream dmz6 {{ address = {DMZ6_SERVER} port = {TP_DMZ_PORT} \
+mode = transparent }}
+upstream box4 {{ address = {BOX4} port = {TP_BOX_PORT} mode = transparent }}
+upstream box6 {{ address = {BOX6} port = {TP_BOX_PORT} mode = transparent }}
+upstream near {{ address = 10.0.0.2 port = 8092 mode = transparent }}
+upstream far {{ address = {ISP2} port = 8093 mode = transparent }}
+zone lan = [lan0]
+zone wan = [wan0]
+zone dmz = [dmz0]
+
+@xdp(lan)
+proxy to dmz4 if pkt.dst_port == 80 and pkt.src_ip in [10.0.0.0/24]
+proxy to dmz6 if pkt.dst_port == 80 and pkt.src_ip6 in [fd00:a::/64]
+proxy to box4 if pkt.dst_port == 81 and pkt.src_ip in [10.0.0.0/24]
+proxy to box6 if pkt.dst_port == 81 and pkt.src_ip6 in [fd00:a::/64]
+proxy to near if pkt.dst_port == 82 and pkt.src_ip in [10.0.0.0/24]
+proxy to far if pkt.dst_port == 83 and pkt.src_ip in [10.0.0.0/24]
+proxy to dmz4 if pkt.dst_port == 8080 and pkt.src_ip in [10.0.0.0/24] and \
+http.host == "t.example"
+allow if pkt.dst_ip == {BOX4}
+allow if pkt.dst_ip in [10.0.2.0/24]
+allow if pkt.dst_ip6 in [fd00:b::/64, fd00:c::/64]
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.0.0/24]
+allow if pkt.dst_ip6 in [fd00:a::/64]
+drop
+
+@xdp(dmz)
+allow if pkt.dst_ip in [10.0.0.0/24]
+allow if pkt.dst_ip6 in [fd00:a::/64]
+drop
+"""
+# The rule handing port 82 to the proxy on the clients' segment.
+TP_NEAR_RULE = 4
 # A socket as fwd makes an onward leg (transparent, f-l7's mark, bound
 # to a client's address) connected where no terminated flow goes:
 # prints "timeout", "connected" or the error.
@@ -868,7 +934,8 @@ class Bench:
     # The second uplink, its own provider behind it, and the DMZ a port
     # forward reaches.
     self.link(self.isp2, "wan1", "sv1", (WAN2, ISP2))
-    self.link(self.dmz, "dmz0", "dz0", (DMZ_BOX, DMZ_SERVER))
+    self.link(self.dmz, "dmz0", "dz0", (DMZ_BOX, DMZ_SERVER),
+              (DMZ6_BOX, DMZ6_SERVER))
     # The client's second network, which leaves by the second uplink,
     # and the addresses the cap flood comes from.
     sh("ip addr add 10.0.1.1/24 dev lan0")
@@ -4072,6 +4139,187 @@ def scenario_proxy(b):
   b.server.run("ip route del 10.0.0.0/16")
 
 
+def echo_client(ns, dst, port, *extra):
+  """peer_echo.py's client in `ns` (None: the box); its JSON."""
+  argv = ["timeout", "20", sys.executable, PEER_ECHO, "client", dst,
+          str(port)] + list(extra)
+  r = ns.run(" ".join(f"'{a}'" for a in argv)) if ns is not None else sh(
+      argv)
+  try:
+    return json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"ok": False, "error": r.stdout + r.stderr}
+
+
+def start_echo(argv, ns=None):
+  """peer_echo.py's server, in `ns` (None: the box), once it listens."""
+  cmd = [sys.executable, PEER_ECHO, "server"] + [str(a) for a in argv]
+  p = (ns.popen(cmd, stdout=subprocess.PIPE, text=True) if ns is not None
+       else subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True))
+  p.stdout.readline()
+  return p
+
+
+def proxy_status(b):
+  """fwd's status of `proxy to` (`show l7`'s `handoff.proxy`)."""
+  def find(j):
+    if isinstance(j, dict):
+      if "broker_served" in j:
+        return j
+      for v in j.values():
+        got = find(v)
+        if got is not None:
+          return got
+    return None
+  return find(b.status()) or {}
+
+
+def reply_rules():
+  """The reply rules of transparent upstreams, as `ip rule` lists them."""
+  out = sh("ip rule; ip -6 rule").stdout
+  return [line for line in out.splitlines()
+          if line.startswith("2471:")]
+
+
+def scenario_transparent(b):
+  """`proxy to` a proxy in `mode = transparent`, end to end."""
+  print("transparent: proxies that read no header see the client")
+  dmz = start_echo([TP_DMZ_PORT, DMZ_SERVER, DMZ6_SERVER], ns=b.dmz)
+  box = start_echo([TP_BOX_PORT, BOX4, BOX6])
+  b.peer_srvs += [dmz, box]
+  try:
+    transparent_checks(b)
+  finally:
+    for p in (dmz, box):
+      p.kill()
+      p.wait()
+    b.peer_srvs = [p for p in b.peer_srvs if p not in (dmz, box)]
+
+
+def transparent_checks(b):
+  """The transparent scenario's checks."""
+  # Routed, no masquerade: the server routes the LAN back by the box.
+  b.server.run("ip route replace 10.0.0.0/16 via 203.0.113.1")
+  try:
+    transparent_routed(b)
+  finally:
+    b.server.run("ip route del 10.0.0.0/16")
+
+
+def transparent_routed(b):
+  """The transparent scenario's checks, the server routing the LAN."""
+  if not use_policy(b, TRANSPARENT_POLICY, "transparent"):
+    return
+  rules = reply_rules()
+  check("a reply rule for each transparent upstream, iif lo from its "
+        "address and port", len(rules) == 6 and
+        any(f"from {BOX4} iif lo ipproto tcp sport {TP_BOX_PORT} lookup 247"
+            in r for r in rules) and
+        any(f"from {BOX6} iif lo ipproto tcp sport {TP_BOX_PORT} lookup 247"
+            in r for r in rules), rules)
+  before = b.park_stats()
+  st0 = proxy_status(b)
+  # The DMZ's proxy: its default route is the box, and its replies to
+  # the client's address come back by the leg's TERMINATE entry.
+  for fam, src, dst in (("IPv4", "10.0.0.2", SERVER4),
+                        ("IPv6", CLIENT6, SERVER6)):
+    want = DMZ_SERVER if fam == "IPv4" else DMZ6_SERVER
+    r = echo_client(b.client, dst, 80, "--source", src, "--sport", "41201",
+                    "--send", "ping")
+    check(f"{fam}: the DMZ proxy sees the client's own address and port",
+          r.get("peer") == src and r.get("sport") == "41201" and
+          r.get("local") == want and r.get("echo") is True, r)
+  after = b.park_stats()
+  check("its replies went up at the DMZ's port (the leg's TERMINATE "
+        "entry)", after.get("reply_terminated", 0) >
+        before.get("reply_terminated", 0),
+        {k: after.get(k, 0) - before.get(k, 0)
+         for k in ("terminate", "reply_terminated", "tc_terminate",
+                   "terminate_fail", "link_refused")})
+  # The box's own proxy: its replies are the box's own packets, which
+  # the reply rule takes to the leg's socket.
+  for fam, src, dst, want in (("IPv4", "10.0.0.2", SERVER4, BOX4),
+                              ("IPv6", CLIENT6, SERVER6, BOX6)):
+    r = echo_client(b.client, dst, 81, "--source", src, "--sport", "41202",
+                    "--send", "ping")
+    check(f"{fam}: the proxy on the box sees the client's own address "
+          f"and port", r.get("peer") == src and r.get("sport") == "41202"
+          and r.get("local") == want and r.get("echo") is True, r)
+  # By name: the Host is read first, then handed on, no header before
+  # the request.
+  r = echo_client(b.client, SERVER4, 8080, "--source", "10.0.0.2",
+                  "--first", "GET / HTTP/1.1\\r\\nHost: t.example\\r\\n"
+                  "\\r\\n")
+  check("by name: the DMZ proxy sees the client and the request from its "
+        "first byte", r.get("peer") == "10.0.0.2" and
+        r.get("echo") is True, r)
+  # The proxy on the clients' own segment: fwd refuses the leg.
+  c0 = b.counters()
+  r = echo_client(b.client, SERVER4, 82, "--source", "10.0.0.2")
+  c1 = b.counters()
+  st1 = proxy_status(b)
+  check("a proxy on the clients' own segment is refused: the client is "
+        "reset", not r.get("ok") and "peer" not in r, r)
+  check("fwd refused the leg and f-l7 counted it",
+        st1.get("broker_refused_transparent", 0) >
+        st0.get("broker_refused_transparent", 0) and
+        c1.get("term_proxy_refused", 0) > c0.get("term_proxy_refused", 0),
+        {"fwd": st1.get("broker_refused_transparent"),
+         "f-l7": c1.get("term_proxy_refused")})
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the rule", any(
+      e.get("rule_index") == TP_NEAR_RULE for e in evs), evs[-3:])
+  # Behind a port no zone has: no companion would send its replies up.
+  r = echo_client(b.client, SERVER4, 83, "--source", "10.0.0.2")
+  st2 = proxy_status(b)
+  check("a proxy behind a port without the companion is refused too",
+        not r.get("ok") and st2.get("broker_refused_transparent", 0) >
+        st1.get("broker_refused_transparent", 0), [r, st2])
+  # What no rule hands a proxy is untouched: the LAN's own connections
+  # to the DMZ proxy's port, the box's own to the box's proxy, a port
+  # nothing terminates.
+  for fam, src, dst in (("IPv4", "10.0.0.2", DMZ_SERVER),
+                        ("IPv6", CLIENT6, DMZ6_SERVER)):
+    r = echo_client(b.client, dst, TP_DMZ_PORT, "--source", src,
+                    "--send", "direct")
+    check(f"{fam}: a LAN host's own connection to the DMZ proxy's port "
+          f"is forwarded as before", r.get("peer") == src and
+          r.get("echo") is True, r)
+  for addr in (BOX4, BOX6):
+    r = echo_client(None, addr, TP_BOX_PORT, "--send", "own")
+    check(f"the box's own connection to its proxy at {addr} is answered",
+          r.get("peer") == addr and r.get("echo") is True, r)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("a port nothing terminates goes on as before",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  # Again and again over two source ports: each leg on the tuple the
+  # last one left (the proxy closes first here, the client first there).
+  lost = []
+  for i in range(40):
+    port = 41300 + i % 2
+    extra = ["--send", "x"] if i % 4 < 2 else []
+    r = echo_client(b.client, SERVER4 if i % 3 else SERVER6,
+                    80 if i % 5 else 81, "--source",
+                    "10.0.0.2" if i % 3 else CLIENT6, "--sport", str(port),
+                    *extra)
+    if not r.get("ok"):
+      lost.append((i, r))
+  check("40 connections over two source ports, either proxy, both "
+        "families: none lost", not lost, lost[:3])
+  # The reply rules leave with the policy, and with fwd.
+  if not use_policy(b, PROXY_POLICY, "proxy"):
+    return
+  check("a policy without transparent upstreams has no reply rule",
+        not reply_rules(), reply_rules())
+  if not use_policy(b, TRANSPARENT_POLICY, "transparent"):
+    return
+  check("back with the policy", len(reply_rules()) == 6, reply_rules())
+  b.stop_l7()
+  b.stop_fwd()
+  check("fwd stopped: no reply rule left", not reply_rules(), reply_rules())
+  use_policy(b, POLICY, "bundle")
+
+
 def scenario_proxymasq(b):
   """`proxy to` below a masquerade, with a real HAProxy, end to end."""
   print("proxymasq: proxy to below the LAN's masquerade (a home gateway)")
@@ -4725,6 +4973,7 @@ SCENARIOS = {
     "boxdns": scenario_boxdns,
     "proxy": scenario_proxy,
     "proxymasq": scenario_proxymasq,
+    "transparent": scenario_transparent,
     "proxies": scenario_proxies,
     "reload": scenario_reload,
     "decided": scenario_decided,
