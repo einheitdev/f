@@ -57,8 +57,8 @@ sequence:
           - {flow: "10.244.0.20:8080 > 10.244.0.10:40001 tcp", frontend: "10.96.0.10:80"}
         aff:
           - {number: 7, client: "10.244.0.10", backend: "10.244.0.20:8080", gen: 0}
-  - name: "and the first flow, whose backend left, follows its client"
-    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, ack=true)
+  - name: "and the first flow, whose backend left before it was answered, follows its client with its retransmitted SYN"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
     expected:
       bpf_action: allow
       output_packet:

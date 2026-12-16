@@ -544,8 +544,8 @@ class TestTheCorpusIsNotVacuous:
      "__u32 sport = bpf_ntohs(f->sport);"),
     # A remembered backend used without asking whether it is live.
     ("pass_flow_whose_backend_left_is_reselected",
-     "      fwl_svc_alive(number, fw->ip, fw->port) &&\n",
-     "      1 &&\n"),
+     "fwl_svc_alive(number, fw->ip, fw->port), tcp, now)",
+     "1, tcp, now)"),
     # A remembered backend never used.
     ("pass_flow_keeps_the_backend_it_was_given",
      "  if (fw && fw->number == number &&", "  if (0 &&"),

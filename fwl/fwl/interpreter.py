@@ -5241,22 +5241,37 @@ def _svc_direct(state: ServiceState, flow: tuple, flags: int,
   return None, stats
 
 
-def _svc_over(state: ServiceState, flow: tuple, be_ip, be_port: int,
-              flags: int, moved: int = 0) -> bool:
-  """`fwl_svc_over`: a SYN on a tuple whose last connection to that
-  backend is over -- closed, or past its lifetime -- is a new flow,
-  chosen for afresh. The tuple is the one the flow left with: from
-  `moved` when it was given another port."""
-  src, dst, sport, _, proto = flow
-  if proto != service_lb.PROTOS["tcp"] or not _svc_syn(flags):
+def _svc_keeps(state: ServiceState, flow: tuple, be_ip, be_port: int,
+               alive: bool, flags: int, moved: int = 0) -> bool:
+  """`fwl_svc_keeps`: whether `flow` keeps the backend `be_ip:be_port`
+  it was given, from `moved` when it was given another port; `alive`:
+  the backend is still in the backend table.
+
+  A backend still there is kept, except by a SYN on a tuple whose last
+  connection to it is over -- closed, or past its lifetime --, a new
+  flow chosen for afresh. A backend that has left is kept by an
+  established TCP connection, as kube-proxy's conntrack keeps it: a
+  packet that is no SYN, of a flow whose reverse entry is this
+  frontend's and still lives. UDP, a SYN, or an ended flow is chosen
+  for afresh, as kube-proxy clears a removed endpoint's UDP entries."""
+  src, dst, sport, dport, proto = flow
+  if proto != service_lb.PROTOS["tcp"]:
+    return alive
+  syn = _svc_syn(flags)
+  if alive and not syn:
+    return True
+  if not alive and syn:
     return False
   hairpin = be_ip == src
   ent = state.rev.get((be_ip, dst if hairpin else src, be_port,
                        sport if hairpin or not moved else moved, proto))
-  # An entry with no lifetime is from before lifetimes: not over.
-  return (ent is not None and ent.state is not None
-          and (service_lb.rev_closed(proto, ent.state)
-               or not service_lb.rev_live(proto, ent)))
+  if alive:
+    # An entry with no lifetime is from before lifetimes: not over.
+    return (ent is None or ent.state is None
+            or (not service_lb.rev_closed(proto, ent.state)
+                and service_lb.rev_live(proto, ent)))
+  return (ent is not None and ent.addr == dst and ent.port == dport
+          and service_lb.rev_live(proto, ent))
 
 
 def _svc_record(state: ServiceState, flow: tuple, be_ip, be_port: int,
@@ -5374,9 +5389,9 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
   have = state.fwd.get(flow)
   moved = 0
   if (have is not None and have[2] == number
-      and service_lb.Backend6(int(have[0]), have[1]) in backends
-      and not _svc_over(state, flow, have[0], have[1], flags,
-                        service_lb.Fwd(*have).moved_to)):
+      and _svc_keeps(state, flow, have[0], have[1],
+                     service_lb.Backend6(int(have[0]), have[1]) in backends,
+                     flags, service_lb.Fwd(*have).moved_to)):
     be = service_lb.Backend6(int(have[0]), have[1])
     moved = service_lb.Fwd(*have).moved_to
     fresh = False
@@ -5422,7 +5437,8 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   In order: the reply of a pod that reached itself through its Service
   (a hairpin entry in `rev`) is translated back and handed to the pod;
   a packet to no frontend is left alone; a flow keeps the backend
-  `fwd` remembers while that backend is still in the backend table
+  `fwd` remembers while that backend is still in the backend table, and
+  an established TCP connection keeps it after it has left (`_svc_keeps`)
   (refreshing its client's affinity entry, under a timeout);
   otherwise the backend is chosen from the selection table `fd` would
   build (`service_lb`) -- under ClientIP affinity with a timeout, the
@@ -5475,9 +5491,9 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   have = state.fwd.get(flow)
   moved = 0
   if (have is not None and have[2] == number
-      and service_lb.Backend(have[0], have[1]) in backends
-      and not _svc_over(state, flow, have[0], have[1], flags,
-                        service_lb.Fwd(*have).moved_to)):
+      and _svc_keeps(state, flow, have[0], have[1],
+                     service_lb.Backend(have[0], have[1]) in backends,
+                     flags, service_lb.Fwd(*have).moved_to)):
     be = service_lb.Backend(have[0], have[1])
     moved = service_lb.Fwd(*have).moved_to
     fresh = False
@@ -5587,15 +5603,20 @@ def dsr_in(packet: dict[str, Any], decl, table_data, state: ServiceState,
               if e.key[0] == number}
   own = {int(ipaddress.ip_address(str(a))) for a in own_addrs or ()
          if ":" not in str(a)}
-  if (service_lb.Backend(dst, dport) not in backends
-      or (_local_endpoint(dst, endpoints) is None and dst not in own)):
+  if _local_endpoint(dst, endpoints) is None and dst not in own:
     return refused
   key = (dst, src, dport, sport, proto)
   shows = service_lb.rev_shows(proto, flags, False)
   have = state.rev.get(key)
-  if (have is not None and (have.addr, have.port, have.hairpin, have.dsr)
-      == (vip, vport, False, True) and not _svc_syn(flags)
-      and service_lb.rev_live(proto, have)):
+  live = (have is not None and (have.addr, have.port, have.hairpin, have.dsr)
+          == (vip, vport, False, True) and not _svc_syn(flags)
+          and service_lb.rev_live(proto, have))
+  # A backend that has left the frontend still takes an established TCP
+  # connection's later packets: the sending node keeps it there.
+  if (service_lb.Backend(dst, dport) not in backends
+      and not (live and proto == service_lb.PROTOS["tcp"])):
+    return refused
+  if live:
     state.rev[key] = service_lb.rev_touch(have, shows)
   else:
     state.rev[key] = service_lb.Rev(vip, vport, False, shows, 0.0, True)

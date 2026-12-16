@@ -510,8 +510,8 @@ static __always_inline int fwl_xa_peek(struct xdp_md *ctx) {{
   struct fwl_be be = {{}};
   struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
   if (fw && fw->number == number &&
-      fwl_svc_alive(number, fw->ip, fw->port) &&
-      !fwl_svc_over(&f, fw->ip, fw->port, fw->pad, tcp, now)) {{
+      fwl_svc_keeps(&f, fw->ip, fw->port, fw->pad,
+                    fwl_svc_alive(number, fw->ip, fw->port), tcp, now)) {{
     // A zone that sends flows on never moves a source port.
     if (fw->pad) return 0;
     be.ip = fw->ip;

@@ -371,12 +371,13 @@ class TestTheCorpusIsNotVacuous:
      "__builtin_memcpy(&vport, opt + 6"),
     # A backend of any Service accepted.
     ("pass_an_option_for_another_services_backend_is_refused",
-     "_DSR_IN_TEMPLATE", "!fwl_svc_alive(number, f.daddr, f.dport) ||",
-     ""),
+     "_DSR_IN_TEMPLATE",
+     "!fwl_svc_alive(number, f.daddr, f.dport) &&\n"
+     "      !(live && proto == IPPROTO_TCP)", "0"),
     # A backend on any node accepted.
     ("pass_an_option_for_a_backend_on_another_node_is_refused",
      "_DSR_IN_TEMPLATE",
-     " ||\n      !bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)", ""),
+     "if (!bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{", "if (0) {{"),
     # Any address and port accepted as a frontend.
     ("pass_an_option_naming_no_frontend_is_refused",
      "_DSR_IN_TEMPLATE",

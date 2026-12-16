@@ -1,4 +1,4 @@
-name: "a flow sent on at XDP whose backend is replaced by one on this node: its next packet goes to the new backend, and that is the tc objects' work"
+name: "a flow sent on at XDP whose backend is replaced by one on this node: its next SYN goes to the new backend, and that is the tc objects' work"
 source_fw: |
   table cluster {
     kind = cidr4
@@ -55,8 +55,8 @@ sequence:
     expected:
       bpf_action: allow
       xdp: tx
-  - name: "the backend goes, one here comes"
-    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=30080, ack=true)
+  - name: "the backend goes, one here comes; the SYN, never answered and sent again, is chosen again"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=30080, syn=true)
     table_del:
       svc_backends: ["7/10.244.1.20:8080"]
     table_add:

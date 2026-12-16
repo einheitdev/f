@@ -2720,8 +2720,10 @@ FRAG_NOTE_CALL = "fwl_frag_note(ctx);\n    "
 # slot, the slot names a backend. A flow's choice is remembered in
 # `fwl_svc_fwd` for as long as the backend is still in the backend
 # table, so adding a backend moves no established flow; removing one
-# moves exactly that backend's flows, which reselect on their next
-# packet. `fwl_svc_rev` holds each translated flow's reply tuple and
+# moves exactly that backend's flows that are not established TCP
+# connections, which reselect on their next packet (an established one
+# keeps it while it lives, as kube-proxy's conntrack does: `fwl_svc_keeps`).
+# `fwl_svc_rev` holds each translated flow's reply tuple and
 # the frontend it came from.
 #
 # A pod that reaches itself through its Service (hairpin) is translated
@@ -3349,26 +3351,37 @@ static __always_inline int fwl_svc_direct(struct __sk_buff *ctx,
   return FWL_CONTINUE;
 }}
 
-// Whether a SYN to backend `ip:port` opens a new connection on a tuple
-// whose last connection is over -- closed, or past its lifetime: such a
-// SYN is a new flow and is chosen for afresh, as a new conntrack entry
-// would be. Anything else keeps the backend the flow has. The tuple is
-// the one the flow left with: from port `moved` when it was given one.
-static __always_inline int fwl_svc_over(const struct fwl_svc_flow *f,
-                                        __be32 ip, __be16 port,
-                                        __be16 moved, __u8 tcp,
-                                        __u64 now) {{
-  if (f->proto != IPPROTO_TCP || !fwl_svc_syn(tcp)) return 0;
+// Whether flow `f` keeps backend `ip:port`, the one it was given (from
+// port `moved` when it was given one); `alive`: the backend is still in
+// the backend table. A backend still there is kept, except by a SYN
+// opening a new connection on a tuple whose last connection is over --
+// closed, or past its lifetime: such a SYN is a new flow and is chosen
+// for afresh, as a new conntrack entry would be. A backend that has
+// left is kept by an established TCP connection, as kube-proxy's
+// conntrack keeps it: a packet that is no SYN (a client sends one only
+// once its connection is open), of a flow whose reverse entry is this
+// frontend's and still lives. Anything else -- UDP, whose stale entries
+// kube-proxy clears, a SYN, a flow whose entry has ended -- is chosen
+// for afresh.
+static __always_inline int fwl_svc_keeps(const struct fwl_svc_flow *f,
+                                         __be32 ip, __be16 port,
+                                         __be16 moved, int alive,
+                                         __u8 tcp, __u64 now) {{
+  if (f->proto != IPPROTO_TCP) return alive;
+  if (alive != fwl_svc_syn(tcp)) return alive;
   struct fwl_svc_flow rk = {{}};
   rk.saddr = ip;
   rk.daddr = ip == f->saddr ? f->daddr : f->saddr;
   rk.sport = port;
   rk.dport = moved && ip != f->saddr ? moved : f->sport;
   rk.proto = f->proto;
-  if (!bpf_map_lookup_elem(&{rev_map}, &rk)) return 0;
-  struct fwl_svc_life *l = bpf_map_lookup_elem(&{life_map}, &rk);
-  return l && (fwl_svc_closed(f->proto, l->state) ||
-               !fwl_svc_live(f->proto, l->seen, l->state, now));
+  struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
+  struct fwl_svc_life *l = rv ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
+  if (alive)
+    return !l || (!fwl_svc_closed(f->proto, l->state) &&
+                  fwl_svc_live(f->proto, l->seen, l->state, now));
+  return rv && rv->addr == f->daddr && rv->port == f->dport &&
+         fwl_svc_lives(f->proto, l, now);
 }}
 
 // @tc_ingress: translate a packet to a Service frontend, before the
@@ -3409,15 +3422,16 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
 {aff_front}{origin_check}
-  // The backend this flow already has, if it is still a backend, and
-  // the source port it was given (0: its own).
+  // The backend this flow already has, if it keeps it (still a backend,
+  // or an established connection's), and the source port it was given
+  // (0: its own).
   struct fwl_be be = {{}};
   int fresh = 1;
   __be16 moved = 0;
   struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
   if (fw && fw->number == number &&
-      fwl_svc_alive(number, fw->ip, fw->port) &&
-      !fwl_svc_over(&f, fw->ip, fw->port, fw->pad, tcp, now)) {{
+      fwl_svc_keeps(&f, fw->ip, fw->port, fw->pad,
+                    fwl_svc_alive(number, fw->ip, fw->port), tcp, now)) {{
     be.ip = fw->ip;
     be.port = fw->port;
     moved = fw->pad;
@@ -4086,12 +4100,13 @@ static __always_inline int fwl_svc6_direct(struct __sk_buff *ctx,
   return FWL_CONTINUE;
 }}
 
-// fwl_svc_over over IPv6.
-static __always_inline int fwl_svc6_over(const struct fwl_svc6_flow *f,
-                                         const __be32 *ip, __be16 port,
-                                         __be16 moved, __u8 tcp,
-                                         __u64 now) {{
-  if (f->proto != IPPROTO_TCP || !fwl_svc_syn(tcp)) return 0;
+// fwl_svc_keeps over IPv6.
+static __always_inline int fwl_svc6_keeps(const struct fwl_svc6_flow *f,
+                                          const __be32 *ip, __be16 port,
+                                          __be16 moved, int alive,
+                                          __u8 tcp, __u64 now) {{
+  if (f->proto != IPPROTO_TCP) return alive;
+  if (alive != fwl_svc_syn(tcp)) return alive;
   int hairpin = fwl_svc6_eq(ip, f->saddr);
   struct fwl_svc6_flow rk = {{}};
   fwl_svc6_cpy(rk.saddr, ip);
@@ -4099,10 +4114,13 @@ static __always_inline int fwl_svc6_over(const struct fwl_svc6_flow *f,
   rk.sport = port;
   rk.dport = moved && !hairpin ? moved : f->sport;
   rk.proto = f->proto;
-  if (!bpf_map_lookup_elem(&{rev_map}, &rk)) return 0;
-  struct fwl_svc_life *l = bpf_map_lookup_elem(&{life_map}, &rk);
-  return l && (fwl_svc_closed(f->proto, l->state) ||
-               !fwl_svc_live(f->proto, l->seen, l->state, now));
+  struct fwl_svc6_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
+  struct fwl_svc_life *l = rv ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
+  if (alive)
+    return !l || (!fwl_svc_closed(f->proto, l->state) &&
+                  fwl_svc_live(f->proto, l->seen, l->state, now));
+  return rv && fwl_svc6_eq(rv->addr, f->daddr) && rv->port == f->dport &&
+         fwl_svc_lives(f->proto, l, now);
 }}
 
 // @tc_ingress: translate a packet to an IPv6 Service frontend, before
@@ -4152,14 +4170,14 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
 {aff_front}{origin_check}
-  // The backend this flow already has, if it is still a backend.
+  // The backend this flow already has, if it keeps it.
   struct fwl_be6 be = {{}};
   int fresh = 1;
   __be16 moved = 0;
   struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, f);
   if (fw && fw->number == number &&
-      fwl_svc6_alive(number, fw->ip, fw->port) &&
-      !fwl_svc6_over(f, fw->ip, fw->port, fw->pad, tcp, now)) {{
+      fwl_svc6_keeps(f, fw->ip, fw->port, fw->pad,
+                     fwl_svc6_alive(number, fw->ip, fw->port), tcp, now)) {{
     fwl_svc6_cpy(be.ip, fw->ip);
     be.port = fw->port;
     moved = fw->pad;
@@ -6437,8 +6455,7 @@ static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
   }}
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
 {origin_check}
-  if (!fwl_svc_alive(number, f.daddr, f.dport) ||
-      !bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{
+  if (!bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{
     fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
     return XDP_DROP;
   }}
@@ -6455,9 +6472,18 @@ static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
   struct fwl_svc_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
   struct fwl_svc_life *hl =
       have ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
-  if (have && have->addr == want.addr && have->port == want.port &&
-      have->flags == want.flags && !fwl_svc_syn(tcp) &&
-      fwl_svc_lives(proto, hl, now)) {{
+  int live = have && have->addr == want.addr && have->port == want.port &&
+             have->flags == want.flags && !fwl_svc_syn(tcp) &&
+             fwl_svc_lives(proto, hl, now);
+  // A backend that has left this frontend is still reached by an
+  // established TCP connection's later packets, as the sending node
+  // keeps it there (fwl_svc_keeps); anything else is refused.
+  if (!fwl_svc_alive(number, f.daddr, f.dport) &&
+      !(live && proto == IPPROTO_TCP)) {{
+    fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
+    return XDP_DROP;
+  }}
+  if (live) {{
     fwl_svc_touch(&{life_map}, &rk, hl, shows, now);
   }} else {{
     struct fwl_svc_life nl = {{ .seen = now, .state = shows }};

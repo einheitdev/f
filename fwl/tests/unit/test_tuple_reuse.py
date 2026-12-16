@@ -475,7 +475,10 @@ class TestTheCorpusIsNotVacuous:
   @pytest.mark.parametrize("path", _AFRESH, ids=lambda p: p.stem)
   def test_an_interpreter_keeping_a_finished_flows_backend_goes_red(
       self, monkeypatch, path):
-    monkeypatch.setattr(interpreter, "_svc_over", lambda *a: False)
+    # A backend still in the table kept, whatever the SYN finds.
+    monkeypatch.setattr(
+      interpreter, "_svc_keeps",
+      lambda state, flow, ip, port, alive, flags, moved=0: alive)
     statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
     assert statuses["interpreter"] == "fail", statuses
 
@@ -551,8 +554,8 @@ class TestTheCorpusIsNotVacuous:
     # A SYN on a finished flow keeping the old backend.
     ("pass_a_syn_on_a_closed_flow_is_chosen_afresh",
      "_SVC_XLATE_TEMPLATE",
-     "  if (f->proto != IPPROTO_TCP || !fwl_svc_syn(tcp)) return 0;\n",
-     "  return 0;\n"),
+     "  if (alive)\n    return !l || (!fwl_svc_closed(f->proto, l->state) &&\n",
+     "  if (alive)\n    return 1 || (!fwl_svc_closed(f->proto, l->state) &&\n"),
     # A new connection on a closed tuple keeping the closed state.
     ("seq_a_new_connection_on_a_closed_tuple_starts_afresh",
      "_SVC_XLATE_TEMPLATE",

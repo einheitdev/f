@@ -1,4 +1,4 @@
-name: "a Service scaled to zero refuses even an established flow"
+name: "a Service scaled to zero refuses a SYN, even one of a flow it remembers"
 source_fw: |
   table services {
     kind = service
@@ -32,10 +32,10 @@ sequence:
       bpf_action: allow
       output_packet:
         dst_ip: "10.244.0.20"
-  - name: "the only backend goes"
+  - name: "the only backend goes; the unanswered flow's retransmitted SYN is refused"
     table_del:
       svc_backends: ["7/10.244.0.20:8080"]
-    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, ack=true)
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
     expected:
       bpf_action: redirect
       output_packet:

@@ -1,4 +1,4 @@
-name: "an IPv6 Service whose last backend leaves refuses with ICMPv6, and serves again when it returns"
+name: "an IPv6 Service whose last backend leaves refuses a SYN with ICMPv6, and serves again when it returns"
 source_fw: |
   table services {
     kind = service
@@ -45,10 +45,10 @@ sequence:
       bpf_action: allow
       output_packet:
         dst_ip6: "fd00:244::20"
-  - name: "the only backend goes"
+  - name: "the only backend goes; the unanswered flow's retransmitted SYN is refused"
     table_del:
       svc_backends6: ["7/[fd00:244::20]:8080"]
-    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, ack=true)
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
     expected:
       bpf_action: redirect
       output_packet:
