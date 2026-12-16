@@ -672,6 +672,9 @@ backend origin
 # sender of a header Squid takes.
 ENVOY_PORT = 10000
 SQUID_PORT = 3128
+# Squid's second port, which reads no header: the transparent scenario's
+# real proxy, which knows the client only as the connection's peer.
+SQUID_PLAIN_PORT = 3130
 PROXY_CONF_POLICY = f"""\
 upstream envoy {{ address = {DMZ_SERVER} port = {ENVOY_PORT} }}
 upstream squid {{ address = {DMZ_SERVER} port = {SQUID_PORT} }}
@@ -737,6 +740,7 @@ upstream=%UPSTREAM_HOST%\\n"
 """
 SQUID_CFG = f"""\
 http_port {DMZ_SERVER}:{SQUID_PORT} require-proxy-header accel vhost
+http_port {DMZ_SERVER}:{SQUID_PLAIN_PORT} accel vhost
 acl box src {DMZ_BOX}/32
 proxy_protocol_access allow box
 proxy_protocol_access deny all
@@ -770,6 +774,8 @@ upstream box4 {{ address = {BOX4} port = {TP_BOX_PORT} mode = transparent }}
 upstream box6 {{ address = {BOX6} port = {TP_BOX_PORT} mode = transparent }}
 upstream near {{ address = 10.0.0.2 port = 8092 mode = transparent }}
 upstream far {{ address = {ISP2} port = 8093 mode = transparent }}
+upstream sq4 {{ address = {DMZ_SERVER} port = {SQUID_PLAIN_PORT} \
+mode = transparent }}
 zone lan = [lan0]
 zone wan = [wan0]
 zone dmz = [dmz0]
@@ -783,19 +789,21 @@ proxy to near if pkt.dst_port == 82 and pkt.src_ip in [10.0.0.0/24]
 proxy to far if pkt.dst_port == 83 and pkt.src_ip in [10.0.0.0/24]
 proxy to dmz4 if pkt.dst_port == 8080 and pkt.src_ip in [10.0.0.0/24] and \
 http.host == "t.example"
+proxy to sq4 if pkt.dst_port == 85 and pkt.src_ip in [10.0.0.0/24]
 allow if pkt.dst_ip == {BOX4}
 allow if pkt.dst_ip in [10.0.2.0/24]
 allow if pkt.dst_ip6 in [fd00:b::/64, fd00:c::/64]
 redirect to wan
 
 @xdp(wan)
-allow if pkt.dst_ip in [10.0.0.0/24]
+allow if pkt.dst_ip in [10.0.0.0/24, 10.0.2.0/24]
 allow if pkt.dst_ip6 in [fd00:a::/64]
 drop
 
 @xdp(dmz)
 allow if pkt.dst_ip in [10.0.0.0/24]
 allow if pkt.dst_ip6 in [fd00:a::/64]
+allow if pkt.dst_ip == {SERVER4} and pkt.proto == tcp and pkt.dst_port == 80
 drop
 """
 # The rule handing port 82 to the proxy on the clients' segment.
@@ -3808,7 +3816,11 @@ def start_envoy(b):
 
 def start_squid(b):
   """Squid from its root file system in the DMZ, the names it serves
-  resolved to the server; its access log's path, or None."""
+  resolved to the server; its access log's path, or None. Once: a
+  second Squid on the same root would collide on its PID file."""
+  running = getattr(b, "squid", None)
+  if running is not None and running[0].poll() is None:
+    return running[1]
   rootfs = b.args.squid_rootfs
   # Debian's is a link through /etc/alternatives, inside the root.
   if not rootfs or not os.path.lexists(
@@ -3836,6 +3848,7 @@ def start_squid(b):
     if r.stdout.strip() or p.poll() is not None:
       break
     time.sleep(0.1)
+  b.squid = (p, log)
   return log
 
 
@@ -4181,11 +4194,25 @@ def reply_rules():
           if line.startswith("2471:")]
 
 
+def wait_reply_rules(n, timeout=5.0):
+  """`reply_rules` once there are `n`, or at the timeout. fwd puts them
+  in as it loads the policy, and `use_policy` may return before: the
+  logs it waits on are appended to across restarts."""
+  deadline = time.monotonic() + timeout
+  rules = reply_rules()
+  while len(rules) != n and time.monotonic() < deadline:
+    time.sleep(0.1)
+    rules = reply_rules()
+  return rules
+
+
 def scenario_transparent(b):
   """`proxy to` a proxy in `mode = transparent`, end to end."""
   print("transparent: proxies that read no header see the client")
   dmz = start_echo([TP_DMZ_PORT, DMZ_SERVER, DMZ6_SERVER], ns=b.dmz)
   box = start_echo([TP_BOX_PORT, BOX4, BOX6])
+  # Squid where its root file system is given (else that check skips).
+  b.squid_log = start_squid(b)
   b.peer_srvs += [dmz, box]
   try:
     transparent_checks(b)
@@ -4207,12 +4234,14 @@ def transparent_checks(b):
 
 
 def transparent_routed(b):
-  """The transparent scenario's checks, the server routing the LAN."""
+  """The transparent scenario's checks, the server routing the LAN. Its
+  clients' source ports (442xx, 443xx) are its own: the other proxy
+  scenarios' fixed ports would meet their TIME_WAIT."""
   if not use_policy(b, TRANSPARENT_POLICY, "transparent"):
     return
-  rules = reply_rules()
+  rules = wait_reply_rules(7)
   check("a reply rule for each transparent upstream, iif lo from its "
-        "address and port", len(rules) == 6 and
+        "address and port", len(rules) == 7 and
         any(f"from {BOX4} iif lo ipproto tcp sport {TP_BOX_PORT} lookup 247"
             in r for r in rules) and
         any(f"from {BOX6} iif lo ipproto tcp sport {TP_BOX_PORT} lookup 247"
@@ -4224,10 +4253,10 @@ def transparent_routed(b):
   for fam, src, dst in (("IPv4", "10.0.0.2", SERVER4),
                         ("IPv6", CLIENT6, SERVER6)):
     want = DMZ_SERVER if fam == "IPv4" else DMZ6_SERVER
-    r = echo_client(b.client, dst, 80, "--source", src, "--sport", "41201",
+    r = echo_client(b.client, dst, 80, "--source", src, "--sport", "44201",
                     "--send", "ping")
     check(f"{fam}: the DMZ proxy sees the client's own address and port",
-          r.get("peer") == src and r.get("sport") == "41201" and
+          r.get("peer") == src and r.get("sport") == "44201" and
           r.get("local") == want and r.get("echo") is True, r)
   after = b.park_stats()
   check("its replies went up at the DMZ's port (the leg's TERMINATE "
@@ -4240,10 +4269,10 @@ def transparent_routed(b):
   # the reply rule takes to the leg's socket.
   for fam, src, dst, want in (("IPv4", "10.0.0.2", SERVER4, BOX4),
                               ("IPv6", CLIENT6, SERVER6, BOX6)):
-    r = echo_client(b.client, dst, 81, "--source", src, "--sport", "41202",
+    r = echo_client(b.client, dst, 81, "--source", src, "--sport", "44202",
                     "--send", "ping")
     check(f"{fam}: the proxy on the box sees the client's own address "
-          f"and port", r.get("peer") == src and r.get("sport") == "41202"
+          f"and port", r.get("peer") == src and r.get("sport") == "44202"
           and r.get("local") == want and r.get("echo") is True, r)
   # By name: the Host is read first, then handed on, no header before
   # the request.
@@ -4253,6 +4282,21 @@ def transparent_routed(b):
   check("by name: the DMZ proxy sees the client and the request from its "
         "first byte", r.get("peer") == "10.0.0.2" and
         r.get("echo") is True, r)
+  # A real proxy that reads no header: Squid's plain accelerator port,
+  # which logs the connection's peer.
+  if b.squid_log is not None:
+    total = len(proxy_lines(b.squid_log, "squid"))
+    n = len([x for x in proxy_lines(b.squid_log, "squid")
+             if x.get("dport") == str(SQUID_PLAIN_PORT)])
+    r = b.client.run("curl -s --max-time 8 --local-port 44210 -H "
+                     f"'Host: www.squid.example' http://{SERVER4}:85/")
+    lines = [x for x in wait_lines(b.squid_log, "squid", total + 1)
+             if x.get("dport") == str(SQUID_PLAIN_PORT)]
+    check("Squid, reading no header, answers through the transparent leg",
+          "host=www.squid.example" in r.stdout, r.stdout + r.stderr)
+    check("and logs the client's own address and port as its peer",
+          len(lines) > n and lines[-1].get("src") == "10.0.0.2" and
+          lines[-1].get("sport") == "44210", lines[-2:])
   # The proxy on the clients' own segment: fwd refuses the leg.
   c0 = b.counters()
   r = echo_client(b.client, SERVER4, 82, "--source", "10.0.0.2")
@@ -4296,7 +4340,7 @@ def transparent_routed(b):
   # last one left (the proxy closes first here, the client first there).
   lost = []
   for i in range(40):
-    port = 41300 + i % 2
+    port = 44300 + i % 2
     extra = ["--send", "x"] if i % 4 < 2 else []
     r = echo_client(b.client, SERVER4 if i % 3 else SERVER6,
                     80 if i % 5 else 81, "--source",
@@ -4313,7 +4357,8 @@ def transparent_routed(b):
         not reply_rules(), reply_rules())
   if not use_policy(b, TRANSPARENT_POLICY, "transparent"):
     return
-  check("back with the policy", len(reply_rules()) == 6, reply_rules())
+  check("back with the policy", len(wait_reply_rules(7)) == 7,
+        reply_rules())
   b.stop_l7()
   b.stop_fwd()
   check("fwd stopped: no reply rule left", not reply_rules(), reply_rules())
