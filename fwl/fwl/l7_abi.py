@@ -81,8 +81,12 @@ TUPLE_FORMAT = "16s16sHHB3x"
 # the entry of the zone's datapath tail the park picked for the segment,
 # plus one, or 0 (`ast.L7Park.tail`; FWL_V04_SPEC.md § Layer 7, "The
 # datapath tail"). `proto` is the IP protocol of the copied packet, TCP
-# or UDP (QUIC); it was padding before QUIC, so 0 reads as TCP.
-EVENT_FORMAT = "<IBBBBIIIIHHHHIB3xQ" + TUPLE_FORMAT + TUPLE_FORMAT
+# or UDP (QUIC); it was padding before QUIC, so 0 reads as TCP. `stamp`
+# (three bytes, little-endian) is the ruleset the parking program was
+# compiled with (`l7ruleset.stamp`), so f-l7 decides the copy by that
+# ruleset and no other while a reload swaps programs; it was padding
+# before, so 0 reads as a bundle that stamps nothing.
+EVENT_FORMAT = "<IBBBBIIIIHHHHIB3sQ" + TUPLE_FORMAT + TUPLE_FORMAT
 _EVENT = struct.Struct(EVENT_FORMAT)
 EVENT_SIZE = _EVENT.size
 TUPLE_SIZE = struct.calcsize("<" + TUPLE_FORMAT)
@@ -90,9 +94,13 @@ EVENT_OFFSETS = {
   "magic": 0, "version": 4, "kind": 5, "family": 6, "flags": 7,
   "zone_id": 8, "base_seq": 12, "ifindex": 16, "egress_ifindex": 20,
   "l4_off": 24, "gso_size": 26, "len": 28, "tail": 30, "pkt_len": 32,
-  "proto": 36, "ts_ns": 40,
+  "proto": 36, "stamp": 37, "ts_ns": 40,
   "key": 48, "wire": 88,
 }
+
+# A ruleset's stamp fits the event's three bytes; 0 is no stamp.
+STAMP_BITS = 24
+STAMP_MAX = (1 << STAMP_BITS) - 1
 
 # Bounds (LAYER7_REDESIGN.md § 2.3, § 2.7, § 10).
 COPY_MAX = 8192
@@ -514,6 +522,7 @@ class Event:
   data: bytes
   tail: int = 0
   proto: int = IPPROTO_TCP
+  stamp: int = 0
 
 
 def address(family: int, raw: bytes) -> str:
@@ -539,7 +548,7 @@ def decode(raw: bytes) -> Event:
   f = _EVENT.unpack_from(raw)
   (magic, version, kind, family, flags, zone_id, base_seq, ifindex,
    egress_ifindex, l4_off, gso_size, length, tail, pkt_len, proto,
-   ts_ns) = f[:16]
+   stamp, ts_ns) = f[:17]
   if magic != MAGIC:
     raise L7AbiError(f"magic 0x{magic:08X}, not 0x{MAGIC:08X}")
   if version != VERSION:
@@ -550,14 +559,15 @@ def decode(raw: bytes) -> Event:
     raise L7AbiError(f"family {family} is neither 4 nor 6")
   if length > COPY_MAX or EVENT_SIZE + length > len(raw):
     raise L7AbiError(f"{length} bytes copied in a record of {len(raw)}")
-  key = _tuple(*f[16:21])
-  wire = _tuple(*f[21:26])
+  key = _tuple(*f[17:22])
+  wire = _tuple(*f[22:27])
   return Event(
     kind=kind, family=family, flags=flags, zone_id=zone_id,
     base_seq=base_seq, ifindex=ifindex, egress_ifindex=egress_ifindex,
     l4_off=l4_off, gso_size=gso_size, pkt_len=pkt_len, ts_ns=ts_ns,
     key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]),
-    tail=tail, proto=proto or IPPROTO_TCP)
+    tail=tail, proto=proto or IPPROTO_TCP,
+    stamp=int.from_bytes(stamp, "little"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -613,6 +623,10 @@ def c_defines() -> str:
     f"#define FWL_L7_RULE_BYPASS 0x{RULE_BYPASS:02X}",
     f"#define FWL_L7_MAGIC 0x{MAGIC:08X}u",
     f"#define FWL_L7_VERSION {VERSION}",
+    # An object compiled without a ruleset stamps none.
+    "#ifndef FWL_L7_STAMP",
+    "#define FWL_L7_STAMP 0u",
+    "#endif",
     f"#define FWL_L7_KIND_PENDING {KIND_PENDING}",
     f"#define FWL_L7_KIND_GUARD {KIND_GUARD}",
     f"#define FWL_L7_FLAG_TRUNCATED 0x{FLAG_TRUNCATED:02X}",
@@ -684,7 +698,7 @@ struct fwl_l7_event {
   __u16 tail;
   __u32 pkt_len;
   __u8  proto;
-  __u8  pad3[3];
+  __u8  stamp[3];
   __u64 ts_ns;
   struct fwl_l7_tuple key;
   struct fwl_l7_tuple wire;

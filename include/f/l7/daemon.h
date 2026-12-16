@@ -72,7 +72,16 @@ struct Limits {
   /// Allowed names told fwd a second, per zone (`l7_names = all`); 0
   /// tells none.
   uint32_t names_per_s = kAllowedNamesPerSecond;
+  /// How long a ruleset no longer in force (or offered ahead of a
+  /// reload and not yet handed off) is kept for the copies stamped with
+  /// it: longer than any flow it parked may wait for its deadline.
+  uint64_t keep_ns = 3 * (uint64_t{kHelloTimeoutMs} * 1'000'000);
 };
+
+/// Rulesets kept beside the one in force, at most (`Limits::keep_ns`):
+/// a burst of reloads lets the oldest go, and a copy stamped with one
+/// waits for its deadline and is refused, as with no ruleset.
+inline constexpr size_t kRulesetsKept = 4;
 
 /// A token bucket per zone: `per_s` a second, as many at once. Not
 /// thread safe; `Shared` holds it under its lock.
@@ -213,6 +222,22 @@ struct Counters {
   std::atomic<uint64_t> verdict_failed{0};
   /// A copy whose zone the ruleset does not have.
   std::atomic<uint64_t> unknown_zone{0};
+  /// Flows whose decision waited for the ruleset their copies were
+  /// stamped with (a reload's programs attached before fwd handed it);
+  /// of those, the ones refused at their deadline because it never
+  /// came (counted in `unknown_zone` too, as a flow with no rules).
+  std::atomic<uint64_t> ruleset_waits{0};
+  std::atomic<uint64_t> ruleset_unknown{0};
+  /// Flows decided by a ruleset other than the one in force: the copies
+  /// of a reload's old programs after the handoff, and of its new ones
+  /// before it (offered ahead).
+  std::atomic<uint64_t> ruleset_not_in_force{0};
+  /// Rulesets fwd offered ahead of a reload, taken; and those refused.
+  std::atomic<uint64_t> rulesets_offered{0};
+  std::atomic<uint64_t> ruleset_offer_errors{0};
+  /// A ruleset that replaced a kept one of another source with the
+  /// same stamp (24 bits: rare, and then the older one is let go).
+  std::atomic<uint64_t> ruleset_stamp_clashes{0};
   std::atomic<uint64_t> retain_timeout{0};
   /// Allowed names told fwd as flow records, and those left out by
   /// the rate (`Limits::names_per_s`).
@@ -288,7 +313,23 @@ class Shared {
 
   /// The policy in force; null until the first handoff.
   [[nodiscard]] auto GetPolicy() const -> std::shared_ptr<const Policy>;
-  void SetPolicy(std::shared_ptr<const Policy> policy);
+  /// `policy` in force from `now_ns` (CLOCK_MONOTONIC) on: a handoff,
+  /// or new tables for the ruleset in force. The policy it replaces is
+  /// kept for `Limits::keep_ns` when its ruleset's stamp differs, for
+  /// copies its programs stamped before a reload swapped them.
+  void SetPolicy(std::shared_ptr<const Policy> policy, uint64_t now_ns = 0);
+  /// A ruleset fwd offers before a reload attaches its programs
+  /// (f/l7/handoff.h, `kUpdateRuleset`): not in force, but kept for
+  /// `Limits::keep_ns`, so the copies the new programs stamp with it
+  /// are decided by it before the handoff that puts it in force.
+  void Prepare(std::shared_ptr<const Policy> policy, uint64_t now_ns);
+  /// The policy a copy stamped `stamp` is decided by: the one in force
+  /// if its ruleset has that stamp, else a kept one that has; null when
+  /// none does (the ruleset has not come, or was let go).
+  [[nodiscard]] auto PolicyFor(uint32_t stamp, uint64_t now_ns)
+      -> std::shared_ptr<const Policy>;
+  /// The rulesets kept beside the one in force, at `now_ns`.
+  [[nodiscard]] auto Kept(uint64_t now_ns) -> size_t;
 
   enum class Pend : uint8_t { kOk, kSourceCap, kGlobalCap };
 
@@ -303,9 +344,21 @@ class Shared {
   Counters counters;
 
  private:
+  /// A ruleset kept beside the one in force, until `until_ns`.
+  struct KeptPolicy {
+    std::shared_ptr<const Policy> policy;
+    uint64_t until_ns = 0;
+  };
+  /// Under `mu_`: `policy` kept (replacing one of its stamp), the
+  /// expired and the oldest past `kRulesetsKept` let go.
+  void KeepLocked(std::shared_ptr<const Policy> policy, uint64_t now_ns);
+  void ExpireLocked(uint64_t now_ns);
+
   Limits limits_;
   mutable std::mutex mu_;
   std::shared_ptr<const Policy> policy_;
+  /// Oldest first.
+  std::vector<KeptPolicy> kept_;
   /// By the family and the address.
   std::map<std::array<uint8_t, 1 + 16>, uint32_t> per_source_;
   uint64_t global_ = 0;
@@ -359,8 +412,12 @@ class Worker {
     /// The box's own socket opened it (`kFlagLocal`).
     bool local = false;
     uint32_t client_ack = 0;
-    /// The `tail` of the flow's latest copy event (eval.h, FlowView).
+    /// The `tail` of the flow's latest copy event (eval.h, FlowView),
+    /// and its `stamp`: the ruleset that pick is an entry of.
     uint16_t tail = 0;
+    uint32_t stamp = 0;
+    /// Whole, and waiting for the ruleset of its stamp (`Decide`).
+    bool waiting = false;
     uint64_t created_ns = 0;
     uint64_t progress_ns = 0;
     uint64_t deadline_ns = 0;
@@ -394,6 +451,8 @@ class Worker {
     uint64_t deadline_ns = 0;
     bool decided = false;
     bool allowed = false;
+    /// Whole, and waiting for the ruleset of the flow's stamp.
+    bool waiting = false;
     uint8_t rule = kRuleNone;
   };
 
@@ -408,6 +467,8 @@ class Worker {
     /// The box's own socket opened it (`kFlagLocal`).
     bool local = false;
     uint16_t tail = 0;
+    /// The latest datagram's `stamp` (`Flow::stamp`).
+    uint32_t stamp = 0;
     uint64_t created_ns = 0;
     /// This f-l7 wrote the flow's ALLOW, and when.
     bool written = false;
@@ -429,6 +490,12 @@ class Worker {
   void OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns);
   void Place(Flow& flow, const Copy& copy, uint64_t now_ns);
   void Decide(Flow& flow, const Facts& facts, uint64_t now_ns);
+  /// The policy a pending flow is decided by now: its stamp's. Null
+  /// with `*wait` set while it may still come (before the deadline);
+  /// null with `*wait` clear when it is too late, and the flow is
+  /// refused as one with no rules.
+  auto PolicyToDecide(uint32_t stamp, uint64_t deadline_ns, uint64_t now_ns,
+                      bool* wait) -> std::shared_ptr<const Policy>;
   void Allow(Flow& flow, uint8_t rule, uint64_t now_ns);
   void Deny(Flow& flow, uint8_t rule, const DropNotice& notice);
   void Release(Flow& flow, uint64_t now_ns);

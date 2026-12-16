@@ -155,6 +155,7 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
     flow.egress_ifindex = ev.egress_ifindex;
   }
   flow.tail = ev.tail;
+  flow.stamp = ev.stamp;
   // The connection this datagram is of: a decided one it agrees or
   // disagrees with, an undecided one it adds to, or a new one.
   for (size_t i = 0; i < flow.conns.size(); ++i) {
@@ -221,11 +222,27 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
 void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
   Counters& c = shared_->counters;
   QuicConn& conn = flow.conns[index];
+  // By the ruleset its datagrams were stamped with, as a TCP flow is
+  // (Worker::PolicyToDecide): waiting for it until the deadline.
+  bool wait = false;
+  auto policy = PolicyToDecide(flow.stamp, conn.deadline_ns, now_ns, &wait);
+  if (wait) {
+    if (!conn.waiting) {
+      conn.waiting = true;
+      Bump(c.ruleset_waits);
+    }
+    return;
+  }
+  if (policy == nullptr && conn.waiting) {
+    Bump(c.ruleset_unknown);
+  }
+  if (policy != nullptr && policy != shared_->GetPolicy()) {
+    Bump(c.ruleset_not_in_force);
+  }
   Facts facts = QuicFacts(conn.reader);
   if (!facts.tls_present) {
     Bump(c.absent);
   }
-  auto policy = shared_->GetPolicy();
   DropNotice notice;
   notice.ts_ns = now_ns;
   notice.zone_id = flow.zone_id;
@@ -400,6 +417,7 @@ void Worker::SweepQuic(uint64_t now_ns) {
   const Limits& limits = shared_->GetLimits();
   std::vector<FlowId> done;
   std::vector<std::pair<FlowId, size_t>> due;
+  std::vector<std::pair<FlowId, size_t>> ready;
   for (auto& [id, flow] : quic_flows_) {
     bool open = false;
     for (size_t i = 0; i < flow.conns.size(); ++i) {
@@ -410,6 +428,8 @@ void Worker::SweepQuic(uint64_t now_ns) {
       open = true;
       if (now_ns >= conn.deadline_ns) {
         due.emplace_back(id, i);
+      } else if (conn.waiting && shared_->PolicyFor(flow.stamp, now_ns)) {
+        ready.emplace_back(id, i);
       }
     }
     // Kept for the guard while the retain time runs; a flow whose
@@ -419,6 +439,15 @@ void Worker::SweepQuic(uint64_t now_ns) {
     if (!open && !flow.conns.empty() && now_ns - since > limits.retain_ns) {
       done.push_back(id);
     }
+  }
+  for (const auto& [id, i] : ready) {
+    auto it = quic_flows_.find(id);
+    if (it == quic_flows_.end() || i >= it->second.conns.size() ||
+        it->second.conns[i].decided) {
+      continue;
+    }
+    // Its ruleset came: decided as it would have been at once.
+    DecideQuic(it->second, i, now_ns);
   }
   for (const auto& [id, i] : due) {
     auto it = quic_flows_.find(id);

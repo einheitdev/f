@@ -2,6 +2,7 @@
   "schema": "f-l7-ruleset/1",
   "abi": 1,
   "policy_id": 4251416898,
+  "stamp": 14443758,
   "source_sha256": "fd6779426886d8a64913ef3dcab15c4738c6b63c2758aedf42a577d1d6e6ea54",
   "tables": {},
   "zones": {

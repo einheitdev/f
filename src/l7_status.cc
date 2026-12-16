@@ -211,6 +211,7 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     j["f_l7"] = {{"pid", last.value("pid", 0)},
                  {"workers", last.value("workers", 0)},
                  {"policy_id", last.value("policy_id", 0)},
+                 {"stamp", last.value("stamp", 0)},
                  {"zones", last.value("zones", 0)}};
   } else {
     j["report_age_ms"] = nullptr;
@@ -275,6 +276,18 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                           {"per_s", Limit(last, "names_per_s")}};
     j["table_updates"] = {{"taken", Counter(last, "table_updates")},
                           {"refused", Counter(last, "table_update_errors")}};
+    // Reloads: each copy is decided by the ruleset its program was
+    // compiled with. Those fwd offered ahead of a reload's programs,
+    // the connections decided by one not in force (the old programs'
+    // after the handoff, the new ones' before it), those that waited
+    // for theirs, and those refused when it never came.
+    j["reloads"] = {
+        {"offered_ahead", Counter(last, "rulesets_offered")},
+        {"offers_refused", Counter(last, "ruleset_offer_errors")},
+        {"kept", last.value("rulesets_kept", 0)},
+        {"decided_by_another", Counter(last, "ruleset_not_in_force")},
+        {"waited", Counter(last, "ruleset_waits")},
+        {"refused_no_ruleset", Counter(last, "ruleset_unknown")}};
     // `proxy to`: the connections f-l7 terminated, what became of them,
     // and how many it holds now.
     j["terminated"] = {
@@ -297,7 +310,7 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     for (const char* k :
          {"decided", "pending", "guarded", "releases", "late_reinjections",
           "resends", "resets", "errors", "allowed_names", "table_updates",
-          "terminated"}) {
+          "terminated", "reloads"}) {
       j[k] = nullptr;
     }
     j["counters"] = json::object();

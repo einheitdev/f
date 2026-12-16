@@ -41,6 +41,7 @@ TEST(L7AbiTest, EventOffsetsMatchThePythonLayout) {
   EXPECT_EQ(offsetof(RawEvent, tail), 30);
   EXPECT_EQ(offsetof(RawEvent, pkt_len), 32);
   EXPECT_EQ(offsetof(RawEvent, proto), 36);
+  EXPECT_EQ(offsetof(RawEvent, stamp), 37);
   EXPECT_EQ(offsetof(RawEvent, ts_ns), 40);
   EXPECT_EQ(offsetof(RawEvent, key), 48);
   EXPECT_EQ(offsetof(RawEvent, wire), 88);
@@ -116,6 +117,9 @@ auto Record(const std::vector<uint8_t>& data, uint8_t family = kFamilyIpv4)
   raw.len = static_cast<uint16_t>(data.size());
   raw.tail = kTail;
   raw.pkt_len = kPktLen;
+  raw.stamp[0] = 0x03;
+  raw.stamp[1] = 0x02;
+  raw.stamp[2] = 0x01;
   raw.ts_ns = kTs;
   raw.key.saddr[0] = kClient;
   raw.key.daddr[0] = kServer;
@@ -144,6 +148,8 @@ TEST(L7AbiTest, DecodesEveryField) {
   EXPECT_EQ(ev->l4_off, kL4Off);
   EXPECT_EQ(ev->tail, kTail);
   EXPECT_EQ(ev->pkt_len, kPktLen);
+  // Three bytes, little-endian.
+  EXPECT_EQ(ev->stamp, 0x010203U);
   EXPECT_EQ(ev->ts_ns, kTs);
   EXPECT_EQ(ev->key.family, kFamilyIpv4);
   // The address bytes as on the wire: 10.0.0.2.

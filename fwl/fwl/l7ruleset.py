@@ -13,7 +13,9 @@ held, the rules f-l7 decides and the fail mode.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 
 from . import ast
 from . import drop_abi
@@ -208,7 +210,44 @@ def _tables(program: ast.Program, zps: list) -> dict:
 
 def ruleset(program: ast.Program, source_text: str | None = None
             ) -> dict | None:
-  """The `l7.json` of a unit, or None for one that holds no flows."""
+  """The `l7.json` of a unit, or None for one that holds no flows. Its
+  `stamp` is `stamp(program)`, the number the unit's parks write into
+  every copy event."""
+  rs = _ruleset(program, source_text)
+  if rs is None:
+    return None
+  out = {}
+  for k, v in rs.items():
+    out[k] = v
+    if k == "policy_id":
+      out["stamp"] = stamp(program)
+  return out
+
+
+def stamp(program: ast.Program) -> int:
+  """The unit's ruleset as a number of `l7_abi.STAMP_BITS` bits, never
+  0 (no stamp); 0 for a unit that holds no flows.
+
+  Every park of the unit writes it into its copy events, and `l7.json`
+  carries it, so f-l7 decides a copy by the ruleset the program that
+  parked it was compiled with: while a reload swaps a bundle's programs
+  one hook at a time, and before f-l7 is handed the new ruleset, a copy
+  from either program meets its own rules (FWL_V04_SPEC.md § Layer 7,
+  "Reloads"). A digest of the ruleset itself, not of the source alone:
+  the same source compiled by another fwl may number its rules
+  otherwise. The rules' text is left out (the source's digest, which
+  is in, covers it), so the emitter, which has no text, computes the
+  same number."""
+  rs = _ruleset(program, None)
+  if rs is None:
+    return 0
+  text = json.dumps(rs, sort_keys=True, separators=(",", ":"))
+  digest = hashlib.sha256(text.encode("utf-8")).digest()
+  return int.from_bytes(digest[:3], "little") or 1
+
+
+def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
+  """`ruleset` without its stamp."""
   zps = [zp for zp in program.programs
          if zp.l7_park is not None and zp.l7_park.dispatch]
   if not zps:

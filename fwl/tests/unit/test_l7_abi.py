@@ -77,7 +77,7 @@ def _event(**over) -> bytes:
   fields = dict(magic=l7_abi.MAGIC, version=l7_abi.VERSION,
                 kind=l7_abi.KIND_PENDING, family=4, flags=0, zone_id=7,
                 base_seq=1000, ifindex=2, egress_ifindex=0, l4_off=20,
-                gso_size=0, len=3, pkt_len=43, ts_ns=5)
+                gso_size=0, len=3, pkt_len=43, ts_ns=5, stamp=0)
   fields.update(over)
   key = (bytes([10, 0, 0, 2]) + b"\0" * 12, bytes([198, 51, 100, 7])
          + b"\0" * 12, 61440, 443, fields["family"])
@@ -87,7 +87,8 @@ def _event(**over) -> bytes:
     fields["family"], fields["flags"], fields["zone_id"],
     fields["base_seq"], fields["ifindex"], fields["egress_ifindex"],
     fields["l4_off"], fields["gso_size"], fields["len"], 0,
-    fields["pkt_len"], 0, fields["ts_ns"], *key, *wire)
+    fields["pkt_len"], 0, fields["stamp"].to_bytes(3, "little"),
+    fields["ts_ns"], *key, *wire)
   return head + b"abc"
 
 
@@ -103,6 +104,15 @@ class TestEvent:
     assert ev.wire.sport == 40000
     assert (ev.base_seq, ev.l4_off, ev.pkt_len) == (1000, 20, 43)
     assert ev.data == b"abc"
+    assert ev.stamp == 0
+
+  def test_the_stamp_is_three_bytes_little_endian(self):
+    ev = l7_abi.decode(_event(stamp=0xABCDEF))
+    assert ev.stamp == 0xABCDEF
+    raw = _event(stamp=0x010203)
+    off = l7_abi.EVENT_OFFSETS["stamp"]
+    assert raw[off:off + 3] == bytes([3, 2, 1])
+    assert l7_abi.STAMP_MAX == 0xFFFFFF
 
   @pytest.mark.parametrize("over", [
     {"magic": 0x464C3746}, {"version": 2}, {"kind": 2}, {"family": 5},
@@ -149,6 +159,7 @@ class TestTheCppHeader:
     assert num("kRuleBypass") == l7_abi.RULE_BYPASS
     assert num("kFlagTruncated") == l7_abi.FLAG_TRUNCATED
     assert num("kCopyMax") == l7_abi.COPY_MAX
+    assert num("kStampMax") == l7_abi.STAMP_MAX
     assert num("kCopiesPending") == l7_abi.COPIES_PENDING
     assert num("kCopiesMax") == l7_abi.COPIES_MAX
     assert num("kRings") == l7_abi.RINGS

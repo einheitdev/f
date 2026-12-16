@@ -73,6 +73,8 @@ inline constexpr uint8_t kCopiesPending = 64;
 inline constexpr uint8_t kCopiesMax = 192;
 /// A pending UDP flow's datagrams copied at most (`l7_abi.COPIES_UDP`).
 inline constexpr uint8_t kCopiesUdp = 4;
+/// A ruleset's stamp (`l7_abi.STAMP_*`): 24 bits, 0 for none.
+inline constexpr uint32_t kStampMax = 0xFFFFFF;
 /// The IP protocols the park holds: TCP, and UDP (QUIC) since phase 2.
 inline constexpr uint8_t kIpProtoTcp = 6;
 inline constexpr uint8_t kIpProtoUdp = 17;
@@ -245,7 +247,10 @@ struct RawEvent {
   /// The copied packet's IP protocol, TCP or UDP (QUIC); padding before
   /// QUIC, so 0 reads as TCP.
   uint8_t proto;
-  uint8_t pad3[3];
+  /// The ruleset the parking program was compiled with (its `l7.json`'s
+  /// `stamp`), 24 bits little-endian; padding before, so 0 reads as a
+  /// program that stamps nothing.
+  uint8_t stamp[3];
   uint64_t ts_ns;
   RawTuple key;
   RawTuple wire;
@@ -350,6 +355,8 @@ struct Event {
   uint32_t pkt_len = 0;
   /// TCP or UDP (`RawEvent::proto`, 0 read as TCP).
   uint8_t proto = kIpProtoTcp;
+  /// `RawEvent::stamp`: the ruleset to decide the copy by.
+  uint32_t stamp = 0;
   uint64_t ts_ns = 0;
   /// The flow as the box routes it: what conntrack keys.
   Tuple key;

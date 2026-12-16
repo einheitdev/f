@@ -30,6 +30,7 @@ from . import l7_companion
 from . import l7_guard
 from . import l7_lookup
 from . import l7_rules
+from . import l7ruleset
 from . import log_abi
 from . import parse_through as pt
 from . import splitter
@@ -12995,6 +12996,7 @@ def emit(program: ast.Program, *, split: bool | None = None,
     l7_tc_holders=tc_holding_zones(unit),
     l7_tc_out_holders=tc_out_holding_zones(unit),
     l7_udp=l7park.holds_udp(unit),
+    l7_stamp=l7ruleset.stamp(unit),
   )
 
 
@@ -13012,6 +13014,7 @@ def _emit_zone_source(
   l7_udp: bool = False,
   l7_tc_holders: frozenset = frozenset(),
   l7_tc_out_holders: frozenset = frozenset(),
+  l7_stamp: int = 0,
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -13027,7 +13030,8 @@ def _emit_zone_source(
   stages are tail calls of tc programs.
 
   `policy_id` is `drop_abi.policy_id` of the unit's source text, which
-  a drop-recording object stamps into every record.
+  a drop-recording object stamps into every record. `l7_stamp` is the
+  unit's `l7ruleset.stamp`, which a park writes into every copy event.
 
   `zp` is a single @xdp block. `pinned_shared` controls whether the
   bpffs-backed maps carry LIBBPF_PIN_BY_NAME (v0.4 § 6.2), and is true
@@ -13604,7 +13608,7 @@ def _emit_zone_source(
     # park strips the SYN itself (`l7park.TC_HELPERS`).
     if park is not None and not target.is_tc:
       route_helpers = l7park.note_redirects(route_helpers)
-    route_helpers = (l7park.early(target.is_tc, l7_udp) + "\n"
+    route_helpers = (l7park.early(target.is_tc, l7_udp, l7_stamp) + "\n"
                      + route_helpers
                      + l7park.late(target.is_tc, l7_link, l7_out))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
@@ -14150,6 +14154,9 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   bundle_l7 = bundle_holds_l7(program)
   tc_holders = tc_holding_zones(program)
   tc_out_holders = tc_out_holding_zones(program)
+  # The ruleset every park of the bundle stamps its copies with, the
+  # one `l7.json` carries.
+  stamp = l7ruleset.stamp(program)
   for zp in program.programs:
     files[f"{object_stem(zp)}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat, l7_reply=bundle_l7,
@@ -14159,7 +14166,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,
       policy_id=drop_abi.policy_id(program.source_sha256),
-      zones=program.zones,
+      zones=program.zones, l7_stamp=stamp,
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here

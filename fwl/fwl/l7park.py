@@ -556,9 +556,11 @@ static __always_inline __u32 fwl_l7_fill(struct xdp_md *ctx,
   s->ev.tail = (__u16)tail;
   s->ev.pkt_len = p->pkt_len;
   s->ev.proto = p->proto;
-  s->ev.pad3[0] = 0;
-  s->ev.pad3[1] = 0;
-  s->ev.pad3[2] = 0;
+  // The ruleset this program was compiled with: f-l7 decides the copy
+  // by that one, whatever a reload has swapped in since.
+  s->ev.stamp[0] = (__u8)FWL_L7_STAMP;
+  s->ev.stamp[1] = (__u8)(FWL_L7_STAMP >> 8);
+  s->ev.stamp[2] = (__u8)(FWL_L7_STAMP >> 16);
   s->ev.ts_ns = bpf_ktime_get_ns();
   fwl_l7_tuple_of(p, &s->ev.key);
   return len;
@@ -1459,9 +1461,11 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.tail = (__u16)tail;
   s->ev.pkt_len = p->pkt_len;
   s->ev.proto = p->proto;
-  s->ev.pad3[0] = 0;
-  s->ev.pad3[1] = 0;
-  s->ev.pad3[2] = 0;
+  // The ruleset this program was compiled with: f-l7 decides the copy
+  // by that one, whatever a reload has swapped in since.
+  s->ev.stamp[0] = (__u8)FWL_L7_STAMP;
+  s->ev.stamp[1] = (__u8)(FWL_L7_STAMP >> 8);
+  s->ev.stamp[2] = (__u8)(FWL_L7_STAMP >> 16);
   s->ev.ts_ns = bpf_ktime_get_ns();
   fwl_l7_tuple_of(p, &s->ev.key);
   __u32 h = p->saddr[0] ^ p->saddr[3] ^ p->daddr[0] ^ p->daddr[3] ^
@@ -2162,19 +2166,25 @@ def holds_udp(program) -> bool:
              for zp in program.programs)
 
 
-def early(tc: bool = False, udp: bool = False) -> str:
+def early(tc: bool = False, udp: bool = False, stamp: int = 0) -> str:
   """The constants, structs, scratch map and `fwl_l7_note`: what must
   come before the zone's redirect helpers (`note_redirects`). A tc
   object has no devmap redirect to note; it has the companion's
   buffer, for the code it shares with it. `udp`: the bundle holds UDP
-  (`holds_udp`)."""
+  (`holds_udp`). `stamp`: the bundle's ruleset (`l7ruleset.stamp`),
+  which every copy event carries."""
+  if not 0 <= stamp <= l7_abi.STAMP_MAX:
+    raise ValueError(f"stamp {stamp} does not fit {l7_abi.STAMP_BITS} bits")
   udp_def = f"#define FWL_L7_UDP {int(udp)}\n"
+  # Before the constants, which give an object without one stamp 0.
+  stamp_def = f"#define FWL_L7_STAMP 0x{stamp:06X}u\n"
   if tc:
     # The scratch is declared with the helpers, after the struct it
     # holds (`TC_HELPERS`).
-    return (l7_abi.c_defines() + udp_def + _PARSE_DEFS + _TC_DEFS + "\n"
+    return (stamp_def + l7_abi.c_defines() + udp_def + _PARSE_DEFS
+            + _TC_DEFS + "\n"
             + l7_abi.C_STRUCTS + "\n" + l7_companion.SCRATCH_DECL)
-  return (l7_abi.c_defines() + udp_def + _PARSE_DEFS + "\n"
+  return (stamp_def + l7_abi.c_defines() + udp_def + _PARSE_DEFS + "\n"
           + l7_abi.C_STRUCTS + "\n" + SCRATCH_DECL + "\n" + NOTE_HELPER)
 
 

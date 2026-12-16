@@ -202,7 +202,16 @@ struct CopySpec {
   uint16_t id = 0x100;
   uint16_t tail = 0;
   uint8_t flags = 0;
+  /// The ruleset the parking program was compiled with.
+  uint32_t stamp = 0;
 };
+
+/// `stamp` as a copy event's three bytes.
+void PutStamp(RawEvent* ev, uint32_t stamp) {
+  ev->stamp[0] = static_cast<uint8_t>(stamp);
+  ev->stamp[1] = static_cast<uint8_t>(stamp >> 8);
+  ev->stamp[2] = static_cast<uint8_t>(stamp >> 16);
+}
 
 /// A ring record: the event header, then the packet from its IP header.
 auto Record(const CopySpec& c) -> Bytes {
@@ -229,6 +238,7 @@ auto Record(const CopySpec& c) -> Bytes {
   ev.l4_off = 20;
   ev.len = static_cast<uint16_t>(pkt.size());
   ev.tail = c.tail;
+  PutStamp(&ev, c.stamp);
   ev.pkt_len = static_cast<uint32_t>(pkt.size());
   PutRaw(&ev.key, c.key);
   PutRaw(&ev.wire, c.wire);
@@ -1100,6 +1110,253 @@ TEST_F(DaemonTest, UnknownZoneFailsClosed) {
   EXPECT_EQ(shared->counters.unknown_zone.load(), 1U);
 }
 
+// --- Reloads: a copy is decided by the ruleset its program stamped ---
+//
+// fwd attaches a reload's programs hook by hook, then hands f-l7 their
+// ruleset. A copy from either program must meet the rules it was
+// parked by: the datapath tail's pick is an entry of its own ruleset,
+// and another ruleset's reading of it resets an allowed flow (kind_l7's
+// L13, before the stamp).
+
+constexpr uint32_t kOld = 0x0A0A0A;
+constexpr uint32_t kNew = 0x0B0B0B;
+constexpr uint64_t kS = 1'000 * kMs;
+
+/// `text` as a policy with stamp `stamp` (0: none) and source `sha`.
+auto Stamped(std::string text, uint32_t stamp, const std::string& sha = "")
+    -> std::shared_ptr<Policy> {
+  auto at = text.find("\"policy_id\": 42,");
+  if (stamp != 0) {
+    text.insert(at + std::string("\"policy_id\": 42,").size(),
+                " \"stamp\": " + std::to_string(stamp) + ",");
+  }
+  auto src = text.find("\"source_sha256\": \"\"");
+  text.replace(src, std::string("\"source_sha256\": \"\"").size(),
+               "\"source_sha256\": \"" + sha + "\"");
+  auto rs = LoadRuleset(text);
+  EXPECT_TRUE(rs.has_value()) << (rs ? "" : rs.error());
+  auto policy = std::make_shared<Policy>();
+  policy->ruleset = std::move(*rs);
+  return policy;
+}
+
+TEST(L7RulesetStampTest, TheStampIsRead) {
+  EXPECT_EQ(Stamped(Ruleset(), kNew)->ruleset.stamp, kNew);
+  EXPECT_EQ(Stamped(Ruleset(), 0)->ruleset.stamp, 0U);
+  // 0 is no stamp, said by leaving it out; and it is 24 bits.
+  for (const char* bad : {"0", "16777216", "-1", "\"1\""}) {
+    std::string text = Ruleset();
+    text.insert(text.find("\"policy_id\"") , std::string("\"stamp\": ") +
+                bad + ", ");
+    EXPECT_FALSE(LoadRuleset(text).has_value()) << bad;
+  }
+}
+
+class ReloadTest : public DaemonTest {
+ protected:
+  void SetUp() override {
+    Limits l;
+    l.hello_timeout_ns = 5 * kS;
+    l.keep_ns = 15 * kS;
+    l.stall_release_ns = 30 * kMs;
+    shared = std::make_unique<Shared>(l);
+    worker = std::make_unique<Worker>(shared.get(), CtMaps{&ct, nullptr},
+                                      &sender, &drops);
+    // Before the reload: a datapath tail (entry 1 allows, the default
+    // drops); after it, no tail and the redirect allows.
+    old_policy = Stamped(TailRuleset(), kOld);
+    new_policy = Stamped(Ruleset(), kNew);
+    shared->SetPolicy(old_policy, 0);
+  }
+
+  auto StateOf(const Tuple& key) -> uint8_t { return Entry(key).l7_state; }
+
+  std::shared_ptr<Policy> old_policy;
+  std::shared_ptr<Policy> new_policy;
+};
+
+constexpr auto kStPending = static_cast<uint8_t>(State::kPending);
+constexpr auto kStAllow = static_cast<uint8_t>(State::kAllow);
+constexpr auto kStDeny = static_cast<uint8_t>(State::kDeny);
+
+TEST_F(ReloadTest, ANewProgramsCopyWaitsForItsRulesetThenIsAllowed) {
+  // The race of kind_l7's L13: the new programs park a flow, with no
+  // pick of the old ruleset's tail, before f-l7 is handed the new
+  // ruleset. Read by the old one it would be reset.
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello, .stamp = kNew}, 1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStPending);
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(shared->counters.ruleset_waits.load(), 1U);
+  // Held, not released, however long the prefix stands still.
+  worker->Sweep(1 * kS + 500 * kMs);
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(shared->counters.released.load(), 0U);
+  // The handoff after the attach: decided at the next sweep, by it.
+  shared->SetPolicy(new_policy, 1 * kS + 600 * kMs);
+  worker->Sweep(1 * kS + 605 * kMs);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 2);
+  EXPECT_EQ(Payloads(kWanIf), hello);
+  EXPECT_TRUE(Rsts().empty());
+  EXPECT_TRUE(drops.notices.empty());
+  EXPECT_EQ(shared->counters.ruleset_unknown.load(), 0U);
+}
+
+TEST_F(ReloadTest, ARulesetOfferedAheadDecidesTheNewProgramsCopiesAtOnce) {
+  shared->Prepare(new_policy, 1 * kS);
+  // Not in force: the old programs' copies still meet the old one.
+  EXPECT_EQ(shared->GetPolicy(), old_policy);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kNew},
+       1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+  EXPECT_EQ(shared->counters.ruleset_waits.load(), 0U);
+  Tuple bad = KeyTuple(61001);
+  Pend(bad);
+  Feed({.key = bad, .payload = Str(testing::TypicalHello("x.bad.example")),
+        .stamp = kNew},
+       1 * kS);
+  EXPECT_EQ(StateOf(bad), kStDeny);
+  EXPECT_EQ(Entry(bad).l7_rule, 0);
+  EXPECT_EQ(shared->counters.ruleset_not_in_force.load(), 2U);
+}
+
+TEST_F(ReloadTest, AnOldProgramsCopyAfterTheHandoffMeetsItsOwnRuleset) {
+  // Copies in the rings when the handoff came, or flows the old
+  // programs parked: the old ruleset's pick is still read by it.
+  shared->SetPolicy(new_policy, 1 * kS);
+  EXPECT_EQ(shared->Kept(1 * kS), 1U);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .tail = 2, .stamp = kOld},
+       1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 1);
+  // Its default, picked: denied as the old rules say.
+  Tuple other = KeyTuple(61002);
+  Pend(other);
+  Feed({.key = other, .payload = Str(testing::TypicalHello("www.good.example")),
+        .tail = 3, .stamp = kOld},
+       1 * kS);
+  EXPECT_EQ(StateOf(other), kStDeny);
+  EXPECT_EQ(Entry(other).l7_rule, 2);
+  // And the new programs' by the new rules, no pick needed.
+  Tuple fresh = KeyTuple(61003);
+  Pend(fresh);
+  Feed({.key = fresh, .payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = kNew},
+       1 * kS);
+  EXPECT_EQ(StateOf(fresh), kStAllow);
+  EXPECT_EQ(Entry(fresh).l7_rule, 2);
+  // The two by the old ruleset, which is no longer in force.
+  EXPECT_EQ(shared->counters.ruleset_not_in_force.load(), 2U);
+}
+
+TEST_F(ReloadTest, AFlowBothProgramsCopiedIsDecidedByTheLatestCopy) {
+  // The hello's first segment parked by the old program (its default
+  // picked), the rest by the new: the pick and the rules both the new
+  // program's, never one of each.
+  Pend(KeyTuple());
+  shared->Prepare(new_policy, 1 * kS);
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 40), .tail = 3, .stamp = kOld}, 1 * kS);
+  Feed({.seq = kBase + 40, .payload = hello.substr(40), .stamp = kNew},
+       1 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 2);
+}
+
+TEST_F(ReloadTest, AStampNoRulesetHasIsRefusedAtTheDeadline) {
+  // fwd never handed it (a reload that failed after the attach, an
+  // f-l7 that restarted while the rings held the copies): closed, as a
+  // flow with no rules is.
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .stamp = 0x0C0C0C},
+       0);
+  worker->Sweep(5 * kS - 1);
+  EXPECT_EQ(StateOf(KeyTuple()), kStPending);
+  worker->Sweep(5 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStDeny);
+  EXPECT_EQ(shared->counters.ruleset_waits.load(), 1U);
+  EXPECT_EQ(shared->counters.ruleset_unknown.load(), 1U);
+  EXPECT_EQ(shared->counters.unknown_zone.load(), 1U);
+  EXPECT_EQ(Rsts().size(), 2U);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_TRUE(drops.notices[0].refused);
+}
+
+TEST_F(ReloadTest, AKeptRulesetIsLetGoAfterItsTime) {
+  shared->SetPolicy(new_policy, 1 * kS);
+  EXPECT_EQ(shared->PolicyFor(kOld, 16 * kS - 1), old_policy);
+  EXPECT_EQ(shared->PolicyFor(kOld, 16 * kS), nullptr);
+  EXPECT_EQ(shared->Kept(16 * kS), 0U);
+  EXPECT_EQ(shared->PolicyFor(kNew, 100 * kS), new_policy);
+  // An offer whose handoff never came goes the same way.
+  shared->Prepare(Stamped(Ruleset(), 0x0D0D0D), 100 * kS);
+  EXPECT_NE(shared->PolicyFor(0x0D0D0D, 114 * kS), nullptr);
+  EXPECT_EQ(shared->PolicyFor(0x0D0D0D, 115 * kS), nullptr);
+}
+
+TEST_F(ReloadTest, ABurstOfReloadsKeepsTheLatestRulesets) {
+  for (uint32_t s = 1; s <= kRulesetsKept + 2; ++s) {
+    shared->SetPolicy(Stamped(Ruleset(), s), 1 * kS);
+  }
+  EXPECT_EQ(shared->Kept(1 * kS), kRulesetsKept);
+  EXPECT_EQ(shared->PolicyFor(kOld, 1 * kS), nullptr);
+  EXPECT_EQ(shared->PolicyFor(1, 1 * kS), nullptr);
+  EXPECT_NE(shared->PolicyFor(2, 1 * kS), nullptr);
+  EXPECT_NE(shared->PolicyFor(kRulesetsKept + 2, 1 * kS), nullptr);
+}
+
+TEST_F(ReloadTest, TheRulesetInForceIsNotKeptBesideItself) {
+  // Offered ahead, then handed off; and a reload back to a kept one.
+  shared->Prepare(new_policy, 1 * kS);
+  EXPECT_EQ(shared->Kept(1 * kS), 1U);
+  shared->SetPolicy(new_policy, 2 * kS);
+  EXPECT_EQ(shared->Kept(2 * kS), 1U);
+  EXPECT_EQ(shared->PolicyFor(kOld, 2 * kS), old_policy);
+  shared->SetPolicy(old_policy, 3 * kS);
+  EXPECT_EQ(shared->Kept(3 * kS), 1U);
+  EXPECT_EQ(shared->PolicyFor(kOld, 3 * kS), old_policy);
+  EXPECT_EQ(shared->PolicyFor(kNew, 3 * kS), new_policy);
+  // An offer of the ruleset in force changes nothing; new tables for
+  // it (the same stamp) keep nothing.
+  shared->Prepare(old_policy, 4 * kS);
+  shared->SetPolicy(Stamped(TailRuleset(), kOld), 4 * kS);
+  EXPECT_EQ(shared->Kept(4 * kS), 1U);
+}
+
+TEST_F(ReloadTest, TwoSourcesWithOneStampAreCounted) {
+  const std::string a(64, 'a');
+  const std::string b(64, 'b');
+  shared->Prepare(Stamped(Ruleset(), 0x0E0E0E, a), 1 * kS);
+  shared->Prepare(Stamped(Ruleset(), 0x0E0E0E, b), 1 * kS);
+  EXPECT_EQ(shared->counters.ruleset_stamp_clashes.load(), 1U);
+  EXPECT_EQ(shared->PolicyFor(0x0E0E0E, 1 * kS)->ruleset.source_sha256, b);
+}
+
+TEST_F(ReloadTest, UnstampedRulesetsAreDecidedByAsBefore) {
+  // A bundle compiled before the stamp: its copies say 0, and the
+  // ruleset in force with no stamp decides them, as it always did.
+  auto a = Stamped(Ruleset(), 0);
+  auto b = Stamped(TailRuleset(), 0);
+  shared->SetPolicy(a, 1 * kS);
+  shared->SetPolicy(b, 2 * kS);
+  EXPECT_EQ(shared->PolicyFor(0, 2 * kS), b);
+  // The first unstamped one is not kept beside the second: only the
+  // stamped one from before them is.
+  EXPECT_EQ(shared->Kept(2 * kS), 1U);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .tail = 2},
+       2 * kS);
+  EXPECT_EQ(StateOf(KeyTuple()), kStAllow);
+}
+
 // A copy behind IPv6 extension headers (the park parses through them):
 // read past them at `l4_off`, held and re-injected as fixed header and
 // TCP.
@@ -1241,7 +1498,8 @@ auto UdpPacket(const Tuple& key, std::span<const uint8_t> payload,
 
 /// A ring record of a UDP copy.
 auto UdpRecord(const Bytes& packet, Kind kind = Kind::kPending,
-               const Tuple& key = KeyTuple(), uint32_t base = kBase) -> Bytes {
+               const Tuple& key = KeyTuple(), uint32_t base = kBase,
+               uint32_t stamp = 0) -> Bytes {
   RawEvent ev{};
   ev.magic = kEventMagic;
   ev.version = kEventVersion;
@@ -1255,6 +1513,7 @@ auto UdpRecord(const Bytes& packet, Kind kind = Kind::kPending,
   ev.len = static_cast<uint16_t>(packet.size());
   ev.pkt_len = static_cast<uint32_t>(packet.size());
   ev.proto = kIpProtoUdp;
+  PutStamp(&ev, stamp);
   PutRaw(&ev.key, key);
   PutRaw(&ev.wire, WireTuple());
   Bytes out(sizeof(ev));
@@ -1619,6 +1878,40 @@ TEST_F(QuicDaemonTest, TheCapsRefuseAPendingFlow) {
 TEST_F(QuicDaemonTest, ACopyOfAFlowNeitherPendingNorAllowedIsDropped) {
   FeedDatagram(Initials(Message("www.good.example"), 1)[0]);
   EXPECT_EQ(shared->counters.late_dropped.load(), 1U);
+  EXPECT_TRUE(sender.sent.empty());
+}
+
+TEST_F(QuicDaemonTest, AConnectionWaitsForTheRulesetItsDatagramsNamed) {
+  // As a TCP flow (ReloadTest): parked by a reload's new program before
+  // f-l7 was handed its ruleset.
+  shared->SetPolicy(Stamped(TailRuleset(), kOld), 0);
+  PendUdp();
+  auto ds = Initials(Message("www.good.example"), 1);
+  worker->OnRecord(UdpRecord(UdpPacket(KeyTuple(), ds[0]), Kind::kPending,
+                             KeyTuple(), kBase, kNew),
+                   1 * kS);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kPending));
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(shared->counters.ruleset_waits.load(), 1U);
+  shared->SetPolicy(Stamped(Ruleset(), kNew), 1 * kS + 500 * kMs);
+  worker->Sweep(1 * kS + 505 * kMs);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(UdpEntry().l7_rule, 2);
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(shared->counters.ruleset_unknown.load(), 0U);
+}
+
+TEST_F(QuicDaemonTest, AConnectionWhoseRulesetNeverComesIsRefused) {
+  PendUdp();
+  auto ds = Initials(Message("www.good.example"), 1);
+  worker->OnRecord(UdpRecord(UdpPacket(KeyTuple(), ds[0]), Kind::kPending,
+                             KeyTuple(), kBase, 0x0C0C0C),
+                   0);
+  worker->Sweep(4 * kS);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kPending));
+  worker->Sweep(Limits{}.hello_timeout_ns);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(shared->counters.ruleset_unknown.load(), 1U);
   EXPECT_TRUE(sender.sent.empty());
 }
 

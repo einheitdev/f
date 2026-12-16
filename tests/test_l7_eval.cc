@@ -104,6 +104,9 @@ class L7CompiledTest : public ::testing::Test {
 TEST_F(L7CompiledTest, TheFileReads) {
   EXPECT_EQ(Set().abi, kEventVersion);
   EXPECT_EQ(Set().source_sha256.size(), 64U);
+  // The number the bundle's parks stamp every copy with.
+  EXPECT_GT(Set().stamp, 0U);
+  EXPECT_LE(Set().stamp, kStampMax);
   ASSERT_EQ(Set().zones.size(), 1U);
   const ZoneRules& z = Lan();
   EXPECT_EQ(z.name, "lan");

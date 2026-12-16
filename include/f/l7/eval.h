@@ -217,6 +217,10 @@ struct Ruleset {
   /// The copy event's layout version the objects were compiled with.
   uint32_t abi = 0;
   uint32_t policy_id = 0;
+  /// The number every park of the bundle writes into its copy events
+  /// (`l7_abi.h`, `Event::stamp`): a copy is decided by the ruleset
+  /// whose stamp it carries. 0 for a ruleset whose parks stamp nothing.
+  uint32_t stamp = 0;
   std::string source_sha256;
   std::map<uint32_t, TableInfo> tables;
   /// By `zone_id`, as a copy event names the zone.

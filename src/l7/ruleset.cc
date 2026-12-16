@@ -985,7 +985,7 @@ auto LoadRuleset(std::string_view text) -> std::expected<Ruleset, std::string> {
   if (auto s = Shape(
           doc,
           {"schema", "abi", "policy_id", "source_sha256", "tables", "zones"},
-          {"upstreams"}, "l7.json");
+          {"upstreams", "stamp"}, "l7.json");
       !s) {
     return Error(s.error());
   }
@@ -1005,6 +1005,13 @@ auto LoadRuleset(std::string_view text) -> std::expected<Ruleset, std::string> {
   }
   rs.policy_id = static_cast<uint32_t>(*pid);
   rs.source_sha256 = std::move(*sha);
+  if (doc.contains("stamp")) {
+    auto stamp = UInt(doc["stamp"], kStampMax);
+    if (!stamp || *stamp == 0) {
+      return Error(std::format("l7.json: stamp 1 to {}", kStampMax));
+    }
+    rs.stamp = static_cast<uint32_t>(*stamp);
+  }
   if (!doc["tables"].is_object()) {
     return Error("tables: an object");
   }

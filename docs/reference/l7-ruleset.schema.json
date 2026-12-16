@@ -22,6 +22,12 @@
       "minimum": 0,
       "maximum": 4294967295
     },
+    "stamp": {
+      "description": "The ruleset as a 24-bit number, never 0 (`l7ruleset.stamp`: the first three bytes of a SHA-256 of this document without its rules' text). Every park of the bundle writes it into each copy event (`stamp`, include/f/l7_abi.h), and f-l7 decides a copy by the ruleset with the copy's stamp, so a reload that swaps a bundle's programs one hook at a time never has a copy decided by the other bundle's rules. A ruleset without it is one of a bundle whose parks stamp nothing (0), compiled before the field existed.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16777215
+    },
     "source_sha256": {
       "description": "The SHA-256 of the policy source, hex; empty for a unit not parsed from text.",
       "type": "string",

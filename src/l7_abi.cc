@@ -12,6 +12,8 @@ namespace f::l7 {
 
 namespace {
 
+constexpr unsigned kBitsPerByte = 8;
+
 auto TupleOf(const RawTuple& raw) -> Tuple {
   Tuple t;
   t.family = raw.family;
@@ -78,6 +80,10 @@ auto DecodeEvent(std::span<const uint8_t> record)
   ev.tail = raw.tail;
   ev.pkt_len = raw.pkt_len;
   ev.proto = raw.proto == 0 ? kIpProtoTcp : raw.proto;
+  // Three bytes, little-endian.
+  ev.stamp = uint32_t{raw.stamp[0]} |
+             (uint32_t{raw.stamp[1]} << kBitsPerByte) |
+             (uint32_t{raw.stamp[2]} << (2 * kBitsPerByte));
   ev.ts_ns = raw.ts_ns;
   ev.key = TupleOf(raw.key);
   ev.wire = TupleOf(raw.wire);

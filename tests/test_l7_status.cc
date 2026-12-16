@@ -38,9 +38,15 @@ auto Report(int64_t allowed, int64_t denied) -> json {
           {"pid", 77},
           {"workers", 2},
           {"policy_id", 42},
+          {"stamp", 0xABCDEF},
+          {"rulesets_kept", 1},
           {"zones", 1},
           {"counters",
            {{"allowed", allowed},
+            {"rulesets_offered", 4},
+            {"ruleset_not_in_force", 13},
+            {"ruleset_waits", 2},
+            {"ruleset_unknown", 1},
             {"denied", denied},
             {"cap_source", 2},
             {"cap_global", 1},
@@ -112,6 +118,7 @@ TEST(L7StatusTest, OffSaysOffAndNothingElse) {
   EXPECT_TRUE(j["f_l7"].is_null());
   EXPECT_TRUE(j["drops"].is_null());
   EXPECT_TRUE(j["resets"].is_null());
+  EXPECT_TRUE(j["reloads"].is_null());
 }
 
 TEST(L7StatusTest, EnabledWithNothingHeldIsIdle) {
@@ -185,6 +192,14 @@ TEST(L7StatusTest, DecisionsASecondFromTwoReports) {
   EXPECT_EQ(j["terminated"]["connect_failed"], 1);
   EXPECT_EQ(j["terminated"]["open"], 2);
   EXPECT_EQ(j["terminated"]["capped"], 0);
+  // Reloads: what was decided by a ruleset not in force, and how.
+  EXPECT_EQ(j["f_l7"]["stamp"], 0xABCDEF);
+  EXPECT_EQ(j["reloads"]["offered_ahead"], 4);
+  EXPECT_EQ(j["reloads"]["offers_refused"], 0);
+  EXPECT_EQ(j["reloads"]["kept"], 1);
+  EXPECT_EQ(j["reloads"]["decided_by_another"], 13);
+  EXPECT_EQ(j["reloads"]["waited"], 2);
+  EXPECT_EQ(j["reloads"]["refused_no_ruleset"], 1);
 }
 
 TEST(L7StatusTest, OneReportHasNoRateAndARestartIsNotNegative) {

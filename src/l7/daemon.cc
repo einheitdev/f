@@ -4,6 +4,7 @@
 #include "f/l7/daemon.h"
 
 #include <algorithm>
+#include <ranges>
 #include <cstring>
 #include <utility>
 
@@ -158,6 +159,12 @@ auto CounterValues(const Counters& c)
       {"verdict_gone", v(c.verdict_gone)},
       {"verdict_failed", v(c.verdict_failed)},
       {"unknown_zone", v(c.unknown_zone)},
+      {"ruleset_waits", v(c.ruleset_waits)},
+      {"ruleset_unknown", v(c.ruleset_unknown)},
+      {"ruleset_not_in_force", v(c.ruleset_not_in_force)},
+      {"rulesets_offered", v(c.rulesets_offered)},
+      {"ruleset_offer_errors", v(c.ruleset_offer_errors)},
+      {"ruleset_stamp_clashes", v(c.ruleset_stamp_clashes)},
       {"retain_timeout", v(c.retain_timeout)},
       {"names_recorded", v(c.names_recorded)},
       {"names_suppressed", v(c.names_suppressed)},
@@ -195,9 +202,86 @@ auto Shared::GetPolicy() const -> std::shared_ptr<const Policy> {
   return policy_;
 }
 
-void Shared::SetPolicy(std::shared_ptr<const Policy> policy) {
+void Shared::SetPolicy(std::shared_ptr<const Policy> policy,
+                       uint64_t now_ns) {
   std::lock_guard lock(mu_);
+  ExpireLocked(now_ns);
+  uint32_t stamp = policy ? policy->ruleset.stamp : 0;
+  if (policy_ && policy && policy_->ruleset.stamp != stamp) {
+    // A reload: the programs before it may have copies in the rings,
+    // and flows they stamped, still to decide.
+    KeepLocked(std::move(policy_), now_ns);
+  }
+  // The ruleset in force is the one of its stamp: none kept beside it
+  // (a reload back to a ruleset kept, or the one offered ahead of it).
+  std::erase_if(kept_, [&](const KeptPolicy& k) {
+    return policy && k.policy->ruleset.stamp == stamp;
+  });
   policy_ = std::move(policy);
+}
+
+void Shared::Prepare(std::shared_ptr<const Policy> policy, uint64_t now_ns) {
+  if (!policy) {
+    return;
+  }
+  std::lock_guard lock(mu_);
+  ExpireLocked(now_ns);
+  if (policy_ && policy_->ruleset.stamp == policy->ruleset.stamp) {
+    // In force already: a reload to the same ruleset.
+    return;
+  }
+  KeepLocked(std::move(policy), now_ns);
+}
+
+void Shared::KeepLocked(std::shared_ptr<const Policy> policy,
+                        uint64_t now_ns) {
+  const auto& rs = policy->ruleset;
+  std::erase_if(kept_, [&](const KeptPolicy& k) {
+    if (k.policy->ruleset.stamp != rs.stamp) {
+      return false;
+    }
+    if (k.policy->ruleset.source_sha256 != rs.source_sha256) {
+      // Two rulesets, one stamp: a copy cannot say which it is of. The
+      // newer is the one the programs attached last were compiled with.
+      counters.ruleset_stamp_clashes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  });
+  kept_.push_back({std::move(policy), now_ns + limits_.keep_ns});
+  if (kept_.size() > kRulesetsKept) {
+    kept_.erase(kept_.begin(),
+                kept_.begin() + static_cast<ptrdiff_t>(kept_.size() -
+                                                       kRulesetsKept));
+  }
+}
+
+void Shared::ExpireLocked(uint64_t now_ns) {
+  std::erase_if(kept_,
+                [&](const KeptPolicy& k) { return k.until_ns <= now_ns; });
+}
+
+// The stamp is a ruleset's and the time a u64: not swapped by mistake.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto Shared::PolicyFor(uint32_t stamp, uint64_t now_ns)
+    -> std::shared_ptr<const Policy> {
+  std::lock_guard lock(mu_);
+  if (policy_ && policy_->ruleset.stamp == stamp) {
+    return policy_;
+  }
+  ExpireLocked(now_ns);
+  // The newest first, though two kept rulesets never share a stamp.
+  for (const auto& k : std::views::reverse(kept_)) {
+    if (k.policy->ruleset.stamp == stamp) {
+      return k.policy;
+    }
+  }
+  return nullptr;
+}
+
+auto Shared::Kept(uint64_t now_ns) -> size_t {
+  std::lock_guard lock(mu_);
+  ExpireLocked(now_ns);
+  return kept_.size();
 }
 
 auto Shared::TakeName(uint32_t zone_id, uint64_t now_ns) -> bool {
@@ -429,7 +513,13 @@ void Worker::OnRecord(std::span<const uint8_t> record, uint64_t now_ns) {
     flow.egress_ifindex = ev->egress_ifindex;
   }
   flow.ingress_ifindex = ev->ifindex;
+  // The pick, the ruleset it is an entry of and the zone, all from the
+  // latest copy: a reload between two copies of a flow swaps the
+  // program that parks it, and the flow is decided by the program it
+  // last met, whole.
   flow.tail = ev->tail;
+  flow.stamp = ev->stamp;
+  flow.zone_id = ev->zone_id;
   Place(flow, copy, now_ns);
 }
 
@@ -475,6 +565,7 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
   flow.egress_ifindex = ev.egress_ifindex;
   flow.local = (ev.flags & kFlagLocal) != 0;
   flow.tail = ev.tail;
+  flow.stamp = ev.stamp;
   flow.created_ns = now_ns;
   flow.progress_ns = now_ns;
   flow.deadline_ns = now_ns + shared_->GetLimits().hello_timeout_ns;
@@ -539,12 +630,42 @@ void Worker::Place(Flow& flow, const Copy& copy, uint64_t now_ns) {
   Decide(flow, facts.facts, now_ns);
 }
 
+// The stamp is a ruleset's, the times u64: not swapped by mistake.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto Worker::PolicyToDecide(uint32_t stamp, uint64_t deadline_ns,
+                            uint64_t now_ns, bool* wait)
+    -> std::shared_ptr<const Policy> {
+  auto policy = shared_->PolicyFor(stamp, now_ns);
+  // Not here yet: fwd attaches a reload's programs before it hands the
+  // ruleset they were compiled with (and offers it ahead only when f-l7
+  // is connected). Any other ruleset's decision may be wrong: an entry
+  // the datapath picked is another rule there, and a rule by name may
+  // be another rule or none. So the flow waits, held as before, until
+  // the ruleset comes or its deadline passes.
+  *wait = policy == nullptr && now_ns < deadline_ns;
+  return policy;
+}
+
 void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
   Counters& c = shared_->counters;
+  bool wait = false;
+  auto policy = PolicyToDecide(flow.stamp, flow.deadline_ns, now_ns, &wait);
+  if (wait) {
+    if (!flow.waiting) {
+      flow.waiting = true;
+      Bump(c.ruleset_waits);
+    }
+    return;
+  }
+  if (policy == nullptr && flow.waiting) {
+    Bump(c.ruleset_unknown);
+  }
+  if (policy != nullptr && policy != shared_->GetPolicy()) {
+    Bump(c.ruleset_not_in_force);
+  }
   if (!facts.tls_present && !facts.http_present) {
     Bump(c.absent);
   }
-  auto policy = shared_->GetPolicy();
   DropNotice notice;
   notice.ts_ns = now_ns;
   notice.zone_id = flow.zone_id;
@@ -717,7 +838,12 @@ void Worker::Release(Flow& flow, uint64_t now_ns) {
 
 void Worker::LostHead(Flow& flow, uint64_t now_ns) {
   Counters& c = shared_->counters;
-  auto policy = shared_->GetPolicy();
+  // The fail mode of the zone as the flow's own ruleset has it, else as
+  // the one in force does.
+  auto policy = shared_->PolicyFor(flow.stamp, now_ns);
+  if (!policy) {
+    policy = shared_->GetPolicy();
+  }
   const ZoneRules* zone = nullptr;
   if (policy) {
     auto z = policy->ruleset.zones.find(flow.zone_id);
@@ -796,6 +922,7 @@ void Worker::Sweep(uint64_t now_ns) {
   const Limits& limits = shared_->GetLimits();
   std::vector<FlowId> done;
   std::vector<FlowId> due;
+  std::vector<FlowId> ready;
   for (auto& [id, flow] : flows_) {
     if (flow.decided) {
       if (now_ns - flow.decided_ns > limits.retain_ns) {
@@ -819,6 +946,13 @@ void Worker::Sweep(uint64_t now_ns) {
       due.push_back(id);
       continue;
     }
+    if (flow.waiting) {
+      // Whole, and never released: its bytes wait for its ruleset.
+      if (shared_->PolicyFor(flow.stamp, now_ns)) {
+        ready.push_back(id);
+      }
+      continue;
+    }
     if (flow.re.Contiguous() > flow.re.Frozen() &&
         now_ns - flow.progress_ns >= limits.stall_release_ns) {
       Release(flow, now_ns);
@@ -826,6 +960,19 @@ void Worker::Sweep(uint64_t now_ns) {
   }
   for (const auto& id : done) {
     Free(id);
+  }
+  for (const auto& id : ready) {
+    auto it = flows_.find(id);
+    if (it == flows_.end()) {
+      continue;
+    }
+    // Its ruleset came: decided as it would have been at once.
+    auto facts = ExtractFacts(it->second.re.Prefix());
+    Decide(it->second,
+           facts.status == Extraction::kNeedMore
+               ? FinalFacts(it->second.re.Prefix()).facts
+               : facts.facts,
+           now_ns);
   }
   for (const auto& id : due) {
     auto it = flows_.find(id);

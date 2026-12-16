@@ -108,6 +108,7 @@ class TestWhatItSays:
     assert self.doc["schema"] == "f-l7-ruleset/1"
     assert self.doc["abi"] == l7_abi.VERSION
     assert self.doc["policy_id"] == drop_abi.policy_id(prog.source_sha256)
+    assert self.doc["stamp"] == l7ruleset.stamp(prog)
 
   def test_the_zone(self):
     z = self.zone
@@ -217,6 +218,67 @@ class TestTheBundle:
                          source_text=text)
     assert not (tmp_path / "l7.json").exists()
     assert "l7" not in json.loads((tmp_path / "manifest.json").read_text())
+
+
+class TestTheStamp:
+  """The number every park writes into its copies, so f-l7 decides a
+  copy by the ruleset its program was compiled with."""
+
+  @staticmethod
+  def _prog(text):
+    return analyzer.analyze(parser.parse(text))
+
+  def test_it_is_24_bits_and_never_0(self):
+    s = l7ruleset.stamp(self._prog(GATEWAY))
+    assert 0 < s <= l7_abi.STAMP_MAX
+
+  def test_the_same_policy_gives_the_same_stamp(self):
+    assert (l7ruleset.stamp(self._prog(GATEWAY))
+            == l7ruleset.stamp(self._prog(GATEWAY)))
+
+  def test_another_policy_another_stamp(self):
+    other = GATEWAY.replace('".Bad.example"', '".Worse.example"')
+    assert (l7ruleset.stamp(self._prog(GATEWAY))
+            != l7ruleset.stamp(self._prog(other)))
+
+  def test_a_rule_moved_past_the_park_changes_it(self):
+    """The datapath's picks and f-l7's entries are numbered from the
+    rules: another order is another ruleset."""
+    other = GATEWAY.replace(
+      "redirect to wan if pkt.zone == lan\nredirect to wan\n",
+      "redirect to wan\n")
+    assert (l7ruleset.stamp(self._prog(GATEWAY))
+            != l7ruleset.stamp(self._prog(other)))
+
+  def test_without_the_source_text_the_same(self):
+    """The emitter has no text; the stamp it writes is l7.json's."""
+    prog = self._prog(GATEWAY)
+    assert (l7ruleset.ruleset(prog, GATEWAY)["stamp"]
+            == l7ruleset.ruleset(prog, None)["stamp"])
+
+  def test_none_without_l7_rules(self):
+    assert l7ruleset.stamp(self._prog("zone a = [a0]\n@xdp(a)\nallow\n")) == 0
+
+  def test_every_park_of_the_bundle_writes_l7_jsons(self, tmp_path):
+    """Each object's C defines the stamp `l7.json` carries."""
+    prog = self._prog(GATEWAY)
+    cli._emit_bundle_dir(prog, tmp_path, source=Path("p.fw"),
+                         source_text=GATEWAY)
+    want = json.loads((tmp_path / "l7.json").read_text())["stamp"]
+    sources = [p for p in tmp_path.glob("*.bpf.c")
+               if "fwl_l7_fill" in p.read_text()]
+    assert sources
+    for src in sources:
+      assert f"#define FWL_L7_STAMP 0x{want:06X}u" in src.read_text(), src
+
+  def test_the_emitted_c_stamps_the_event(self):
+    from fwl import emitter
+    prog = self._prog(GATEWAY)
+    files = emitter.emit_bundle(prog)
+    text = next(t for t in files.values() if "fwl_l7_fill" in t)
+    assert "s->ev.stamp[2] = (__u8)(FWL_L7_STAMP >> 16);" in text
+    assert (f"#define FWL_L7_STAMP 0x{l7ruleset.stamp(prog):06X}u"
+            in text)
 
 
 class TestTheReport:
