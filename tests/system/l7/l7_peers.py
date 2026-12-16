@@ -19,6 +19,10 @@
   l7_peers.py flood <dst> <port> <sni> --sources A,B --per N [hello's]
     `hello` N times from each source address at once, one thread a
     connection; prints a JSON list, one outcome a connection.
+  l7_peers.py stream <dst> <sni> --seconds S --threads N [tls's]
+    `tls` again and again on N threads for S seconds, each connection
+    a new one; prints JSON: how many ended how (`ok` is an answer that
+    names the SNI), and the first of every other end with its time.
   l7_peers.py synflood <dst> <port> <count> <first-source> <n-sources>
     <count> SYNs, as fast as Python sends them, from <n-sources>
     addresses counted from <first-source>, each from a random port with
@@ -352,10 +356,45 @@ def run_synflood(a):
 
 def run_tls(a):
   """The `tls` client: a whole handshake with a cut hello."""
+  print(json.dumps(tls_once(a)))
+
+
+def run_stream(a):
+  """The `stream` client: `tls` on `a.threads` threads until
+  `a.seconds` pass; the tally of how they ended."""
+  until = time.monotonic() + a.seconds
+  lock = threading.Lock()
+  ends = {}
+  firsts = []
+
+  def loop():
+    while time.monotonic() < until:
+      res = tls_once(a)
+      end = res["end"]
+      if end == "ok" and f"sni={a.sni}" not in res.get("answer", ""):
+        end = "other_answer"
+      with lock:
+        ends[end] = ends.get(end, 0) + 1
+        if end != "ok" and len(firsts) < 20:
+          firsts.append({"end": end, "at": round(time.time(), 3),
+                         "ms": res["ms"]})
+
+  threads = [threading.Thread(target=loop) for _ in range(a.threads)]
+  for t in threads:
+    t.start()
+  for t in threads:
+    t.join()
+  print(json.dumps({"sni": a.sni, "total": sum(ends.values()),
+                    "ends": ends, "firsts": firsts}))
+
+
+def tls_once(a):
+  """One `tls` connection; its outcome."""
   hello, obj, incoming, outgoing = client_hello(a.sni)
   hello = rerecord(hello, a.records)
   t0 = time.monotonic()
   res = {"sni": a.sni}
+  s = None
   try:
     s = connect(a.dst, 443, a.source)
     send_cut(s, hello, a.segments, a.gap)
@@ -398,8 +437,11 @@ def run_tls(a):
     res["end"] = type(e).__name__
   except ssl.SSLError as e:
     res["end"] = "ssl:" + str(e)
+  finally:
+    if s is not None:
+      s.close()
   res["ms"] = round((time.monotonic() - t0) * 1000, 2)
-  print(json.dumps(res))
+  return res
 
 
 def main():
@@ -410,17 +452,20 @@ def main():
   sv.add_argument("cert")
   sv.add_argument("key")
   sv.add_argument("log")
-  for name in ("hello", "tls", "flood"):
+  for name in ("hello", "tls", "flood", "stream"):
     p = sub.add_parser(name)
     p.add_argument("dst")
-    if name != "tls":
+    if name not in ("tls", "stream"):
       p.add_argument("port", type=int)
     p.add_argument("sni")
     p.add_argument("--segments", type=int, default=1)
     p.add_argument("--records", type=int, default=1)
     p.add_argument("--gap", type=float, default=2.0)
     p.add_argument("--source", default=None)
-    if name != "tls":
+    if name == "stream":
+      p.add_argument("--seconds", type=float, default=10.0)
+      p.add_argument("--threads", type=int, default=4)
+    if name not in ("tls", "stream"):
       p.add_argument("--extra", type=int, default=0)
       p.add_argument("--partial", type=int, default=0)
       p.add_argument("--hold", type=float, default=0.0)
@@ -442,6 +487,8 @@ def main():
     run_flood(a)
   elif a.cmd == "synflood":
     run_synflood(a)
+  elif a.cmd == "stream":
+    run_stream(a)
   else:
     run_tls(a)
 

@@ -54,6 +54,15 @@ Scenarios (`--only` picks):
             connection to the same name, which leaves the uplink
             forwarded and masqueraded, is not held there; f-l7 gone, the
             node's held connection is reset at once both ways.
+  reload    reloads while connections open (the gateway's `reload`):
+            fwd swaps between two bundles twenty times while the pod
+            opens TLS connections, a name the pods' datapath tail admits
+            (in one bundle; the other admits it by a rule f-l7 reads)
+            and a denied one, and the node opens its own to a name the
+            uplink's @tc_egress allows and one it denies. Every endpoint
+            moves onto each bundle's programs; no allowed connection
+            ends other than answered, none denied is answered; then the
+            same with f-l7 not taking a reload's ruleset ahead.
 
 Run as root; it puts itself in network, mount and pid namespaces of its
 own with a private /run, /sys and bpffs (nothing of the host's is
@@ -137,6 +146,13 @@ HOST_RULE = 1
 TAIL_DROP_RULE = 4
 # The uplink's @tc_egress rule by name, the node's own connections.
 NODE_SNI_RULE = 1
+
+# The bundle a reload swaps POLICY with (`reload`): the pods' entry 3
+# admits the pod by a rule f-l7 reads rather than by the datapath tail.
+PLAIN_POLICY = POLICY.replace(
+    "allow if pkt.endpoint in senders\n",
+    "allow if not pkt.dst_ip in [192.0.2.99/32]\n")
+assert PLAIN_POLICY != POLICY
 
 check = gw.check
 
@@ -709,6 +725,41 @@ def scenario_boxegress(b):
     check("f-l7 restarted and handed off", b.start_l7())
 
 
+def scenario_reload(b):
+  """Reloads while the pod and the node open connections."""
+  print("reload: reloads while the pod and the node open connections")
+  tail = b.compile(POLICY, "reload_tail_src")
+  plain = b.compile(PLAIN_POLICY, "reload_plain_src")
+  # Both families: the pod's allowed name over IPv4 (masquerade), its
+  # denied one and the node's own over IPv6.
+  streams = [("good", b.client, SERVER4, "www.good.example", 4),
+             ("bad", b.client, SERVER6, "x.bad.example", 1),
+             ("node_ok", None, SERVER6, "www.node-ok.example", 2),
+             ("node_bad", None, SERVER6, "x.node-bad.example", 1)]
+  allowed, denied = ("good", "node_ok"), ("bad", "node_bad")
+
+  def moved():
+    listed = b.control(27)
+    eps = listed.get("endpoints", listed)
+    return sorted(e.get("endpoint", e.get("ifname", "")) for e in
+                  (eps.values() if isinstance(eps, dict) else eps))
+  # A pod's rapid connections through the masquerade stall now and
+  # then (a few in a thousand time out at 5 s, with no reload at all,
+  # at 07890ce6 too): a stall is not a reset, which is what is counted.
+  stalls = 0.03
+  gw.reload_checks("offered ahead",
+                   *gw.reload_round(b, tail, plain, "rla", streams),
+                   ahead=True, allowed=allowed, denied=denied, stalls=stalls)
+  check("both endpoints still attached", len(moved()) >= 2, moved())
+  if not check("f-l7 back without offers ahead",
+               b.start_l7("--no-offers-ahead"), b.l7_text()[-2000:]):
+    return
+  gw.reload_checks("the handoff awaited",
+                   *gw.reload_round(b, tail, plain, "rlb", streams),
+                   ahead=False, allowed=allowed, denied=denied, stalls=stalls)
+  check("f-l7 back as it runs", b.start_l7(), b.l7_text()[-2000:])
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -721,6 +772,7 @@ SCENARIOS = {
     "tonode": scenario_tonode,
     "tail": scenario_tail,
     "boxegress": scenario_boxegress,
+    "reload": scenario_reload,
 }
 
 

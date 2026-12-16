@@ -35,6 +35,42 @@ def test_the_scripts_are_python():
   compile(kind_l7.SERVER, "server", "exec")
   compile(kind_l7.CLIENT, "client", "exec")
   compile(kind_l7.QUIC_CLIENT, "quic client", "exec")
+  compile(kind_l7.STREAM, "stream", "exec")
+
+def _tally(www, evil, fams=(4, 6)):
+  out = {}
+  for f in fams:
+    out[f"www.allowed.test IPv{f}"] = dict(www)
+    out[f"evil.allowed.test IPv{f}"] = dict(evil)
+  return out
+
+def test_l13s_window_passes_with_no_wrong_end():
+  t = _tally({"OK": 120, "TIMEOUT": 2}, {"RST": 121})
+  ok, detail = kind_l7.stream_verdict({"plain-0": t, "plain-1": t}, (4, 6))
+  assert ok, detail
+
+def test_l13s_window_fails_on_one_reset_of_the_allowed_name():
+  # The race: one allowed connection reset by the other bundle's rules.
+  good = _tally({"OK": 120}, {"RST": 121})
+  bad = _tally({"OK": 119, "RST": 1}, {"RST": 121})
+  assert not kind_l7.stream_verdict({"plain-0": good, "plain-1": bad},
+                                    (4, 6))[0]
+
+def test_l13s_window_fails_on_one_answer_to_the_denied_name():
+  t = _tally({"OK": 120}, {"RST": 120, "OK": 1})
+  assert not kind_l7.stream_verdict({"plain-0": t}, (4, 6))[0]
+
+def test_l13s_window_fails_on_a_stream_that_did_not_run_or_count():
+  t = _tally({"OK": 120}, {"RST": 121})
+  assert not kind_l7.stream_verdict({"plain-0": t, "plain-1": None},
+                                    (4, 6))[0]
+  assert not kind_l7.stream_verdict({}, (4, 6))[0]
+  # Too few connections to have met a reload.
+  assert not kind_l7.stream_verdict(
+    {"plain-0": _tally({"OK": 5}, {"RST": 5})}, (4, 6))[0]
+  # Mostly not answered: not a stream that says anything.
+  assert not kind_l7.stream_verdict(
+    {"plain-0": _tally({"OK": 50, "TIMEOUT": 50}, {"RST": 100})}, (4, 6))[0]
 
 def test_the_quic_initial_carries_its_name_and_the_policy_lists_udp():
   # What f-l7 reads of it, as fwl's own reader does; a fresh connection

@@ -170,6 +170,23 @@ Scenarios, each with its control (`--only` picks):
             listener filter into its metadata and its original-
             destination cluster; Squid's `proxy_protocol::>h`), IPv4 and
             IPv6, Envoy over TLS too. Each skipped without its root.
+  reload    reloads while connections open: fwd swaps between two
+            bundles twenty times (`load bundle`) while clients open TLS
+            connections on eight threads, an allowed name on six and a
+            denied one on two, each hello in two segments. The two
+            bundles drop the same names and forward an allowed one by
+            the same entry, but one decides it by a datapath tail and
+            the other by f-l7's reading: before f-l7 decided a copy by
+            the ruleset its program was compiled with, a copy of the new
+            program that came before the handoff met the old ruleset,
+            which read the missing pick as a deny and reset the
+            connection (kind_l7's L13). No allowed connection ends
+            other than answered, no denied one is answered, and f-l7
+            decided some by a ruleset not in force (the window was
+            met). Then the same with f-l7 not taking a reload's ruleset
+            ahead (`--no-offers-ahead`, as an f-l7 from before): the
+            new programs' copies wait for the handoff, and none is
+            reset either.
   quic      HTTP/3 through the same rules (LAYER7_REDESIGN.md § 4): an
             allowed name connects (aioquic's client, QUIC v1 and v2,
             IPv4 and IPv6, and curl --http3-only with its two-Initial
@@ -1046,12 +1063,12 @@ class Bench:
     except (OSError, ValueError):
       return {}
 
-  def control(self, cmd, payload=b""):
+  def control(self, cmd, payload=b"", timeout_ms=3000):
     """One request on fwd's control socket."""
     import zmq
     ctx = zmq.Context()
     s = ctx.socket(zmq.REQ)
-    s.setsockopt(zmq.RCVTIMEO, 3000)
+    s.setsockopt(zmq.RCVTIMEO, timeout_ms)
     s.setsockopt(zmq.LINGER, 0)
     s.connect(self.sock)
     s.send(bytes([cmd]) + payload)
@@ -4178,6 +4195,156 @@ def proxymasq_tail_checks(b, log):
         f"curl {rc} in {took:.3f}s, {len(seen) - n} reached the server")
 
 
+# Two bundles a reload swaps between (`reload`): the same rules by name,
+# and an allowed name forwarded by the same entry (2, the redirect),
+# but RELOAD_TAIL_POLICY's is a datapath tail (it reads a table only
+# rules write), which the park picks for f-l7, and RELOAD_PLAIN_POLICY's
+# is f-l7's to read. A copy of the plain bundle's program read by the
+# tail bundle's ruleset has no pick there: a deny.
+RELOAD_TAIL_POLICY = """\
+table trapped { kind = ipv4 max = 1024 ttl = 3600 }
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+remember pkt.dst_ip in trapped if pkt.proto == tcp and pkt.dst_port == 2323
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+redirect to wan if not pkt.dst_ip in trapped
+drop
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+RELOAD_PLAIN_POLICY = RELOAD_TAIL_POLICY.replace(
+    "redirect to wan if not pkt.dst_ip in trapped\n",
+    "redirect to wan if not pkt.dst_ip in [192.0.2.99/32]\n")
+assert RELOAD_PLAIN_POLICY != RELOAD_TAIL_POLICY
+# How many, and the least the streams run for; the environment may say
+# otherwise (0 reloads: the streams alone, a control).
+RELOADS = int(os.environ.get("F_L7_RELOADS", "20"))
+STREAM_S = float(os.environ.get("F_L7_STREAM_S", "0"))
+
+
+def reload_round(b, tail, plain, tag, streams):
+  """`RELOADS` reloads between the two bundles, the plain one first,
+  while `streams` open connections: each (key, namespace or None for
+  this one, destination, name, threads). Returns ({key: the stream's
+  tally}, the reloads' answers, f-l7's counters before and after)."""
+  root = os.path.join(b.work, "fdroot")
+  before = b.counters()
+  # Long enough for every reload, each a fraction of a second apart.
+  seconds = max(RELOADS * 0.8 + 2, STREAM_S)
+  procs = {}
+  for key, ns, dst, sni, n in streams:
+    argv = [sys.executable, PEERS, "stream", dst, sni, "--seconds",
+            str(seconds), "--threads", str(n), "--segments", "2", "--gap",
+            "2"]
+    procs[key] = (ns.popen(argv, stdout=subprocess.PIPE, text=True)
+                  if ns is not None else
+                  subprocess.Popen(argv, stdout=subprocess.PIPE, text=True))
+  time.sleep(1.0)
+  answers = []
+  for i in range(RELOADS):
+    src = (plain, tail)[i % 2]
+    name = f"{tag}{i}"
+    shutil.copytree(src, os.path.join(root, name))
+    t0 = time.monotonic()
+    try:
+      r = b.control(28, json.dumps({"version": name}).encode(),
+                    timeout_ms=30000)
+    except Exception as e:  # pylint: disable=broad-except
+      r = {"error": repr(e)}
+    answers.append((r.get("status") or r.get("error"),
+                    round(time.monotonic() - t0, 3)))
+    time.sleep(0.5)
+  outs = {}
+  for key, p in procs.items():
+    out, _ = p.communicate(timeout=seconds + 30)
+    try:
+      outs[key] = json.loads(out)
+    except ValueError:
+      outs[key] = {"total": 0, "ends": {}, "raw": out[-500:]}
+  return outs, answers, before, b.counters()
+
+
+def reload_checks(label, outs, answers, before, after, ahead,
+                  allowed=("good",), denied=("bad",), stalls=0.0):
+  """The checks of one `reload_round`: every stream in `allowed` all
+  answered, none in `denied` answered. `stalls`: the share of an
+  allowed stream's connections that may time out (a stall the bench
+  shows with no reload at all), never one reset."""
+  def grew(k):
+    return after.get(k, 0) - before.get(k, 0)
+  check(f"{label}: every reload loaded",
+        len(answers) == RELOADS and all(a == "loaded" for a, _ in answers),
+        answers)
+  for key in allowed:
+    out = outs[key]
+    ends = dict(out.get("ends", {}))
+    total = out.get("total", 0)
+    stalled = ends.pop("TimeoutError", 0) if stalls else 0
+    check(f"{label}: {out.get('sni')}: no allowed connection reset or lost "
+          f"across {RELOADS} reloads ({total} connections"
+          + (f", {stalled} stalled" if stalls else "") + ")",
+          total >= 50 and set(ends) == {"ok"}
+          and stalled <= stalls * total, out)
+  for key in denied:
+    out = outs[key]
+    ends = out.get("ends", {})
+    check(f"{label}: {out.get('sni')}: every denied connection refused, "
+          f"none answered ({out.get('total', 0)} connections)",
+          out.get("total", 0) >= 20 and not ends.get("ok")
+          and not ends.get("other_answer"), out)
+  keys = ("ruleset_not_in_force", "ruleset_waits", "ruleset_unknown",
+          "unknown_zone", "rulesets_offered", "ruleset_offer_errors")
+  grown = {k: grew(k) for k in keys}
+  others = {k: grew(k) for k in sorted(after)
+            if isinstance(after.get(k), int) and grew(k) and k not in keys}
+  print(f"       f-l7 across them: {grown}; besides: {others}")
+  if answers:
+    print(f"       reloads took "
+          f"{sorted(t for _, t in answers)[len(answers) // 2]} s (median)")
+  check(f"{label}: f-l7 decided connections by a ruleset not in force "
+        f"(the reloads' window was met), none refused for want of one",
+        grown["ruleset_not_in_force"] + grown["ruleset_waits"] > 0
+        and grown["ruleset_unknown"] == 0 and grown["unknown_zone"] == 0,
+        grown)
+  if ahead:
+    check(f"{label}: fwd offered each reload's ruleset ahead of its "
+          "programs, and f-l7 took it",
+          grown["rulesets_offered"] >= RELOADS
+          and grown["ruleset_offer_errors"] == 0, grown)
+  else:
+    check(f"{label}: none offered ahead: the new programs' copies "
+          "waited for the handoff",
+          grown["rulesets_offered"] == 0 and grown["ruleset_waits"] > 0,
+          grown)
+
+
+def scenario_reload(b):
+  """Reloads while connections open: none allowed is reset."""
+  print("reload: reloads while connections open, decided by their own "
+        "rulesets")
+  if not use_policy(b, RELOAD_TAIL_POLICY, "reload_tail"):
+    return
+  tail = b.compile(RELOAD_TAIL_POLICY, "reload_tail_src")
+  plain = b.compile(RELOAD_PLAIN_POLICY, "reload_plain_src")
+  streams = [("good", b.client, SERVER4, "www.good.example", 6),
+             ("bad", b.client, SERVER4, "x.bad.example", 2)]
+  reload_checks("offered ahead",
+                *reload_round(b, tail, plain, "rla", streams), ahead=True)
+  # An f-l7 that does not take a ruleset ahead: the hold alone.
+  if not check("f-l7 back without offers ahead",
+               b.start_l7("--no-offers-ahead"), b.l7_text()[-2000:]):
+    return
+  reload_checks("the handoff awaited",
+                *reload_round(b, tail, plain, "rlb", streams), ahead=False)
+  check("f-l7 back as it runs", b.start_l7(), b.l7_text()[-2000:])
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -4210,6 +4377,7 @@ SCENARIOS = {
     "proxy": scenario_proxy,
     "proxymasq": scenario_proxymasq,
     "proxies": scenario_proxies,
+    "reload": scenario_reload,
 }
 EXTRA = {"debug": scenario_debug}
 

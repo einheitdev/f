@@ -80,7 +80,13 @@ their FQDNPolicy admits:
       plain pod on each node, both families, www.allowed.test reaches the
       web server and evil.allowed.test is reset within a second, by SNI
       and by Host; a tls pod, which it does not select, reaches it with
-      either name;
+      either name; and while the two are deleted, and every node's
+      fd loads the bundles that follow, a plain pod on each node opens
+      connection after connection to both names, both families: not one
+      to www.allowed.test, which both policies allow, is reset, and not
+      one to evil.allowed.test, which both drop, is answered (a reload
+      swaps the programs before f-l7 has their ruleset; f-l7 decides a
+      connection by the ruleset its program was compiled with);
   L14. its drops by name, and `no-www`'s of L12, reach `f-agent drops`
       and `kubectl f drops`' line naming the FirewallPolicy, its rule and
       the name;
@@ -241,6 +247,62 @@ except socket.timeout:
   word = "TIMEOUT"
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
+
+# CLIENT again and again for argv[2] seconds, to each name of argv[3]
+# (comma-separated) in each family of argv[4], one at a time: prints
+# JSON {"<sni> IPv<f>": {<word>: count}}. What L13 runs while policies
+# are deleted, to meet the reloads that follow.
+STREAM = r"""
+import hashlib, json, socket, ssl, sys, time
+host, seconds = sys.argv[1], float(sys.argv[2])
+names, fams = sys.argv[3].split(","), sys.argv[4].split(",")
+def hello_of(sni):
+  ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+  ctx.check_hostname = False
+  ctx.verify_mode = ssl.CERT_NONE
+  inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+  o = ctx.wrap_bio(inb, outb, server_hostname=sni)
+  try:
+    o.do_handshake()
+  except ssl.SSLWantReadError:
+    pass
+  return outb.read()
+def one(af, sni):
+  hello = hello_of(sni)
+  try:
+    addr = socket.getaddrinfo(host, 443, af, socket.SOCK_STREAM)[0][4]
+    s = socket.socket(af)
+    s.settimeout(3)
+    s.connect(addr)
+  except OSError:
+    return "NOCONN"
+  try:
+    s.sendall(hello)
+    got = s.recv(200).decode().strip()
+    return ("OK" if got == hashlib.sha256(hello).hexdigest()
+            else "BAD" if got else "EOF")
+  except ConnectionResetError:
+    return "RST"
+  except socket.timeout:
+    return "TIMEOUT"
+  except OSError as e:
+    return type(e).__name__
+  finally:
+    s.close()
+tally = {}
+until = time.monotonic() + seconds
+while time.monotonic() < until:
+  for sni in names:
+    for fam in fams:
+      af = socket.AF_INET6 if fam == "6" else socket.AF_INET
+      t = tally.setdefault(sni + " IPv" + fam, {})
+      w = one(af, sni)
+      t[w] = t.get(w, 0) + 1
+  time.sleep(0.02)
+print(json.dumps(tally))
+"""
+# How long L13's streams run: past the deletes and the reloads after.
+STREAM_S = 40
 
 # A QUIC client's first datagram: argv host, family, the Initial in hex
 # (built on the host, `initial`). Prints OK (the server's hash is the
@@ -753,6 +815,25 @@ def scenario(run, results, docker, web, nodes, has6):
     + results["L10. f-l7 killed comes back and decides"][1])
 
 
+def stream_verdict(tallies, fams):
+  """(ok, detail) of L13's streams: {pod: STREAM's tally or None}. Every
+  pod streamed; none of www.allowed.test's connections was reset (or
+  answered with other bytes), most were answered; none of
+  evil.allowed.test's was answered."""
+  ok = bool(tallies)
+  for pod, t in tallies.items():
+    if not t:
+      ok = False
+      continue
+    for f in fams:
+      www = t.get(f"www.allowed.test IPv{f}", {})
+      evil = t.get(f"evil.allowed.test IPv{f}", {})
+      total = sum(www.values())
+      ok &= (total >= 20 and not www.get("RST") and not www.get("BAD")
+             and not www.get("EOF") and www.get("OK", 0) >= 0.9 * total)
+      ok &= sum(evil.values()) >= 20 and not evil.get("OK")
+  return ok, json.dumps(tallies, sort_keys=True)
+
 def agent_status(run):
   """{node: the agent's /status document}."""
   out = {}
@@ -824,12 +905,34 @@ def firewall_scenario(run, results, nodes, has6):
     f"states {states}; FirewallPolicyPartlyEnforced from {partly}; "
     + detail)
 
+  # The window, met on purpose: a plain pod on each node opens
+  # connections to both names while the two are deleted and the bundles
+  # that follow are loaded.
+  streams = {}
+  for i in range(len(nodes)):
+    pod = f"plain-{i}"
+    streams[pod] = subprocess.Popen(
+      [run.kubectl, "exec", "-n", "demo", pod, "--", "python3", "-c",
+       STREAM, "www.allowed.test", str(STREAM_S),
+       "www.allowed.test,evil.allowed.test",
+       ",".join(str(f) for f in fams)],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+      env=run.env())
+  time.sleep(3)
   run.k("delete", "firewallpolicy", "no-www")
   run.k("delete", "fqdnpolicy", "-n", "demo", "tls-out")
   base.wait("no-evil in force on every node", lambda: all(
     firewall_state(d, "no-evil") == "enforced"
     for d in agent_status(run).values()), timeout=300, every=3)
   time.sleep(3)
+  tallies = {}
+  for pod, p in streams.items():
+    try:
+      out, _ = p.communicate(timeout=STREAM_S + 60)
+      tallies[pod] = json.loads(out)
+    except (subprocess.TimeoutExpired, ValueError):
+      p.kill()
+      tallies[pod] = None
   cases = []
   for i in range(len(nodes)):
     pod = f"plain-{i}"
@@ -853,6 +956,12 @@ def firewall_scenario(run, results, nodes, has6):
     ]
   judge(results, "L13. in force: the selected pods' evil name reset by SNI "
         "and Host, both nodes and families; others untouched", cases)
+  name = ("L13. in force: the selected pods' evil name reset by SNI "
+          "and Host, both nodes and families; others untouched")
+  ok, detail = results[name]
+  window_ok, window = stream_verdict(tallies, fams)
+  results[name] = (ok and window_ok,
+                   f"during the deletes {window}; after: {detail}")
   cases = []
   for i in range(len(nodes)):
     pod = f"plain-{i}"
