@@ -104,12 +104,15 @@ class TestOneLayout:
     # admission, a NAT, the egress tracker. A FIN bit here is the bug.
     # Beside `tracked` an entry starts with what fd's GC chooses its
     # timeout by, where the writer knows it: `opening` or `unreplied`
-    # from an admission, `opening` from the XDP NAT's anchor.
+    # from an admission, `opening` from the XDP NAT's anchor and from the
+    # masquerade's (`fwl_masq_anchor`, both families), which, as the XDP
+    # NAT's, then takes the packet's own marks.
     src = Path(emitter.__file__).read_text()
     made = re.findall(r"\.packets = 1,\s+\.state = ([^,\n]+),", src)
     assert made, "no writer found"
     assert set(made) == {"1", "{state}",
-                         "fwl_ct_anchor_new(proto"}
+                         "fwl_ct_anchor_new(proto",
+                         "fwl_masq_marks((fl & 0x02) ? 0x81 : 0x01"}
     kinds = ("(ct_k_proto == IPPROTO_TCP ? 0x80 : "
              "ct_k_proto == IPPROTO_UDP ? 0x40 : 0)")
     assert emitter._emit_ct_create().count(
