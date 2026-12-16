@@ -124,6 +124,10 @@ A proxy that reads no header is declared `mode = transparent`: f connects to it 
 ```fwl
 upstream squid { address = 10.0.2.5 port = 3129 mode = transparent }
 
+zone lan = [lan0]
+zone dmz = [dmz0]
+zone wan = [wan0]
+
 @xdp(lan)
 proxy to squid if pkt.dst_port == 80 and pkt.src_ip in [192.168.1.0/24]
 redirect to wan
