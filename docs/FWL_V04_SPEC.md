@@ -604,7 +604,7 @@ The four states:
   | `0x40` | `unreplied` | a rule's admission makes a UDP entry; cleared by the first hit on its reverse key |
   | `0x80` | `opening` | a TCP SYN makes the entry (an admission, or the XDP NAT's anchor); cleared by the first segment without SYN that hits its own key |
 
-  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block), with `0x80` beside it when a TCP SYN made it and `0x40` when a rule admitted a UDP packet. The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. The XDP NAT (`masquerade`, `snat`, `dnat`) marks its own anchor, which is keyed on the translated tuple and so is hit by no rule's probe on the way out: `opening` from a SYN until the opener's next segment, the opener's FIN, a RST. An entry the tc NAT or the egress tracker makes carries `tracked` alone.
+  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block), with `0x80` beside it when a TCP SYN made it and `0x40` when a rule admitted a UDP packet. The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. The XDP NAT (`masquerade`, `snat`, `dnat`) marks its own anchor, which is keyed on the translated tuple and so is hit by no rule's probe on the way out: `opening` from a SYN until the opener's next segment, the opener's FIN, a RST; and as it translates a reply back (`fwl_nat_mark_reply`), the other side's FIN and a RST, so a finished connection reads closed whether or not a rule reads conntrack. A SYN without ACK on an anchor that reads closed (the client used its port again before the collector took the old connection's anchor) starts it again, `opening`. An entry the tc NAT or the egress tracker makes carries `tracked` alone.
 
   **Idle timeouts.** `fd`'s GC gives each entry the idle timeout of its kind (`ConnKindOf` in `include/f/conntrack_mgr.h`; the keys of `conntrack:` in `fd.yaml` and the fields of `set conntrack`):
 
@@ -1656,15 +1656,8 @@ outside that range is a compile error.
 ### Semantics
 
 - **Source NAT (`snat`/`masquerade`).** When the action fires, the emitter rewrites the source address (to the literal, or, for `masquerade`, to the address the daemon wrote into this zone's own `fwl_nat_cfg_<zone>` map: the first IPv4 address on the zone THIS zone redirects to, resolved per masquerading zone because two masquerading zones need not name the same uplink), fixes the IPv4 header checksum and the TCP/UDP checksum, and installs a **reply mapping** in the shared `fwl_nat` map so the return packet is de-NAT'd.
-- **Port allocation.** Source NAT **prefers to preserve** the source
-  port: when the mapping key that port names is free, the translated
-  port equals the original. When a **different flow already holds that
-  key** (two guests picking the same ephemeral port toward the same
-  destination), the mapping is moved to a port in the NAT-owned range
-  `49152`–`65535`, chosen by a hash of the flow with a bounded probe
-  (8 attempts), and the source port is rewritten to match. The claim is
-  a `BPF_NOEXIST` insert, so a collision is always *detected*: a
-  mapping is never overwritten.
+- **Port allocation.** Source NAT **prefers to preserve** the source port: when the mapping key that port names is free, the translated port equals the original. When a **different flow already holds that key** (two guests picking the same ephemeral port toward the same destination), the mapping is moved to a port in the NAT-owned range `49152`–`65535`, and the source port is rewritten to match. Up to 64 ports are probed (`fwl_nat_walk`, a global function the verifier walks once), starting at the low 14 bits of a hash of the flow (`fwl_nat_hash`: the client's address and port, the destination's address and port) and stepping by a stride of the flow's own, odd and so a full cycle of the range, from its high 16 bits. The claim is a `BPF_NOEXIST` insert, so a collision is always *detected*: a mapping is never overwritten.
+- **A moved flow keeps its port.** Every packet whose own port is not its flow's (free, or another flow's) looks for the flow's own mapping on every one of the 64 ports before it claims one, its own port if that is free, else the first free one of the walk. So a flow moved because another client held its port stays where it was moved once that client's mapping is freed. Before, each packet took the first free port, and such a flow went back to its own port in the middle of its connection, where the server, which knew no connection on it, reset it. One exception: a TCP SYN without ACK whose own port is free takes it with no walk. It is a new connection, and the walk would cost every new connection 64 lookups (its first packet 0.5 to 1.7 µs, `BPF_PROG_TEST_RUN`); a moved flow's SYN sent again after its own port was freed then opens on its own port, as the new connection its server sees. A new UDP flow, which has no SYN, is walked (its first packet about 2.0 µs where it was 0.6). Before 0.18 the probe was 8 tries, every flow by one stride: each flow walked a stretch of one cycle that every flow shared, held ports gathered in runs, and a flow was refused, a few in a hundred, once about half the range was held toward one destination; with 64 tries by a stride of the flow's own none is refused below about 90%. Corpus `24_nat_conntrack` (`moved_flow_*`, `alloc_exhausted_*`, `a_new_connections_syn_*`), `fwl/tests/unit/test_nat_walk.py`, and the gateway suite's `natmove` scenario (`tests/system/test_l7_gateway.py`).
 - **Refusal is terminal.** If no mapping can be claimed (every probe
   taken, no port to move (a frame with no L4 ports), or `fwl_nat` at
   its `max_entries` cap), the packet is **dropped**, the frame is left
@@ -1693,7 +1686,7 @@ outside that range is a compile error.
   conntrack, one lookup per mapping, whether the flow is still there.
   `fd` sweeps `fwl_nat` immediately after each conntrack sweep and frees
   every mapping whose entry is gone **and** which has itself carried no
-  traffic for a grace window (default 30 s). The second condition exists
+  traffic for a grace window (default 30 s). A finished TCP connection's anchor reads closed (§ Conntrack, "The state byte": the opener's FIN or a RST marked where the packet is translated, the other side's FIN or a RST as its reply is translated back), and goes after `tcp_closed` (10 s idle), so its mapping and port are free 30 to 60 s after it ends. Until 0.18 the reply's marks were made only by a rule's conntrack probe, so behind a block that reads no conntrack a finished connection's anchor read half closed, and its mapping and port were held for `tcp_closing` (5 minutes). The second condition exists
   because the anchor can be missing without the flow being over (a
   conntrack table at its own cap refuses the insert silently) and a
   mapping that is carrying traffic is never freed whatever conntrack
