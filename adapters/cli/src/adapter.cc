@@ -7806,12 +7806,22 @@ class FwAdapter final : public cli::ProductAdapter {
              "client's address, the destination it asked for, the "
              "name): HAProxy, Envoy and Squid read it. Then `set rule "
              "<zone> proxy to squid 80` hands it connections.\n\n"
+             "`mode transparent` is for a proxy that reads no PROXY "
+             "header: the connection to it comes from the client's own "
+             "address and port. The proxy's route to your clients must "
+             "go through this box: it runs on the box itself, or on a "
+             "segment of its own whose default route is the box, never "
+             "on the clients' segment. A rule handing it connections "
+             "selects the proxy's address family (`... and pkt.src_ip "
+             "in [192.168.1.0/24]`). A change that names no mode keeps "
+             "the one declared.\n\n"
              "A policy change: it joins the candidate in `configure`, "
              "and outside it is applied with a confirm window.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "name", .help = "Upstream name", .required = true},
-        {.name = "where", .help = "address <ip> port <port>",
+        {.name = "where",
+         .help = "address <ip> port <port> [mode proxy_v2|transparent]",
          .required = false},
     };
     c.variadic = true;

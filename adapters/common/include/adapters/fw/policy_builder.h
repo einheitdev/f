@@ -285,13 +285,17 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
                    const std::string& what)
     -> std::expected<BuilderEdit, std::string>;
 
-/// `set upstream <name> address <a> port <p>` (LAYER7_REDESIGN.md §
-/// 12): the policy's `upstream <name> { address = <a> port = <p> }`,
+/// `set upstream <name> address <a> port <p> [mode <m>]`
+/// (LAYER7_REDESIGN.md § 12): the policy's `upstream <name> { address =
+/// <a> port = <p> }`, with `mode = transparent` where `mode` says so,
 /// declared before the first zone or block, or rewritten where it is
-/// (an upstream over several lines becomes one line). Refused for a
-/// name, an address (IPv4 or IPv6) or a port FWL does not take.
+/// (an upstream over several lines becomes one line). An empty `mode`
+/// keeps the one declared (`proxy_v2` for a new one, which is written
+/// without the attribute). Refused for a name, an address (IPv4 or
+/// IPv6), a port or a mode FWL does not take.
 auto SetUpstream(std::string_view document, const std::string& name,
-                 const std::string& address, int port)
+                 const std::string& address, int port,
+                 const std::string& mode = "")
     -> std::expected<BuilderEdit, std::string>;
 
 /// `no upstream <name>`: its declaration taken out; refused while a
@@ -304,14 +308,15 @@ auto RemoveUpstream(std::string_view document, const std::string& name)
 /// used, in_use, editable, form}]`. `port` is 0 and `address` empty
 /// when the declaration does not say them in a form `SetUpstream`
 /// writes; `editable` is false then, and for a mode other than
-/// `proxy_v2`, which a change through `SetUpstream` would drop. `uses`
+/// `proxy_v2` and `transparent`, which a change through `SetUpstream`
+/// would drop. `uses`
 /// are the lines of the `proxy to <name>` rules that hand it
 /// connections, `used` them in words (`line 7, 9`), and `form` the
 /// sheet's values as JSON text.
 auto UpstreamsView(std::string_view document) -> nlohmann::json;
 
 /// The console's proxy sheet: `{"op": "upstream_set", "name",
-/// "address", "port", "was"}` declares or changes one (`was` names the
+/// "address", "port", "mode", "was"}` declares or changes one (`was` names the
 /// one a change is to, and a proxy keeps its name), `{"op":
 /// "upstream_remove", "name"}` deletes one. A new name the policy
 /// declares already is refused, as are what `SetUpstream` and

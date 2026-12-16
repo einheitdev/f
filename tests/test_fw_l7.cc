@@ -287,6 +287,30 @@ TEST(L7Builder, AnUpstreamIsDeclaredChangedAndDeleted) {
   EXPECT_FALSE(fw::SetUpstream(doc, "squid", "proxy.example", 3128));
   EXPECT_FALSE(fw::SetUpstream(doc, "squid", "10.0.2.5", 0));
   EXPECT_FALSE(fw::SetUpstream(doc, "9lives", "10.0.2.5", 3128));
+  // `mode transparent` is written; a change naming no mode keeps it,
+  // `mode proxy_v2` takes it out again.
+  auto tp = fw::SetUpstream(doc, "squid", "10.0.2.5", 3129, "transparent");
+  ASSERT_TRUE(tp.has_value()) << tp.error();
+  EXPECT_TRUE(Has(tp->document, "upstream squid { address = 10.0.2.5 port "
+                                "= 3129 mode = transparent }\n"));
+  EXPECT_EQ(tp->summary, "declare upstream squid: 10.0.2.5 port 3129 "
+                         "transparent");
+  const std::string tp_multi =
+      "upstream squid {\n  address = 10.0.2.5\n  port = 3129\n"
+      "  mode = transparent  # no header\n}\n" + doc;
+  auto keep = fw::SetUpstream(tp_multi, "squid", "10.0.2.6", 3129);
+  ASSERT_TRUE(keep.has_value()) << keep.error();
+  EXPECT_EQ(keep->document, "upstream squid { address = 10.0.2.6 port = "
+                            "3129 mode = transparent }\n" + doc);
+  auto back = fw::SetUpstream(keep->document, "squid", "10.0.2.6", 3129,
+                              "proxy_v2");
+  ASSERT_TRUE(back.has_value()) << back.error();
+  EXPECT_EQ(back->document,
+            "upstream squid { address = 10.0.2.6 port = 3129 }\n" + doc);
+  const auto bad_mode =
+      fw::SetUpstream(doc, "squid", "10.0.2.5", 3128, "splice");
+  ASSERT_FALSE(bad_mode.has_value());
+  EXPECT_TRUE(Has(bad_mode.error(), "proxy_v2")) << bad_mode.error();
   // Deleted, unless a rule hands it connections.
   auto gone = fw::RemoveUpstream(add->document, "squid");
   ASSERT_TRUE(gone.has_value()) << gone.error();
@@ -305,34 +329,40 @@ TEST(L7Builder, TheConsoleListsTheProxiesWithWhatUsesThem) {
   const std::string doc =
       "upstream squid { address = 10.0.2.5 port = 3128 }\n"
       "upstream envoy {\n  address = 2001:db8::7  # v6\n  port = 10000\n}\n"
-      "upstream local { address = 127.0.0.1 port = 3129 "
+      "upstream local { address = 10.0.2.1 port = 3129 "
       "mode = transparent }\n"
+      "upstream odd { address = 10.0.2.9 port = 1 mode = splice }\n"
       "zone lan = [lan0]\n@xdp(lan)\n"
       "# proxy to envoy in a comment is not a use\n"
       "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n"
       "proxy to squid if pkt.proto == tcp and pkt.dst_port == 8080\n"
       "redirect to wan\n";
   const auto view = fw::UpstreamsView(doc);
-  ASSERT_EQ(view.size(), 3u) << view.dump();
+  ASSERT_EQ(view.size(), 4u) << view.dump();
   EXPECT_EQ(view[0]["name"], "squid");
   EXPECT_EQ(view[0]["address"], "10.0.2.5");
   EXPECT_EQ(view[0]["port"], 3128);
   EXPECT_EQ(view[0]["line"], 1);
-  EXPECT_EQ(view[0]["uses"], json({10, 11}));
-  EXPECT_EQ(view[0]["used"], "line 10, 11");
+  EXPECT_EQ(view[0]["uses"], json({11, 12}));
+  EXPECT_EQ(view[0]["used"], "line 11, 12");
   EXPECT_TRUE(view[0]["in_use"].get<bool>());
   EXPECT_TRUE(view[0]["editable"].get<bool>());
   EXPECT_EQ(json::parse(view[0]["form"].get<std::string>()),
             json({{"name", "squid"}, {"address", "10.0.2.5"},
-                  {"port", 3128}}));
+                  {"port", 3128}, {"mode", "proxy_v2"}}));
   // Over several lines, a comment beside it: read whole.
   EXPECT_EQ(view[1]["address"], "2001:db8::7");
   EXPECT_EQ(view[1]["port"], 10000);
   EXPECT_FALSE(view[1]["in_use"].get<bool>());
   EXPECT_EQ(view[1]["used"], "no rule");
-  // A mode the form would drop is the editor's.
+  // Transparent is the form's too, its mode in the form.
   EXPECT_EQ(view[2]["mode"], "transparent");
-  EXPECT_FALSE(view[2]["editable"].get<bool>());
+  EXPECT_TRUE(view[2]["editable"].get<bool>());
+  EXPECT_EQ(json::parse(view[2]["form"].get<std::string>())["mode"],
+            "transparent");
+  // A mode the form would drop is the editor's.
+  EXPECT_EQ(view[3]["mode"], "splice");
+  EXPECT_FALSE(view[3]["editable"].get<bool>());
   EXPECT_EQ(fw::BuilderView(doc)["upstream_decls"], view);
 }
 
@@ -374,6 +404,14 @@ TEST(L7Builder, TheProxySheetDeclaresChangesAndDeletes) {
   EXPECT_FALSE(fw::UpstreamFromForm(
       doc, {{"op", "upstream_set"}, {"name", "squid"},
             {"address", "proxy.example"}, {"port", 3128}}));
+  // The sheet's mode.
+  auto tp = fw::UpstreamFromForm(
+      change->document, {{"op", "upstream_set"}, {"name", "squid"},
+                         {"was", "squid"}, {"address", "10.0.2.6"},
+                         {"port", 3129}, {"mode", "transparent"}});
+  ASSERT_TRUE(tp.has_value()) << tp.error();
+  EXPECT_TRUE(Has(tp->document, "upstream squid { address = 10.0.2.6 port "
+                                "= 3129 mode = transparent }"));
   auto gone = fw::UpstreamFromForm(
       change->document, {{"op", "upstream_remove"}, {"name", "squid"}});
   ASSERT_TRUE(gone.has_value()) << gone.error();

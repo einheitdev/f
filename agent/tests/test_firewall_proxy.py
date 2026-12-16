@@ -160,6 +160,12 @@ class TestCheck:
                                                "port": 3128}}))
     assert e.upstreams[0].address == "2001:db8::5"
 
+  def test_mode_proxy_v2_is_said_or_left_out(self):
+    e = tf.checked(egress(upstreams={"squid": {"address": "10.0.0.1",
+                                               "port": 3128,
+                                               "mode": "proxy_v2"}}))
+    assert e.upstreams[0].port == 3128
+
   @pytest.mark.parametrize("upstreams, why", [
     ({}, "spec.upstreams names no squid"),
     ({"squid": {"port": 3128}}, "give an address or a service"),
@@ -169,6 +175,12 @@ class TestCheck:
     ({"squid": {"address": "10.0.0.1", "port": 0}}, "port is a number"),
     ({"squid": {"address": "10.0.0.1", "port": 3128, "weight": 1}},
      "unknown field weight"),
+    # A cluster routes the proxy's replies to a pod's address to the pod.
+    ({"squid": {"address": "10.0.0.1", "port": 3128,
+                "mode": "transparent"}},
+     "mode transparent is not built in a cluster"),
+    ({"squid": {"address": "10.0.0.1", "port": 3128, "mode": "splice"}},
+     "mode is proxy_v2"),
     ({"squid": {"service": {"name": "squid"}, "port": 3128}},
      "service is {namespace, name}"),
     ({"squid": dict(SERVICE), "other": dict(SERVICE)},

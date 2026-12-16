@@ -291,13 +291,20 @@ auto VerdictL7Lines(const json& l7) -> json {
   // decides on the bytes it reads there.
   const bool terminated = l7.value("terminated", false);
   if (d.is_object() && d.value("verdict", std::string()) == "proxy") {
+    const bool transparent =
+        d.value("mode", std::string()) == "transparent";
     say(std::format(
         "This connection is terminated at the box for `proxy to`: f-l7 "
         "reads its first bytes and hands it to the proxy {} by `{}` "
-        "(line {}), a PROXY v2 header first with the client's address, "
-        "the destination it asked for and the name.",
+        "(line {}), {}",
         d.value("upstream", std::string()),
-        d.value("statement", std::string()), d.value("line", 0)));
+        d.value("statement", std::string()), d.value("line", 0),
+        transparent
+            ? "from the client's own address and port (mode = "
+              "transparent), so the proxy sees the client and nothing "
+              "else: no header."
+            : "a PROXY v2 header first with the client's address, the "
+              "destination it asked for and the name."));
   } else if (d.is_object()) {
     const bool deny = d.value("verdict", std::string()) == "deny";
     say(std::format(

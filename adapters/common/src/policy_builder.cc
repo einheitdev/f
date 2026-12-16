@@ -1414,9 +1414,36 @@ auto FindUpstream(const std::vector<std::string>& lines,
 
 }  // namespace
 
+namespace {
+
+/// The `mode` an upstream's declaration (lines `at`) says, or empty.
+auto DeclaredMode(const std::vector<std::string>& lines,
+                  std::pair<size_t, size_t> at) -> std::string {
+  std::string body;
+  for (size_t k = at.first; k < at.second; ++k) {
+    auto l = lines[k];
+    if (const auto hash = l.find('#'); hash != std::string::npos) {
+      l.resize(hash);
+    }
+    body += " " + l;
+  }
+  static const std::regex kMode("\\bmode\\s*=\\s*([A-Za-z0-9_]+)");
+  std::smatch m;
+  return std::regex_search(body, m, kMode) ? m[1].str() : std::string();
+}
+
+}  // namespace
+
 auto SetUpstream(std::string_view document, const std::string& name,
-                 const std::string& address, int port)
+                 const std::string& address, int port,
+                 const std::string& mode)
     -> std::expected<BuilderEdit, std::string> {
+  if (!mode.empty() && mode != "proxy_v2" && mode != "transparent") {
+    return std::unexpected(std::format(
+        "mode '{}': proxy_v2 (a PROXY protocol v2 header from the box's "
+        "address) or transparent (from the client's own address)",
+        mode));
+  }
   if (!IsName(name)) {
     return std::unexpected(std::format(
         "'{}' is not an upstream's name: letters, digits and _", name));
@@ -1432,10 +1459,17 @@ auto SetUpstream(std::string_view document, const std::string& name,
   if (port < 1 || port > 65535) {
     return std::unexpected(std::format("port {} is outside 1-65535", port));
   }
-  const auto decl = std::format("upstream {} {{ address = {} port = {} }}",
-                                name, address, port);
   auto lines = SplitLines(document);
-  if (const auto at = FindUpstream(lines, name)) {
+  const auto at = FindUpstream(lines, name);
+  // A change that names no mode keeps the one declared.
+  auto want = mode;
+  if (want.empty() && at) want = DeclaredMode(lines, *at);
+  const auto decl = std::format(
+      "upstream {} {{ address = {} port = {}{} }}", name, address, port,
+      want == "transparent" ? " mode = transparent" : "");
+  const auto says = std::format("{} port {}{}", address, port,
+                                want == "transparent" ? " transparent" : "");
+  if (at) {
     std::vector<std::string> next(lines.begin(),
                                   lines.begin() +
                                       static_cast<std::ptrdiff_t>(at->first));
@@ -1447,26 +1481,24 @@ auto SetUpstream(std::string_view document, const std::string& name,
     return BuilderEdit{
         out, out == document
                  ? std::string()
-                 : std::format("change upstream {}: {} port {}", name,
-                               address, port)};
+                 : std::format("change upstream {}: {}", name, says)};
   }
   // Before the first zone, endpoints or block, with an empty line after.
-  size_t at = lines.size();
+  size_t first = lines.size();
   for (size_t i = 0; i < lines.size(); ++i) {
     const auto t = Trim(lines[i]);
     if (t.starts_with("zone ") || t.starts_with("endpoints ") ||
         t.starts_with("@")) {
-      at = i;
+      first = i;
       // Its comment stays with it.
-      while (at > 0 && Trim(lines[at - 1]).starts_with("#")) --at;
+      while (first > 0 && Trim(lines[first - 1]).starts_with("#")) --first;
       break;
     }
   }
-  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at),
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first),
                {decl, std::string()});
-  return BuilderEdit{Join(lines), std::format("declare upstream {}: {} "
-                                              "port {}",
-                                              name, address, port)};
+  return BuilderEdit{Join(lines),
+                     std::format("declare upstream {}: {}", name, says)};
 }
 
 auto UpstreamsView(std::string_view document) -> json {
@@ -1525,10 +1557,12 @@ auto UpstreamsView(std::string_view document) -> json {
                    {"used", in_use ? used : std::string("no rule")},
                    {"in_use", in_use},
                    {"editable", !address.empty() && port > 0 &&
-                                    mode == "proxy_v2"},
+                                    (mode == "proxy_v2" ||
+                                     mode == "transparent")},
                    {"form", json{{"name", name},
                                  {"address", address},
-                                 {"port", port}}
+                                 {"port", port},
+                                 {"mode", mode}}
                                 .dump()}});
   }
   return out;
@@ -1576,7 +1610,7 @@ auto UpstreamFromForm(std::string_view document, const json& form)
     return std::unexpected(std::format(
         "port: '{}' is not a port number, 1 to 65535", port_text));
   }
-  return SetUpstream(document, name, text("address"), port);
+  return SetUpstream(document, name, text("address"), port, text("mode"));
 }
 
 auto RemoveUpstream(std::string_view document, const std::string& name)

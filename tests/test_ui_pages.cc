@@ -1304,8 +1304,10 @@ TEST(RulesPage, ProxiesAreDeclaredChangedAndDeletedThere) {
   auto data = RulesPage(true, true);
   const auto doc = std::string(
       "upstream squid { address = 10.0.2.5 port = 3128 }\n"
-      "upstream local { address = 127.0.0.1 port = 3129 "
-      "mode = transparent }\n") + kCandidate +
+      "upstream local { address = 10.0.2.1 port = 3129 "
+      "mode = transparent }\n"
+      "upstream odd { address = 10.0.2.9 port = 1 mode = splice }\n") +
+      kCandidate +
       "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n";
   const auto view = BuilderView(doc);
   data["upstreams"] = view["upstreams"];
@@ -1320,8 +1322,14 @@ TEST(RulesPage, ProxiesAreDeclaredChangedAndDeletedThere) {
         "aria-label=\"Change proxy squid\"",
         // Handed connections: it cannot go until its rules do.
         "aria-label=\"Delete proxy squid\" disabled",
-        // A transparent one is the editor's.
-        "aria-label=\"Open proxy local in the editor\"",
+        // A transparent one is the form's too, said in its row, and the
+        // sheet asks how f connects.
+        "aria-label=\"Change proxy local\"",
+        ">from the client's address<", ">PROXY v2 header<",
+        "<select name=\"mode\"><option value=\"proxy_v2\">",
+        "<option value=\"transparent\">",
+        // A mode the form does not write is the editor's.
+        "aria-label=\"Open proxy odd in the editor\"",
         "&quot;op&quot;: &quot;upstream_remove&quot;, &quot;zone&quot;: "
         "&quot;wan&quot;, &quot;name&quot;: &quot;local&quot;"}) {
     EXPECT_TRUE(Has(html, want)) << want;

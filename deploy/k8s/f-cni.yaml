@@ -390,6 +390,13 @@ spec:
                         type: integer
                         minimum: 1
                         maximum: 65535
+                      mode:
+                        description: >-
+                          proxy_v2, the default and the only mode in a
+                          cluster. The agent refuses transparent: the
+                          proxy pod's replies to a pod's address are
+                          routed to that pod, never back to f-l7.
+                        type: string
                 tests:
                   description: >-
                     The policy's own .pkt cases, without source_fw: the

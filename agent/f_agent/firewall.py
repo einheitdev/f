@@ -885,9 +885,23 @@ def _upstreams(spec, where):
                         "letters, digits and _, not first a digit)")
     if not isinstance(u, dict):
       raise PolicyError(f"{at} is not {{address or service, port}}")
-    extra = sorted(set(u) - {"address", "service", "port"})
+    extra = sorted(set(u) - {"address", "service", "port", "mode"})
     if extra:
       raise PolicyError(f"{at}: unknown field {', '.join(extra)}")
+    # `mode: transparent` (a gateway's leg from the client's own
+    # address) cannot work in a cluster: the proxy's replies to a pod's
+    # address are routed to the pod, never back through f-l7.
+    mode = u.get("mode", "proxy_v2")
+    if mode == "transparent":
+      raise PolicyError(
+        f"{at}: mode transparent is not built in a cluster: the proxy "
+        "pod's replies to a pod's address are routed to that pod, never "
+        "back to the node that connected from it; leave mode out (or "
+        "proxy_v2), and the proxy reads the pod's address from the PROXY "
+        "protocol v2 header")
+    if mode != "proxy_v2":
+      raise PolicyError(f"{at}: mode is proxy_v2, the only one in a "
+                        f"cluster, not {mode!r}")
     port = u.get("port")
     if not isinstance(port, int) or isinstance(port, bool) or not (
         1 <= port <= 65535):

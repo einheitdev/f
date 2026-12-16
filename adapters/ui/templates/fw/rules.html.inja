@@ -203,7 +203,7 @@
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><span>Proxies</span>
         <span class="c-zone-facts"><span>{{ length(upstream_decls) }} declared</span></span>
         <button type="button" class="c-info" popovertarget="upstreams-about" aria-label="About proxies" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="upstreams-about" popover><p>A proxy of your own (Envoy, HAProxy, Squid) that a rule's <em>hand to proxy</em> gives connections to. f ends the client's connection on the box, reads its first bytes, and connects to the proxy at this address and port, sending a PROXY protocol v2 header first: the client's address, the address it asked for, and the name. The proxy has to accept that header.</p><p>A proxy that rules still hand connections to cannot be deleted: change or remove those rules first. The same from the CLI: <span class="c-inline-code">einheit-f set upstream squid address 10.0.2.5 port 3128</span>, <span class="c-inline-code">einheit-f no upstream squid</span>.</p></div>
+        <div class="c-pop" id="upstreams-about" popover><p>A proxy of your own (Envoy, HAProxy, Squid) that a rule's <em>hand to proxy</em> gives connections to. f ends the client's connection on the box, reads its first bytes, and connects to the proxy at this address and port, sending a PROXY protocol v2 header first: the client's address, the address it asked for, and the name. The proxy has to accept that header.</p><p>A proxy that reads no such header can be <em>transparent</em>: f connects to it from the client's own address and port instead, so it sees the client as if the client had connected. Its replies go to the client's address, so the proxy's route to your clients must go through this box: it runs on the box, or on a segment of its own whose default route is this box, never on the clients' own segment. A rule handing it connections names its clients' addresses (<em>From</em>), of the proxy's address family.</p><p>A proxy that rules still hand connections to cannot be deleted: change or remove those rules first. The same from the CLI: <span class="c-inline-code">einheit-f set upstream squid address 10.0.2.5 port 3128</span> (with <span class="c-inline-code">mode transparent</span> for a transparent one), <span class="c-inline-code">einheit-f no upstream squid</span>.</p></div>
         <span class="c-form-error c-head-error" data-error hidden></span>
 {% if may_change %}
         <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="upstream-new" data-upstream data-form="{&quot;new&quot;: true}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Declare a proxy</button></span>
@@ -214,13 +214,14 @@
         <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><strong>No proxy</strong><p>Declare one to hand connections to it from a rule (<em>hand to proxy</em>).</p></div>
 {% else %}
         <table class="c-table c-table-wrap">
-          <thead><tr><th>Name</th><th>Address</th><th>Port</th><th>Handed connections by</th>{% if may_change %}<th><span class="c-visually-hidden">Change or delete</span></th>{% endif %}</tr></thead>
+          <thead><tr><th>Name</th><th>Address</th><th>Port</th><th>Connects</th><th>Handed connections by</th>{% if may_change %}<th><span class="c-visually-hidden">Change or delete</span></th>{% endif %}</tr></thead>
           <tbody>
 {% for u in upstream_decls %}
             <tr data-upstream-row="{{ u.name }}">
               <td class="c-nowrap">{{ u.name }}</td>
               <td class="c-nowrap">{% if u.address != "" %}{{ u.address }}{% else %}<span class="c-muted">see the editor</span>{% endif %}</td>
               <td class="c-nowrap">{% if u.port != 0 %}{{ u.port }}{% endif %}</td>
+              <td class="c-nowrap">{% if u.mode == "transparent" %}from the client's address{% else if u.mode == "proxy_v2" %}PROXY v2 header{% else %}<span class="c-muted">{{ u.mode }}</span>{% endif %}</td>
               <td>{% if u.in_use %}{{ u.used }}{% else %}<span class="c-muted">no rule</span>{% endif %}</td>
 {% if may_change %}
               <td class="c-right c-nowrap">{% if u.editable %}<button type="button" class="c-ibtn" data-tip data-upstream data-form="{{ u.form }}" aria-label="Change proxy {{ u.name }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<a class="c-ibtn" data-tip href="/policy/editor?line={{ u.line }}" aria-label="Open proxy {{ u.name }} in the editor"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></a>{% endif %}<button type="button" class="c-ibtn" data-tip data-post="/policy/rules/edit" data-body="{&quot;op&quot;: &quot;upstream_remove&quot;, &quot;zone&quot;: &quot;{{ zone }}&quot;, &quot;name&quot;: &quot;{{ u.name }}&quot;}" data-confirm="Delete proxy {{ u.name }}?" data-confirm-effect="Its declaration leaves your candidate. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Delete" data-confirm-kind="danger" aria-label="Delete proxy {{ u.name }}"{% if u.in_use %} disabled title="Rules hand it connections ({{ u.used }}): change or remove them first"{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>
@@ -251,8 +252,10 @@
               <input name="address" data-w="ip" placeholder="10.0.2.5" spellcheck="false"></label>
             <label class="c-fld"><span>Port</span>
               <input name="port" data-w="port" placeholder="3128"></label>
+            <label class="c-fld"><span>Connects<small class="c-fld-q">what the proxy reads the client from</small></span>
+              <select name="mode"><option value="proxy_v2">with a PROXY v2 header</option><option value="transparent">from the client's address (transparent)</option></select></label>
           </div>
-          <p class="c-hint">f connects to it with a PROXY protocol v2 header first (the client's address, the address it asked for, the name). Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</p>
+          <p class="c-hint">With a PROXY v2 header, f connects from the box's address and sends the client's address, the address it asked for and the name first. Transparent, f connects from the client's own address and port and sends nothing first: the proxy must route its replies to the clients through this box (on the box, or on a segment of its own behind it). Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</p>
           <div class="c-form-error" data-error hidden></div>
         </div>
       </div>

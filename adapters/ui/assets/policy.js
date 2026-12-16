@@ -967,6 +967,10 @@
       form.elements.name.readOnly = !fresh;
       form.elements.address.value = fresh ? '' : v.address;
       form.elements.port.value = fresh ? '' : v.port;
+      // How f connects: a PROXY v2 header, or from the client's own
+      // address (transparent).
+      form.elements.mode.value =
+          !fresh && v.mode === 'transparent' ? 'transparent' : 'proxy_v2';
       $('#upstream-title').textContent =
           fresh ? 'Declare a proxy' : 'Proxy ' + v.name;
       var box = $('[data-error]', sheet);

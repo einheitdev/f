@@ -6352,16 +6352,20 @@ class FLocalTransport final
     return std::nullopt;
   }
 
-  /// `set upstream <name> address <a> port <p>`: declare a proxy
-  /// `proxy to` hands connections to (LAYER7_REDESIGN.md § 12), or
-  /// change the one declared.
+  /// `set upstream <name> address <a> port <p> [mode <m>]`: declare a
+  /// proxy `proxy to` hands connections to (LAYER7_REDESIGN.md § 12),
+  /// or change the one declared (a change that names no mode keeps the
+  /// one declared).
   auto HandleSetUpstream(const proto::Request& req) -> proto::Response {
     const std::string usage =
-        "set upstream <name> address <ip> port <port>";
-    if (req.args.size() != 5 || req.args[1] != "address" ||
-        req.args[3] != "port") {
+        "set upstream <name> address <ip> port <port> "
+        "[mode proxy_v2|transparent]";
+    if ((req.args.size() != 5 && req.args.size() != 7) ||
+        req.args[1] != "address" || req.args[3] != "port" ||
+        (req.args.size() == 7 && req.args[5] != "mode")) {
       return MakeErr(req.id, "missing_args", "Usage: " + usage);
     }
+    const std::string mode = req.args.size() == 7 ? req.args[6] : "";
     const auto& name = req.args[0];
     int port = 0;
     const auto& p = req.args[4];
@@ -6377,7 +6381,7 @@ class FLocalTransport final
       file = *f;
     }
     const auto doc = ReadFile(*file);
-    auto edit = SetUpstream(doc, name, req.args[2], port);
+    auto edit = SetUpstream(doc, name, req.args[2], port, mode);
     if (!edit) return MakeErr(req.id, "bad_argument", edit.error(), usage);
     if (edit->document == doc) {
       return MakeErr(req.id, "no_change",
