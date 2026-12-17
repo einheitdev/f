@@ -315,8 +315,8 @@ auto L7Gateway::Status() const -> nlohmann::json {
           {"listeners", ls},
           {"updates", updates_},
           {"drained", drained_},
-          {"broker_served", broker_.Served()},
-          {"broker_refused", broker_.Refused()},
+          {"legs_opened", broker_.Served()},
+          {"legs_refused", broker_.Refused()},
           {"last_error", last_error_}};
 }
 
