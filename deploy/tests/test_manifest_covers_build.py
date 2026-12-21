@@ -155,7 +155,10 @@ def test_no_unit_names_an_account_nothing_creates(manifest):
   for unit in sorted((REPO / "deploy" / "systemd").glob("*.service")):
     text = unit.read_text(encoding="utf-8")
     named = set()
-    for key in ("User", "Group"):
+    # With DynamicUser=yes systemd makes the user and its group for
+    # each run: only a supplementary group has to exist beforehand.
+    dynamic = re.search(r"^DynamicUser=yes$", text, re.MULTILINE)
+    for key in () if dynamic else ("User", "Group"):
       named.update(re.findall(rf"^{key}=(\S+)", text, re.MULTILINE))
     for line in re.findall(r"^SupplementaryGroups=(.*)$", text,
                            re.MULTILINE):
