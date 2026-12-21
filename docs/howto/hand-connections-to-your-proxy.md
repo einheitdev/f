@@ -157,7 +157,7 @@ The gateway suite runs both places, IPv4 and IPv6, with a proxy that reads no he
 - **A server that speaks first** (SMTP, SSH) works where no rule by name stands before the `proxy to` on its port: f hands the connection on without waiting for the client.
 - **f-l7 restarted or gone**: the connections it held are closed with it; while it is gone, new connections to a terminated port are dropped (the client retries), or with `l7_unavailable = bypass` sent on uninspected.
 - **f-l7 opens no connection itself.** fwd connects both legs (to the connection's own destination, and to a declared upstream only), and the link guard lets a leg's packets leave only on its own connection's addresses and ports.
-- **In Kubernetes** a FirewallPolicy hands pods' connections to a proxy of yours, by port, with the same header: [kubernetes.md § Handing connections to a proxy](../kubernetes.md#handing-connections-to-a-proxy).
+- **In Kubernetes** a FirewallPolicy hands pods' connections to a proxy of yours, by port, destination and name, with the same header: [kubernetes.md § Handing connections to a proxy](../kubernetes.md#handing-connections-to-a-proxy).
 - **Not yet**: a `proxy to` below a port forward (`dnat`); a transparent proxy that also learns the original destination from the socket (as Squid's `tproxy` port does when the connection arrives addressed to the server).
 
 The specification is [FWL_V04_SPEC.md § Handing a connection to a proxy](../FWL_V04_SPEC.md#handing-a-connection-to-a-proxy-proxy-to); the language guide's chapter is [Names](../fwl/11-layer7.md#handing-connections-to-your-own-proxy-proxy-to).
