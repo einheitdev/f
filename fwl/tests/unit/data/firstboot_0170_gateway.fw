@@ -1,0 +1,92 @@
+# f firewall policy — written by firstboot on 2026-08-15T09:30:00.
+#
+# `default drop` in every zone. The provisioner this replaces
+# started a box with an allow-everything default, which is a box
+# that passes every packet while every counter, every dashboard
+# and every status line says the firewall is up.
+#
+# Edit this file and run `einheit-f reload firewall`, or change
+# it with `einheit-f set rule`, which applies it with a confirm
+# window (`einheit-f confirm` keeps the change). Either
+# way the compiler checks it before anything is loaded, so a
+# policy that does not compile never replaces the one that is
+# running. `fwl check /etc/f/rules.fw` is the same check.
+
+zone wan = [wan0]
+zone lan = [lan0]
+
+@xdp(wan)
+
+count wan_total
+
+# IPv6: none. This zone's stance is `off` in system.yaml,
+# and this block admits no IPv6 at all. Without this rule it
+# would not parse IPv6 and every v6 frame would meet `default
+# drop` anyway; written down, it is a decision rather than a
+# side effect. To admit IPv6, replace it with rules that do.
+drop if pkt.src_ip6 in ::/0
+
+# Replies to flows this zone started, and to this box's own:
+# the egress tracker enters every IPv4 flow the box's sockets
+# start (DNS, NTP, apt), so their answers are `established`.
+# `related` is not optional: an ICMP error carries no ports so
+# it is never `established`, and the frag-needed that path-MTU
+# discovery runs on is one. Without it every large transfer
+# hangs with nothing logged.
+allow if conntrack(pkt).state in [established, related]
+
+# This box's DHCP client. A DISCOVER goes from 0.0.0.0 to the
+# broadcast address, so the server's answer matches no tracked
+# flow; it is admitted by its ports.
+allow if pkt.proto == udp and pkt.src_port == 67 and pkt.dst_port == 68
+
+# NOTHING is admitted here for management, and that is
+# deliberate. This is the zone facing the world. A box
+# provisioned before 2026-08-16 admitted the management ports
+# on this block too, which put an unauthenticated cleartext
+# dashboard — the whole ruleset, the zone topology, the NAT
+# table and live conntrack — on the internet, because
+# firstboot enables einheit-f-ui on every box and its unit
+# bound 0.0.0.0:443 with no TLS option to set.
+#
+# Reach this box from an inside zone, or over a tunnel. If you
+# genuinely need a port open on the uplink, name it:
+#   policy: { uplink_management_ports: [22] }
+# in the provisioning file, and understand that whatever you
+# name is reachable by everyone.
+
+# So that a box that is up can be seen to be up.
+allow if pkt.proto == icmp
+
+default drop
+
+@xdp(lan)
+
+count lan_total
+
+# 1. Traffic addressed to THIS BOX is delivered to this box.
+#    These come first because the two verbs at the bottom of
+#    this block are unconditional: anything that reaches them
+#    leaves on the uplink, including a DHCP DISCOVER that was
+#    never going anywhere.
+#    DHCP by port, because a client with no lease cannot
+#    address us and broadcasts instead.
+allow if pkt.proto == udp and pkt.dst_port == 67
+allow if pkt.dst_ip == 10.10.0.1
+allow if pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.proto == tcp and pkt.dst_port == 443
+
+# 2. This zone's own noise stays inside this zone. None of it
+#    is routable and all of it would otherwise be masqueraded
+#    onto the uplink one frame at a time.
+drop if pkt.dst_ip in 224.0.0.0/4
+drop if pkt.dst_ip == 255.255.255.255
+drop if pkt.proto == udp and (pkt.dst_port == 137 or pkt.dst_port == 138)
+
+# 3. Only what is left goes out, wearing the uplink's address.
+count lan_out
+masquerade
+redirect to wan
+
+default drop
+

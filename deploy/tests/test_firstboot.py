@@ -456,6 +456,16 @@ def test_the_inside_zones_https_and_ssh_leave_through_the_uplink(
             f"and pkt.dst_port == {port}\n") in lan
     assert (f"allow if pkt.proto == tcp and pkt.dst_port == {port}\n"
             ) not in lan
+def test_the_compiler_finds_no_allow_past_the_masquerade(tmp_path):
+  """fwl warns of the rules 0.17.0 wrote; what firstboot writes now
+  draws no such warning (fwl/tests/unit/test_nat_bypass.py has the old
+  policy verbatim, and warns on it)."""
+  root, _, _, _ = full_run(tmp_path, GATEWAY)
+  text = policy_text(root)
+  assert "\nmasquerade\n" in text
+  program = _analyze(text)
+  assert [w.format() for w in program.warnings
+          if "names no destination" in w.message] == []
 def test_the_inside_zone_keeps_its_broadcast_to_itself(tmp_path):
   """The other half of not being the storm."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)

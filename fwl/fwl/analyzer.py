@@ -20,6 +20,7 @@ from enum import Enum
 
 from . import ast
 from . import l7_rules
+from . import nat_bypass
 from .errors import FwlError, FwlException, FwlWarning
 from .iso3166 import ALPHA2_CODES
 
@@ -140,6 +141,7 @@ def analyze(program: ast.Program) -> ast.Program:
   _assign_global_rate_limit_slots(program)
   _warn_implicit_multizone_rate_limit(program)
   _warn_conntrack_reachable_by_ipv6(program)
+  nat_bypass.warn(program)
   return program
 
 
