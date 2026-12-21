@@ -960,6 +960,7 @@ What each release was tested on, from its release check ([conformance.md](confor
 
 | f | Kubernetes | kernel | where |
 |---|---|---|---|
+| 0.18.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.17.0, the Helm install, ingress-nginx and Envoy Gateway, filtering by name, `proxy to` with HAProxy, Gateway API `TLSRoute` |
 | 0.17.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.16.0, the Helm install, ingress-nginx and Envoy Gateway |
 | 0.16.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.15.1, the Helm install, ingress-nginx and Envoy Gateway |
 | 0.15.1 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.15.0, the Helm install |

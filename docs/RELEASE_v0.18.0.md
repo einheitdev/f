@@ -95,9 +95,9 @@ The browser terminal's `edit` opens a real editor in a sandbox, and the editor i
 - **On a gateway that firstboot provisioned, change two rules in the LAN's block.** `allow if pkt.proto == tcp and pkt.dst_port == 443`, and the same for 22, take every connection of the LAN to those ports, not only those to the box. Write them for the box's address: `allow if pkt.dst_ip == 192.168.0.1 and pkt.proto == tcp and pkt.dst_port == 443` ([howto](howto/filter-by-name.md#a-gateway-provisioned-before-018)). Without this the LAN has no HTTPS to the outside, and a rule by name on 443 holds nothing.
 - **Compile the policy again**: `einheit-f reload firewall`. It takes effect at once, with no confirm window. A restart loads the bundle 0.17.0 compiled, and in it are the old NAT, the old IPv6 forwarding and the old parsing. Tracked connections, translations, learned tables and leases are kept.
 - **Kernel**: filtering by name and `proxy to` need Linux 6.6 or later. Debian 13's 6.12 is fine.
-- **Off by default**: `l7:` in `fd.yaml`. An existing `fd.yaml` is not changed; without the block it is off. f-l7 is installed with `f-firewall-core` and adds the system group `f-l7`; `fd.service` gains `CAP_NET_RAW`, which `fwd` uses for f-l7's sockets only when it is on.
+- **Off by default**: `l7:` in `fd.yaml`. An existing `fd.yaml` is not changed; without the block it is off. f-l7 comes with `f-firewall-core`, which adds the system group `f-l7`, and `fd.service` now starts `f-l7.service` beside it: an unprivileged process that waits until filtering by name is on (`systemctl mask f-l7` keeps it off). `fd.service` gains `CAP_NET_RAW`, which `fwd` uses for f-l7's sockets only when it is on.
 - **`$EDITOR` and `$VISUAL` choose nothing any more**, and `nano` is no longer a recommended package: `einheit-f set editor nano`.
-<!-- VM -->
+- **Walked on KVM guests** of the official Debian 13 cloud image, each a gateway provisioned by 0.17.0's firstboot from its released packages, with a DHCP server on its LAN and a second guest there as the laptop: a lease from the box, a long-lived TCP connection out through the masquerade, and a port the policy drops. **With the updater**, from a local repository signed with a test key: 0.18.0 installed and rolled back, then installed and confirmed; the firewall was off the LAN port for 0.1 to 0.2 s each time and the box never forwarded unfiltered, the same policy came back on both ports, `/etc/f` was exactly as before after the rollback, the laptop's connection stayed the same one (its longest pause 0.86 s), its lease, the dropped port and the console survived, and the packages carry the repository's own key (67 checks). **With apt**: the packages did not restart `fwd`, as above; `systemctl restart fd` took the firewall off the port for 0.3 s, with the same results, and apt took the box back to 0.17.0 with `--allow-downgrades` after `/etc/f` from before was put back (55 checks). On both, after `einheit-f reload firewall`, the two rules changed as above and `einheit-f set l7 on`, `set rule lan drop tls.sni ends_with .debian.org` refused `deb.debian.org` from the laptop and let another name through, and `show drops` named it. A box installed fresh with 0.18.0 did the same, after a restart of `fwd` and after a reboot (19 checks). And 0.18.0's own updater, against the same kind of repository: an update installed from the console and confirmed (0.1 s off the port), one whose `fwd` does not start, rolled back by the health check (10.8 s off the port, never forwarding unfiltered), and one nobody confirmed, rolled back at its deadline with `/etc/f` exactly as before (51 checks).
 
 ### Kubernetes
 
@@ -106,7 +106,7 @@ The browser terminal's `edit` opens a real editor in a sandbox, and the editor i
 - **The CRDs gain fields**: `spec.tls` on FQDNPolicy, `spec.upstreams` on FirewallPolicy. They come with the chart, the manifest and `kubectl f install`.
 - **Before you turn Layer 7 off again**, take `tls` out of FQDNPolicies and the rules by name out of FirewallPolicies ([kubernetes.md](kubernetes.md#names-in-tls)).
 - **Before rolling back to 0.17.0**, remove both as well: 0.17.0 refuses a FirewallPolicy with rules by name, and does not know an FQDNPolicy's `tls`, so the policy admits by address alone.
-<!-- K8S -->
+- **Verified on kind**, applying this release's manifest with release-built images over 0.17.0 as released, natively routed (roll 33.3 s) and on a dual-stack WireGuard cluster (27.7 s): streams through a ClusterIP, to a pod's address and through a NodePort from outside the cluster, in both families, ran through the roll with no connection lost and no pause over 0.11 s, and every new connection from the roll on was answered (1,840 and 1,774).
 
 ## Known limits
 
@@ -115,14 +115,26 @@ The browser terminal's `edit` opens a real editor in a sandbox, and the editor i
 - **`proxy to` and Gateway connections pass through f-l7 in user space**, every byte of them, and not at the datapath's speed. That includes, for a `proxy to` by name, the connections on that port that the proxy does not take. A restart of f-l7, or of the f pod, resets the ones it holds. A connection that is only allowed or denied by name is not affected: after the decision it is forwarded by the datapath.
 - **In a cluster the connection goes on from the node's address**: to the proxy, to a Gateway's backend, and onward for what a `proxy to` by name does not hand over. A Gateway's backend does not learn the client's address.
 - **Fail closed is per port, not per rule.** While f-l7 is gone, new connections to the ports the rules name fail for every client in the zone, in a cluster for every pod on the node, and with a rule in `@tc_egress(uplink)` for the node itself, the API server's port included if the rule names it.
-- **`TLSRoute` only, and passthrough only.** f terminates no TLS and serves no HTTP: `HTTPRoute`, HTTP and HTTPS listeners and `mode: Terminate` are refused in the Gateway's status. <!-- GW -->
+- **`TLSRoute` only, and passthrough only.** f terminates no TLS and serves no HTTP: `HTTPRoute`, HTTP and HTTPS listeners and `mode: Terminate` are refused in the Gateway's status. The Gateway API's own conformance tests for `TLSRoute` (v1.7.0): 9 passed, 1 failed, 5 skipped. The failure, `TLSRouteInvalidNoMatchingListener`, waits for a Gateway with only HTTP and HTTPS listeners to be accepted, which f refuses because it serves no HTTP; the five skipped need `mode: Terminate`. No conformance report is claimed.
 - **`mode = transparent` is not for clusters**, and not for a proxy on the clients' own segment.
 - **A node's masquerade sustains about 60 new connections a second to one server address and port**; past that new ones are refused and `fd` logs it.
 - **The console's sessions are held in memory**: an update signs everybody out. **A pod's `hostPort` is not served**, and LoadBalancer addresses are **layer 2 only**, as before.
 
 ## Conformance
 
-<!-- CONF -->
+On kind, with the upstream Kubernetes v1.37.0 sig-network e2e suites, f as the only CNI and no kube-proxy, using images built exactly as this release's:
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| dual-stack, native routing | 46/0 | 47/0 | 22/0 |
+| dual-stack, `routing: tunnel` | 46/0 | 47/0 | 22/0 |
+| IPv6-only | 46/0 | 47/0 | – |
+| dual-stack, tunnel, `encryption: wireguard` | 46/0 | 47/0 | 22/0 |
+| dual-stack, `nodeport-mode: dsr` | 46/0 | 47/0 | 22/0 |
+
+Every spec passed on the first run. On the natively routed and the WireGuard clusters every agent also compared each of its incremental passes with a full translation: 4,587 comparisons, every one equal. All 36 jobs of the release check passed on their first run, among them filtering by name on kind natively, through the tunnel and with WireGuard (19 checks each), `proxy to` with HAProxy (14 each), `TLSRoute` passthrough (8 each), the Helm chart's installs, the upgrade from 0.17.0, f's own LoadBalancer addresses (failover in 0.52 s when the announcer's pod was deleted and 3.19 s when its node was killed), the ingress controllers (94 of 15,000 requests failed during the controller's rolling restart, none of 20,000 during f's) and the quickstart as written ([conformance.md](conformance.md#results) has each job). GKE and EKS were not run again: their last runs are [0.15.0's](conformance.md#0150-as-released).
+
+The packages were checked on KVM guests of the official Debian 13 cloud image: the upgrade from 0.17.0 by the updater and by apt, a fresh install, and 0.18.0's own updater, above.
 
 ## Install
 
