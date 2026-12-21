@@ -19,7 +19,12 @@ RestartSec=1s
 # fwd's: the maps and the sockets come as descriptors, and
 # operations on a descriptor somebody else opened need no capability.
 # The group is the one fwd gives /run/f/l7.sock to.
+#
+# The run's user has a name of its own: left out, systemd takes the
+# unit's, `f-l7`, finds the static group of that name without a user and
+# refuses to start the unit (status 217/USER).
 DynamicUser=yes
+User=f-l7-run
 SupplementaryGroups=f-l7
 CapabilityBoundingSet=
 AmbientCapabilities=

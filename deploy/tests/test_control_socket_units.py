@@ -63,3 +63,18 @@ def test_no_daemon_unit_joins_a_group(unit):
   they chown instead of joining.
   """
   assert _values(unit, "SupplementaryGroups") == []
+
+@pytest.mark.parametrize("unit", sorted(
+    p.name for p in UNITS.glob("*.service")
+    if "\nDynamicUser=yes\n" in p.read_text(encoding="utf-8")))
+def test_a_dynamic_user_has_no_static_groups_name(unit):
+  """systemd names a dynamic user after its unit unless `User=` does,
+  and refuses to start one whose name is a static group's without a
+  user (status 217/USER). f-l7.service beside the group `f-l7` never
+  started on an installed box.
+  """
+  groups = {line.split()[1] for line in
+            (UNITS.parent / "sysusers" / "f.conf").read_text(
+              encoding="utf-8").splitlines() if line.startswith("g ")}
+  user = _values(unit, "User") or [unit.removesuffix(".service")]
+  assert user[0] not in groups
