@@ -1871,6 +1871,29 @@ drop
 
 The same reasoning covers the segment's own broadcast and multicast (`224.0.0.0/4`, `255.255.255.255`, the directed broadcast, NetBIOS): none of it is routable, and all of it would otherwise be masqueraded onto the uplink one frame at a time. `fwl/examples/storm_shield.fw` is the worked example.
 
+**An `allow` above the masquerade that names no destination is a warning.** The other side of the same order: `allow` hands a packet to the kernel as it arrived, so an `allow` above the block's source NAT takes every connection it matches, to the box or past it. A connection to another host is forwarded with its private source address, its answers go to an address nobody routes back, and a rule by name below never sees it. 0.17.0's firstboot wrote a gateway LAN's management ports that way (`allow if pkt.proto == tcp and pkt.dst_port == 443`, and 22), and no client behind such a gateway could open an HTTPS page or an SSH session outside. The compiler warns of each such rule, naming the NAT it stands above:
+
+```
+warning: 77:1: this `allow` stands above the `masquerade` at line 88
+  and names no destination: connections this matches to other hosts
+  leave untranslated, with their private source address, and their
+  replies never come back (nor does a rule by name below see them). If
+  it is for this box, add `and pkt.dst_ip == <this box's address in
+  lan>`; if it is for traffic passing through, remove it so that
+  traffic reaches the masquerade
+```
+
+(one line, wrapped here). It is a warning, never a refusal: such a policy compiles and loads as it did. It is said where every compiler warning is: `fwl check` and `fwl compile`, `einheit-f check` and the console's change view, and `fwd`'s journal when a reload compiles the policy (`reload: the compiler warns: ...`); a box loading a bundle compiled before says nothing until the next compile. The fix for a rule meant for the box is its address, `allow if pkt.dst_ip == 10.10.0.1 and pkt.proto == tcp and pkt.dst_port == 443`, which is what firstboot writes since 0.18. A rule meant for traffic passing through is removed, so that traffic reaches the masquerade. Moving the rule below the masquerade is no fix: there `allow` would pass the translated frame to the kernel, which discards a packet from its own address as a martian, and below an unconditional `redirect` it is never reached.
+
+What is checked: in each `@xdp` block written as rules (a tc block may not NAT, and a Tier 2 function is not checked), the first `masquerade` or `snat to` that names no destination, and every `allow` above it. A source NAT that names its destination, such as a hairpin's `snat to <box> if ... pkt.dst_ip == <public>`, is for that address alone and does not count. An `allow` is quiet when its condition holds, in a conjunction or on every branch of an `or`, one of these:
+
+- a test of `pkt.dst_ip` or `pkt.dst_ip6` with `==` or `in` (an address, a list, a CIDR, a table, a country). `!=`, `not` and `ident()` name no destination.
+- a conntrack state that matches only a flow conntrack already holds: `established`, `related`, or `in` a list of the two. A connection the masquerade translates is entered by its translated tuple, so its client's own packets never read either (the first reads `new` and the masquerade takes it, a later TCP segment reads `invalid`), and `new`, `invalid` and `!=` warn.
+- a test only an IPv6 packet passes (an IPv6 field, `pkt.proto == icmp6`): the XDP NAT translates IPv4 alone.
+- DHCP's ports, `pkt.dst_port == 67` (or 68, or `in` a list of the two), as the gateway example above writes it. DHCP is the box's on its own link: a client with no lease broadcasts to `255.255.255.255`, which nothing forwards, and one renewing its lease sends to the server that gave it, on a gateway's LAN the box.
+
+`fwl/tests/unit/test_nat_bypass.py` holds 0.17.0's generated gateway policy verbatim (it warns on the 22 and 443 lines and nothing else) and each quiet shape; `deploy/tests/test_firstboot.py` runs firstboot's generator and checks what it writes now draws no such warning.
+
 ```
 # Port forward TCP/80 on the WAN address to an internal web server.
 @xdp(wan)

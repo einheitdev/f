@@ -4983,16 +4983,19 @@ auto RenderPolicyCheck(const json& j, Renderer& renderer) -> void {
       if (f.value("ok", false)) {
         AddRow(t, {Cell{file}, Cell{""},
                    Cell{"compiles", Semantic::Good}});
-        continue;
       }
+      // A file that compiles can still carry warnings: each is said on
+      // its line, below the file's own row.
       for (const auto& d : f.value("diagnostics", json::array())) {
         const int line = d.value("line", 0);
+        const bool warning = d.value("severity", "") == "warning";
         AddRow(t, {Cell{file},
                    Cell{line > 0 ? std::format("{}:{}", line,
                                                d.value("col", 0))
                                  : std::string()},
-                   Cell{d.value("message", std::string()),
-                        Semantic::Bad}});
+                   Cell{(warning ? "warning: " : "") +
+                            d.value("message", std::string()),
+                        warning ? Semantic::Warn : Semantic::Bad}});
       }
     }
     RenderFormatted(t, renderer);

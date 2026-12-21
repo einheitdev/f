@@ -289,6 +289,19 @@ TEST_F(CompilerOutputTest, SuccessReturnsWhatItPrinted) {
   EXPECT_NE(res->find("warning: w"), std::string::npos);
 }
 
+TEST(CompilerWarnings, EachWarningLineWithoutItsPrefix) {
+  EXPECT_TRUE(CompilerWarnings("").empty());
+  EXPECT_TRUE(CompilerWarnings("ok\n").empty());
+  const auto w = CompilerWarnings(
+      "warning: 77:1: this `allow` stands above\r\n"
+      "ok\n"
+      "  warning: indented is not one\n"
+      "warning: zones/lan.fw:2:1: another");
+  ASSERT_EQ(w.size(), 2u);
+  EXPECT_EQ(w[0], "77:1: this `allow` stands above");
+  EXPECT_EQ(w[1], "zones/lan.fw:2:1: another");
+}
+
 TEST(CompileFailureMessage, TrimsAndBounds) {
   EXPECT_EQ(CompileFailureMessage("error: x\n\n", 1), "error: x");
   EXPECT_EQ(CompileFailureMessage("\n \n", 1), "compile exit=1");

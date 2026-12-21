@@ -332,6 +332,38 @@ TEST(Diagnostics, TheCompilersLineColumnMessageAndItsSuggestions) {
   EXPECT_TRUE(ParseDiagnostics("").empty());
 }
 
+TEST(Diagnostics, ACheckThatPassesKeepsItsWarningsAlone) {
+  const std::string out =
+      "warning: 77:1: this `allow` stands above the `masquerade` at "
+      "line 88\n"
+      "ok\n";
+  const auto passed = CheckDiagnostics(0, out);
+  ASSERT_EQ(passed.size(), 1U);
+  EXPECT_EQ(passed[0]["severity"], "warning");
+  EXPECT_EQ(passed[0]["line"], 77);
+  // A failed check keeps everything it said.
+  EXPECT_EQ(CheckDiagnostics(1, "error: 3:1: x\nwarning: 4:1: y\n").size(),
+            2U);
+  EXPECT_TRUE(CheckDiagnostics(0, "ok\n").empty());
+}
+
+TEST(Diagnostics, CheckPolicyTextSaysTheWarningsOfAPolicyThatCompiles) {
+  const auto scratch = fs::path(::testing::TempDir()) / "check_warns";
+  PolicyTools tools{
+      .run = [](const std::vector<std::string>&) {
+        return ToolResult{.rc = 0,
+                          .out = "warning: 5:1: names no destination\n"
+                                 "ok\n"};
+      },
+      .fwl = "fwl",
+      .scratch_dir = scratch.string()};
+  const auto r = CheckPolicyText(tools, "@xdp(lan)\nallow\n");
+  EXPECT_TRUE(r.value("ok", false));
+  ASSERT_EQ(r["diagnostics"].size(), 1U);
+  EXPECT_EQ(r["diagnostics"][0]["severity"], "warning");
+  EXPECT_EQ(r["diagnostics"][0]["line"], 5);
+}
+
 TEST(TestOutput, CasesOraclesAndTheFailingCasesOwnMessage) {
   const auto t = ParseTestOutput(
       1,

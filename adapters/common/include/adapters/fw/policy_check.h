@@ -74,6 +74,12 @@ auto DiffText(const nlohmann::json& diff) -> std::string;
 /// not one are kept as a diagnostic on line 0.
 auto ParseDiagnostics(std::string_view output) -> nlohmann::json;
 
+/// The diagnostics of a `fwl check` that exited `rc` having printed
+/// `output`: every one when it failed, and its warnings alone when it
+/// passed (the `ok` it prints is not one). A policy that compiles with
+/// a warning is still one to say it of.
+auto CheckDiagnostics(int rc, std::string_view output) -> nlohmann::json;
+
 /// `fwl test`'s output: `{state: pass|fail|none|error, passed, total,
 /// cases: [{file, name, pass, oracles: [{name, result, detail}]}],
 /// raw}`.

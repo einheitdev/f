@@ -3306,21 +3306,25 @@ class FLocalTransport final
       // One policy in several files: one check, each file with its own
       // diagnostics.
       auto [rc, out] = RunSubprocess({cfg_.fwl_path, "check", SourcePath()});
-      const auto diags = rc == 0 ? json::array() : ParseDiagnostics(out);
+      // A policy that compiles keeps its warnings, each in its file.
+      const auto diags = CheckDiagnostics(rc, out);
       bool placed = false;
       for (const auto& path : ListFwFiles(SourcePath())) {
         const auto name = std::filesystem::path(path)
                               .lexically_relative(SourcePath())
                               .generic_string();
         json mine = json::array();
+        bool errors = false;
         for (const auto& d : diags) {
-          if (d.value("file", std::string()) == name) mine.push_back(d);
+          if (d.value("file", std::string()) != name) continue;
+          errors = errors || d.value("severity", "") != "warning";
+          mine.push_back(d);
         }
-        placed = placed || !mine.empty();
+        placed = placed || errors;
         files.push_back({{"file", path},
-                         {"ok", mine.empty()},
+                         {"ok", !errors},
                          {"diagnostics", std::move(mine)},
-                         {"raw", mine.empty() ? std::string() : out}});
+                         {"raw", errors ? out : std::string()}});
       }
       if (rc != 0 && !placed) {
         files.push_back({{"file", SourcePath()},
@@ -3332,7 +3336,7 @@ class FLocalTransport final
     }
     for (const auto& path : ListFwFiles(SourcePath())) {
       auto [rc, out] = RunSubprocess({cfg_.fwl_path, "check", path});
-      json diags = rc == 0 ? json::array() : ParseDiagnostics(out);
+      json diags = CheckDiagnostics(rc, out);
       if (rc != 0 && diags.empty()) {
         diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
                          {"message",

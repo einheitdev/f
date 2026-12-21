@@ -146,6 +146,24 @@ auto CompileFailureMessage(std::string_view output, int exit_code)
   return std::string(text);
 }
 
+auto CompilerWarnings(std::string_view output) -> std::vector<std::string> {
+  constexpr std::string_view kPrefix = "warning: ";
+  std::vector<std::string> out;
+  while (!output.empty()) {
+    const auto nl = output.find('\n');
+    auto line = output.substr(0, nl);
+    output = nl == std::string_view::npos ? std::string_view()
+                                          : output.substr(nl + 1);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+      line.remove_suffix(1);
+    }
+    if (line.starts_with(kPrefix) && line.size() > kPrefix.size()) {
+      out.emplace_back(line.substr(kPrefix.size()));
+    }
+  }
+  return out;
+}
+
 auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
                  std::string_view output_dir)
@@ -705,6 +723,12 @@ auto ReloadFromSource(Engine& e, Acceptance acceptance)
     out.error = compiled.error().message;
     RecordReload(e.reloads, out, WallSeconds());
     return std::unexpected(compiled.error());
+  }
+  // The policy compiles and will load; what the compiler warned of
+  // (an `allow` that takes connections past the masquerade, ...) is
+  // said where the reload is.
+  for (const auto& w : CompilerWarnings(*compiled)) {
+    spdlog::warn("reload: the compiler warns: {}", w);
   }
 
   const auto t1 = Clock::now();

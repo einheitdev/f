@@ -212,6 +212,35 @@ TEST_F(FwAdapterTest, RenderShowStatusNamesGenericXdpPorts) {
   EXPECT_EQ(output.find("xdp[enp9s0]"), std::string::npos) << output;
 }
 
+// `check` on a policy that compiles with a warning says the warning on
+// its line, and still says the policy compiles.
+TEST_F(FwAdapterTest, RenderCheckSaysTheWarningsOfAPolicyThatCompiles) {
+  const auto* cmd = FindCommand("check");
+  ASSERT_NE(cmd, nullptr);
+  json data = {
+      {"what", "check"},
+      {"candidate", false},
+      {"ok", true},
+      {"files",
+       json::array(
+           {{{"file", "/etc/f/rules.fw"},
+             {"ok", true},
+             {"diagnostics",
+              json::array({{{"line", 77},
+                            {"col", 1},
+                            {"severity", "warning"},
+                            {"message", "this `allow` stands above"}}})}}})},
+  };
+  auto output = RenderToString(*cmd, MakeResponse(data));
+  EXPECT_NE(output.find("compiles"), std::string::npos) << output;
+  EXPECT_NE(output.find("77:1"), std::string::npos) << output;
+  EXPECT_NE(output.find("warning: this `allow` stands above"),
+            std::string::npos)
+      << output;
+  EXPECT_NE(output.find("the policy on disk compiles"), std::string::npos)
+      << output;
+}
+
 TEST_F(FwAdapterTest, RenderShowZonesSaysWhyAPortIsGeneric) {
   const auto* cmd = FindCommand("show zones");
   ASSERT_NE(cmd, nullptr);

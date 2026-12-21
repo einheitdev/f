@@ -364,6 +364,16 @@ auto ListPolicyTests(const std::string& dir) -> PolicyTests {
   return out;
 }
 
+auto CheckDiagnostics(int rc, std::string_view output) -> json {
+  auto all = ParseDiagnostics(output);
+  if (rc != 0) return all;
+  json warnings = json::array();
+  for (auto& d : all) {
+    if (d.value("severity", "") == "warning") warnings.push_back(d);
+  }
+  return warnings;
+}
+
 auto CheckPolicyText(const PolicyTools& tools, const std::string& text)
     -> json {
   const auto dir = ScratchFor(tools, "check", text);
@@ -382,7 +392,7 @@ auto CheckPolicyText(const PolicyTools& tools, const std::string& text)
   const auto r = tools.run({tools.fwl, "check", probe.string()});
   std::error_code ec;
   fs::remove_all(dir, ec);
-  json diags = r.rc == 0 ? json::array() : ParseDiagnostics(r.out);
+  json diags = CheckDiagnostics(r.rc, r.out);
   if (r.rc != 0 && diags.empty()) {
     diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
                      {"message", std::format("`{} check` failed (exit {}) "
@@ -491,14 +501,8 @@ auto CheckPolicyFiles(const PolicyTools& tools,
   const auto r = tools.run({tools.fwl, "check", dir.string()});
   std::error_code ec;
   fs::remove_all(scratch, ec);
-  json diags = r.rc == 0 ? json::array() : ParseDiagnostics(r.out);
-  if (r.rc == 0) {
-    // Warnings name their file too.
-    diags = json::array();
-    for (auto& d : ParseDiagnostics(r.out)) {
-      if (d.value("severity", "") == "warning") diags.push_back(d);
-    }
-  }
+  // Warnings name their file too.
+  json diags = CheckDiagnostics(r.rc, r.out);
   if (r.rc != 0 && diags.empty()) {
     diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
                      {"message", std::format("`{} check` failed (exit {}) "

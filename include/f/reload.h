@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "f/bundle_guard.h"
 #include "f/error.h"
@@ -93,6 +94,11 @@ auto ReloadErrorReply(const Error<ReloadError>& error) -> std::string;
 /// when it printed nothing.
 auto CompileFailureMessage(std::string_view output, int exit_code)
     -> std::string;
+
+/// The warnings in what a compile that succeeded printed: each
+/// `warning: ...` line, without the prefix, in order. A reload logs
+/// them, so a policy that loads with one says so in fwd's journal too.
+auto CompilerWarnings(std::string_view output) -> std::vector<std::string>;
 
 /// Invoke `fwl compile --bundle` as a subprocess. Returns what the
 /// compiler printed (stdout and stderr together). On a failed
