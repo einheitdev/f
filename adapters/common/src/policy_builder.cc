@@ -403,17 +403,52 @@ auto HeaderLine(const std::vector<std::string>& lines,
   return lines.size();
 }
 
+// True for a statement no packet passes: a default, or an action with
+// no condition.
+auto EndsEveryPacket(const policy::Statement& s) -> bool {
+  return !s.guarded && (s.verb == policy::Verb::kDefault ||
+                        s.text.starts_with("allow") ||
+                        s.text.starts_with("drop") ||
+                        s.text.starts_with("reject") ||
+                        s.text.starts_with("redirect"));
+}
+
+// True when f-l7 decides `text` (a statement, or several): it reads a
+// name, or hands connections to a proxy.
+auto HeldForF7(std::string_view text) -> bool {
+  static const std::regex kProxy(R"((^|\n)\s*proxy\s+to\s)");
+  return ReadsName(text) ||
+         std::regex_search(text.begin(), text.end(), kProxy);
+}
+
 // The 0-based line a statement put at `position` of the block goes
 // before: 0 is where `set rule` puts one (after the last guarded
 // statement, else before the first that acts on every packet), 1..n
 // above that statement and its comment, n + 1 after the last.
+//
+// What `adding` holds for f-l7 (a rule by name, a `proxy to`) goes, at
+// 0, right above the first statement that ends every packet's way
+// (`redirect to wan`, `default drop`): a `masquerade` or a `count`
+// between the guarded rules and that one, as firstboot writes a
+// gateway's LAN, may not stand below a zone's first such rule
+// (FWL_V04_SPEC.md § Layer 7, rules 5 and 8).
 auto InsertIndex(const Located& where, const std::vector<std::string>& lines,
-                 int position, const std::string& zone = {}) -> size_t {
+                 int position, const std::string& zone,
+                 std::string_view adding) -> size_t {
   const auto n = static_cast<int>(where.stmts.size());
   if (where.stmts.empty()) {
     // An empty block: right under its header.
     const auto head = HeaderLine(lines, zone);
     return head < lines.size() ? head + 1 : lines.size();
+  }
+  if (position == 0 && HeldForF7(adding)) {
+    for (const auto* s : where.stmts) {
+      if (EndsEveryPacket(*s)) {
+        return CommentAbove(lines, static_cast<size_t>(s->line) - 1).first;
+      }
+    }
+    const auto* last = where.stmts.back();
+    return static_cast<size_t>(last->line - 1 + last->lines);
   }
   if (position == 0) {
     const policy::Statement* last_guarded = nullptr;
@@ -426,14 +461,8 @@ auto InsertIndex(const Located& where, const std::vector<std::string>& lines,
     }
     const auto* target = where.stmts.back();
     for (const auto* s : where.stmts) {
-      const bool acts = !s->guarded &&
-                        (s->verb == policy::Verb::kDefault ||
-                         s->text.starts_with("allow") ||
-                         s->text.starts_with("drop") ||
-                         s->text.starts_with("reject") ||
-                         s->text.starts_with("masquerade") ||
-                         s->text.starts_with("redirect"));
-      if (acts) {
+      if (EndsEveryPacket(*s) ||
+          (!s->guarded && s->text.starts_with("masquerade"))) {
         target = s;
         break;
       }
@@ -894,7 +923,7 @@ auto AddRule(std::string_view document, const std::string& zone,
   }
 
   auto lines = SplitLines(document);
-  const size_t at = InsertIndex(*where, lines, position, zone);
+  const size_t at = InsertIndex(*where, lines, position, zone, *statement);
   auto insert = CommentLines(comment);
   insert.push_back(*statement);
   // As `set rule` leaves it: a rule put at the end of the guarded
@@ -1144,7 +1173,7 @@ auto InsertStatements(std::string_view document, const std::string& zone,
     return std::unexpected(NoSuch(zone, where->stmts.size(), position));
   }
   const auto lines = SplitLines(document);
-  const auto at = InsertIndex(*where, lines, position, zone);
+  const auto at = InsertIndex(*where, lines, position, zone, text);
   return SpliceRaw(document, at, at, text,
                    position == 0
                        ? std::format("paste into {}: ", zone)

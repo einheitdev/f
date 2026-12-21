@@ -59,6 +59,23 @@ TEST(ConsoleListen, TheGeneratedPolicysLanIsTheManagementZone) {
   EXPECT_EQ(c.interface, "lan0");
 }
 
+// Since 0.18 firstboot names the box's address in a LAN's management
+// rules, so that they take no other connection to those ports.
+TEST(ConsoleListen, ARuleForTheBoxsAddressAdmitsThePortToo) {
+  const std::string policy =
+      "zone wan = [eth0]\nzone lan = [lan0]\n"
+      "@xdp(wan)\ndefault drop\n"
+      "@xdp(lan)\nallow if pkt.dst_ip == 10.9.0.1\n"
+      "allow if pkt.dst_ip == 10.9.0.1 and pkt.proto == tcp and "
+      "pkt.dst_port == 443\n"
+      "masquerade\nredirect to wan\ndefault drop\n";
+  const auto c = ChooseListen(
+      policy, 443, true,
+      Addresses({{"eth0", {"203.0.113.7"}}, {"lan0", {"10.9.0.1"}}}));
+  EXPECT_EQ(c.address, "10.9.0.1");
+  EXPECT_EQ(c.zone, "lan");
+}
+
 TEST(ConsoleListen, AnUplinkThatAdmitsThePortIsStillNotChosen) {
   std::string policy = kGenerated;
   const std::string ssh = "allow if pkt.proto == tcp and pkt.dst_port == 22\n"

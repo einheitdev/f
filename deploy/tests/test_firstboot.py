@@ -293,8 +293,8 @@ def test_the_default_policy_keeps_the_box_reachable(tmp_path):
   policy = policy_text(root)
   for rule in (
       "allow if conntrack(pkt).state in [established, related]",
-      "allow if pkt.proto == tcp and pkt.dst_port == 22",
-      "allow if pkt.proto == tcp and pkt.dst_port == 443",
+      "pkt.proto == tcp and pkt.dst_port == 22",
+      "pkt.proto == tcp and pkt.dst_port == 443",
       "allow if pkt.proto == icmp"):
     assert rule in policy, rule
   # The box's DHCP client: a DISCOVER goes to the broadcast address,
@@ -441,6 +441,21 @@ def test_the_inside_zone_delivers_to_the_box_before_it_forwards(
   gateway_in = lan.index("allow if pkt.dst_ip == 10.10.0.1")
   masq = lan.index("\nmasquerade\n")
   assert dhcp_in < masq and gateway_in < masq
+def test_the_inside_zones_https_and_ssh_leave_through_the_uplink(
+    tmp_path):
+  """A management rule is about the box's own address.
+
+  Written for the port alone it took the LAN's HTTPS and SSH to
+  everywhere, ahead of `masquerade`: no client behind the box could
+  open an https:// page, and a rule by name on 443 held nothing.
+  """
+  root, _, _, _ = full_run(tmp_path, GATEWAY)
+  lan = policy_text(root).split("@xdp(lan)")[1]
+  for port in (22, 443):
+    assert (f"allow if pkt.dst_ip == 10.10.0.1 and pkt.proto == tcp "
+            f"and pkt.dst_port == {port}\n") in lan
+    assert (f"allow if pkt.proto == tcp and pkt.dst_port == {port}\n"
+            ) not in lan
 def test_the_inside_zone_keeps_its_broadcast_to_itself(tmp_path):
   """The other half of not being the storm."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)
@@ -977,7 +992,8 @@ def test_an_unprovisioned_appliance_is_a_gateway_on_192_168_0_1(tmp_path):
   wan = policy.split("@xdp(wan)", 1)[1].split("@xdp(lan)", 1)[0]
   # The LAN reaches the box and leaves through the uplink; the uplink
   # admits nothing for management.
-  assert "allow if pkt.proto == tcp and pkt.dst_port == 443" in lan
+  assert ("allow if pkt.dst_ip == 192.168.0.1 and pkt.proto == tcp "
+          "and pkt.dst_port == 443") in lan
   assert "allow if pkt.proto == udp and pkt.dst_port == 67" in lan
   assert "\nmasquerade\n" in lan and "\nredirect to wan\n" in lan
   assert "dst_port == 443" not in wan and "dst_port == 22" not in wan

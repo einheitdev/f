@@ -498,6 +498,63 @@ TEST(L7Builder, AddingARuleByNamePutsItWithTheGuardedRules) {
   EXPECT_GT(at, edit->document.find("masquerade"));
 }
 
+// The LAN block firstboot writes: a count and the masquerade stand
+// between the guarded rules and the redirect, and the compiler refuses
+// either below a zone's first rule by name.
+constexpr const char* kFirstbootLan =
+    "zone wan = [wan0]\n"
+    "zone lan = [lan0]\n"
+    "\n"
+    "@xdp(lan)\n"
+    "\n"
+    "count lan_total\n"
+    "allow if pkt.dst_ip == 10.9.8.15\n"
+    "drop if pkt.dst_ip == 255.255.255.255\n"
+    "\n"
+    "# 3. Only what is left goes out, wearing the uplink's address.\n"
+    "count lan_out\n"
+    "masquerade\n"
+    "redirect to wan\n"
+    "\n"
+    "default drop\n";
+
+TEST(L7Builder, OnFirstbootsPolicyARuleByNameGoesBelowTheMasquerade) {
+  const auto lines_from = [](const std::string& doc) {
+    return doc.substr(doc.find("count lan_out"));
+  };
+  auto r = fw::ParseRuleWords({"drop", "tls.sni", "is", "a.example"});
+  ASSERT_TRUE(r.has_value());
+  const auto edit = fw::AddRule(kFirstbootLan, "lan", r->rule, 0, "");
+  ASSERT_TRUE(edit.has_value()) << edit.error();
+  EXPECT_EQ(lines_from(edit->document),
+            "count lan_out\nmasquerade\n"
+            "drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+            "\nredirect to wan\n\ndefault drop\n");
+  // The next one below it, and a `proxy to` by port alone likewise.
+  auto p = fw::ParseRuleWords({"proxy", "to", "squid", "80"});
+  ASSERT_TRUE(p.has_value());
+  const auto proxy = fw::AddRule(kFirstbootLan, "lan", p->rule, 0, "");
+  ASSERT_TRUE(proxy.has_value()) << proxy.error();
+  EXPECT_GT(proxy->document.find("proxy to squid"),
+            proxy->document.find("masquerade"));
+  // Typed as FWL too.
+  const auto raw = fw::InsertStatements(
+      kFirstbootLan, "lan", 0,
+      "drop if pkt.dst_port == 443 and tls.sni == \"b.example\"");
+  ASSERT_TRUE(raw.has_value()) << raw.error();
+  EXPECT_GT(raw->document.find("b.example"),
+            raw->document.find("masquerade"));
+  EXPECT_LT(raw->document.find("b.example"),
+            raw->document.find("redirect to wan"));
+  // A rule f-l7 does not decide keeps its place among the guarded ones.
+  auto plain = fw::ParseRuleWords({"drop", "tcp", "23", "limit", "5"});
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  const auto kept = fw::AddRule(kFirstbootLan, "lan", plain->rule, 0, "");
+  ASSERT_TRUE(kept.has_value()) << kept.error();
+  EXPECT_LT(kept->document.find("dst_port == 23"),
+            kept->document.find("count lan_out"));
+}
+
 TEST(L7Builder, TheFirstRuleByNameLeavesHeldConnectionsToF7) {
   const std::string doc =
       "zone lan = [lan0]\n@xdp(lan)\n"

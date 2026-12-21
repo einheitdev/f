@@ -1624,11 +1624,21 @@ def _zone_block(model, zone, management_ports, inside, uplink_zone,
       "#    address us and broadcasts instead.",
       "allow if pkt.proto == udp and pkt.dst_port == 67",
     ]
-    for address in _zone_addresses(model, zone):
+    addresses = _zone_addresses(model, zone)
+    for address in addresses:
       out.append(f"allow if pkt.dst_ip == {address}")
+    # The management ports of THE BOX. Without the address the rule
+    # also takes every connection the zone makes to that port anywhere:
+    # HTTPS and SSH from the LAN went up to the kernel, past the
+    # masquerade below, and never came back, and a rule by name on 443
+    # never saw them. A box whose address in the zone is DHCP's has no
+    # address to write here. The rule repeats the one above on purpose:
+    # it is what says the zone is a management zone, to a reader and to
+    # the console (console_listen.h).
     for port in management_ports:
-      out.append(
-        f"allow if pkt.proto == tcp and pkt.dst_port == {port}")
+      guard = f"pkt.proto == tcp and pkt.dst_port == {port}"
+      out += [f"allow if pkt.dst_ip == {address} and {guard}"
+              for address in addresses] or [f"allow if {guard}"]
     out += [
       "",
       "# 2. This zone's own noise stays inside this zone. None of it",
