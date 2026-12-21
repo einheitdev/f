@@ -57,3 +57,17 @@ def test_fd_service_reclaims_a_leftover_before_fd_starts():
          if line.startswith("ExecStartPre=")]
   assert pre == ["ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp"]
   assert unit.index("ExecStartPre=") < unit.index("ExecStart=/usr/bin/fwd")
+
+
+def test_fd_service_starts_f_l7_beside_it():
+  """`set l7 on` reaches fwd, which can start no unit: with nothing
+  else starting f-l7, the first rule by name reset every connection it
+  held."""
+  unit = (pathlib.Path(__file__).resolve().parents[1] / "systemd" /
+          "fd.service").read_text()
+  head = unit.split("[Service]")[0].splitlines()
+  assert "Wants=f-l7.service" in head
+  l7 = (pathlib.Path(__file__).resolve().parents[1] / "systemd" /
+        "f-l7.service").read_text().splitlines()
+  # Ordered after fd, so that fd's start waits on nothing of f-l7's.
+  assert "After=fd.service" in l7

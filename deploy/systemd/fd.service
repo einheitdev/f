@@ -4,6 +4,13 @@ Documentation=https://github.com/einheitdev/f
 After=network-pre.target sys-fs-bpf.mount systemd-networkd.service
 Before=network.target
 Wants=sys-fs-bpf.mount network-pre.target
+# f-l7 runs beside every fd, whether filtering by name is on or not: it
+# holds no privilege and waits for the socket fwd opens with `l7:
+# enabled: true`. `einheit-f set l7 on` and the console turn that on
+# through fwd, which cannot start a unit, so without this line the
+# first rule by name failed closed: nothing would ever decide it.
+# `systemctl mask f-l7` keeps it off.
+Wants=f-l7.service
 ConditionPathIsMountPoint=/sys/fs/bpf
 
 # The restart loop has to terminate, and here is why it is not just

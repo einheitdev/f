@@ -121,8 +121,8 @@ bundle:
 
 # f-l7, which decides the connections a policy's Layer 7 rules hold
 # (`tls.sni`, `http.host`). A policy with such rules is loaded only with
-# `enabled: true`, and then f-l7.service must run too
-# (`systemctl enable --now f-l7`): a held connection waits for f-l7, and
+# `enabled: true`, and f-l7.service must run too, which fd.service starts
+# beside fd: a held connection waits for f-l7, and
 # while f-l7 is gone the zone's `l7_unavailable` decides (closed by
 # default). `mark` is the bit fwd sets on f-l7's raw sockets and the
 # egress programs read as "judged already": a bit nothing else on this
