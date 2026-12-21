@@ -34,6 +34,8 @@ drop
 What a name cannot decide (paths, methods, content) is a proxy's work. `proxy to` hands it the connections and keeps the rest out of its way ([howto/hand-connections-to-your-proxy.md](howto/hand-connections-to-your-proxy.md)):
 
 ```fwl
+zone lan = [lan0]
+zone wan = [wan0]
 upstream inspect { address = 10.0.2.5 port = 8444 }
 
 @xdp(lan)
@@ -41,6 +43,10 @@ allow if conntrack(pkt).state in [established, related] and not l7
 masquerade
 proxy to inspect if pkt.proto == tcp and pkt.dst_port == 443
 redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
 ```
 
 - **With a PROXY protocol v2 header** (the default), which HAProxy, Envoy and Squid read: the client's address, the destination it asked for and the name.
@@ -64,6 +70,7 @@ These are faults of 0.17.0, whether or not you use anything above.
 - **Kubernetes: connections out of the cluster that failed to open now and then.** The node's masquerade held a finished connection's port for a day and tried only 8 ports for a new one. A pod opening TLS connections to one server as fast as it can lost 6 of 2,074; it now loses none of 12,921.
 - **Gateway: a connection reset because another client's ended.** When two LAN clients used the same source port to one server, the second lost its translation as soon as the first was gone. All 16 of 16 such connections were reset, none now.
 - **A gateway that forwarded nothing to a Realtek r8169 uplink.** The kernel drops a frame redirected from native XDP to a driver without `ndo_xdp_xmit`. `fd` now runs generic XDP on the ports that forward to such a driver, and `show zones` says which and why.
+- **A provisioned gateway's LAN could not open HTTPS or SSH connections to the outside.** The policy firstboot wrote handed them to the kernel untranslated. New boxes get the right rules; a box you already have needs two lines changed ([Upgrading](#the-firewall-and-the-appliance)).
 - **Services keep open connections.** A backend that is scaled away or stops being ready keeps the TCP connections it has until they end, as under kube-proxy. They used to be reset, or hung when it was the last backend.
 - **Tagged packets, IPv4 options and IPv6 extension headers** are read through by every policy and by the NAT. A doubly tagged frame used to pass a `default drop`.
 - **IPv6 through `redirect to <zone>` is routed**, with the next hop's MACs and a lower hop limit, where it was bridged.
@@ -85,7 +92,8 @@ The browser terminal's `edit` opens a real editor in a sandbox, and the editor i
 
 - **With the updater**: `einheit-f update check`, `apply`, `confirm`, or Settings, Updates. The update is installed by 0.17.0's updater, which does not wait for dpkg's lock: if it fails at once because apt-daily or unattended-upgrades is running, it puts 0.17.0 back, and you run it again.
 - **With apt**: `sudo apt install ./f-*_0.18.0-1_amd64.deb`, then **`sudo systemctl restart fd`**. The packages do not restart a 0.17.0 `fwd` by themselves, because that takes the firewall off the ports for a moment; until you do, the box runs the old daemon, and `einheit-f set l7 on` needs the new one.
-- **Compile the policy again**: `einheit-f reload firewall`, then `einheit-f confirm`. A restart loads the bundle 0.17.0 compiled, and in it are the old NAT, the old IPv6 forwarding and the old parsing. Tracked connections, translations, learned tables and leases are kept.
+- **On a gateway that firstboot provisioned, change two rules in the LAN's block.** `allow if pkt.proto == tcp and pkt.dst_port == 443`, and the same for 22, take every connection of the LAN to those ports, not only those to the box. Write them for the box's address: `allow if pkt.dst_ip == 192.168.0.1 and pkt.proto == tcp and pkt.dst_port == 443` ([howto](howto/filter-by-name.md#a-gateway-provisioned-before-018)). Without this the LAN has no HTTPS to the outside, and a rule by name on 443 holds nothing.
+- **Compile the policy again**: `einheit-f reload firewall`. It takes effect at once, with no confirm window. A restart loads the bundle 0.17.0 compiled, and in it are the old NAT, the old IPv6 forwarding and the old parsing. Tracked connections, translations, learned tables and leases are kept.
 - **Kernel**: filtering by name and `proxy to` need Linux 6.6 or later. Debian 13's 6.12 is fine.
 - **Off by default**: `l7:` in `fd.yaml`. An existing `fd.yaml` is not changed; without the block it is off. f-l7 is installed with `f-firewall-core` and adds the system group `f-l7`; `fd.service` gains `CAP_NET_RAW`, which `fwd` uses for f-l7's sockets only when it is on.
 - **`$EDITOR` and `$VISUAL` choose nothing any more**, and `nano` is no longer a recommended package: `einheit-f set editor nano`.
