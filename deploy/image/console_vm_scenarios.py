@@ -633,12 +633,17 @@ def update(state, args, ssh_port, console_port):
               check=False).stdout.split() == ["active"] * 3 and
            _xdp_ports(sh) == 2,
            "fd, f-confd and the console run, the policy on both ports")
-  if getattr(args, "key_by_hand", False):
-    # The release's packages carry no repository key until the key
-    # exists (docs/install.md): the walk's own is put where theirs goes.
-    key = (pathlib.Path(args.key_state) / "repo-key" / "key.asc")
-    sh("cat > /usr/share/keyrings/einheit-archive-keyring.asc",
-       stdin=key.read_text())
+
+  def key_by_hand():
+    # The walk's own key where the packages' goes: a release built
+    # before the repository's key existed carries none, and one built
+    # after carries the real key, which an update installs again over
+    # the walk's (docs/install.md).
+    if getattr(args, "key_by_hand", False):
+      key = (pathlib.Path(args.key_state) / "repo-key" / "key.asc")
+      sh("cat > /usr/share/keyrings/einheit-archive-keyring.asc",
+         stdin=key.read_text())
+  key_by_hand()
   c.that(sh("test -s /usr/share/keyrings/einheit-archive-keyring.asc && "
             "echo yes", check=False).stdout.strip() == "yes",
          "the box has the repository's key")
@@ -794,6 +799,7 @@ def update(state, args, ssh_port, console_port):
            " ".join(held))
 
   print(f"{broken}: a new version whose fd does not start")
+  key_by_hand()
   _repo(args, add=broken, break_fd=True)
   out = sh("einheit-f --width 200 update check 2>&1", check=False)
   c.that(broken in out.stdout, f"`update check` finds {broken}",
@@ -823,6 +829,7 @@ def update(state, args, ssh_port, console_port):
          "when systemd gives up on fd", f"{gap:.1f} s")
 
   print(f"{late}: installed and never confirmed")
+  key_by_hand()
   _repo(args, add=late)
   sh("einheit-f update check >/dev/null 2>&1", check=False)
   etc_before = _tree(sh)
