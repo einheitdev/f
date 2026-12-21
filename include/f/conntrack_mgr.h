@@ -147,7 +147,7 @@ auto ConnKindNamed(std::string_view name) -> std::optional<ConnKind>;
 inline constexpr uint32_t kConnTimeoutMaxS = 30 * 86400;
 
 /// What a bundle compiled before `opening` existed gets for an open
-/// TCP flow, at most: the one idle timeout every flow had until 0.18.
+/// TCP flow, at most: the one idle timeout every flow had until 0.17.
 /// Its datapath does not tell a handshake nobody answered from a
 /// session, so the long `tcp_established` cannot be given to it: every
 /// SYN let through would hold a slot for a day.
@@ -155,7 +155,7 @@ inline constexpr uint32_t kConnLegacyTcpS = 300;
 
 /// The idle timeout of each kind of flow, seconds.
 ///
-/// One timeout for everything (300 s, until 0.18) ended every quiet
+/// One timeout for everything (300 s, until 0.17) ended every quiet
 /// SSH and database session through the box, and kept a DNS query
 /// nobody answered as long as a download.
 struct ConnTimeouts {
@@ -178,7 +178,7 @@ struct ConnTimeouts {
   /// pf's `udp.first`: a query nobody answered.
   uint32_t udp = 60;
   /// RFC 4787 REQ-5 recommends five minutes for a NAT's UDP mapping,
-  /// and it is what every flow had here until 0.18.
+  /// and it is what every flow had here until 0.17.
   uint32_t udp_stream = 300;
   /// Linux's `icmp` timeout: an echo and its reply.
   uint32_t icmp = 30;

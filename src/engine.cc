@@ -490,7 +490,7 @@ auto SetConntrack(Engine& e, const std::string& arg) -> std::string {
   }
   const std::string key = arg.substr(0, colon);
   const std::string raw = arg.substr(colon + 1);
-  // `timeout` is the one timeout there was before 0.18: every
+  // `timeout` is the one timeout there was before 0.17: every
   // kind of flow but a closed one, as it meant then.
   const auto kind = ConnKindNamed(key);
   const bool every = key == "timeout";
@@ -1906,7 +1906,7 @@ auto EngineInit(Engine& e,
     e.conntrack.marks = e.zone_bundle.ct_marks;
     if (!e.conntrack.marks && e.conntrack.map_fd >= 0) {
       spdlog::warn(
-          "conntrack: this bundle was compiled before 0.18 and does not "
+          "conntrack: this bundle was compiled before 0.17 and does not "
           "tell an established TCP flow from a SYN nobody answered, so "
           "an idle TCP flow keeps the old {}s timeout whatever "
           "tcp_established says. `einheit-f reload firewall` recompiles "

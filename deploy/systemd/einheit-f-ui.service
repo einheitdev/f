@@ -103,7 +103,7 @@ SupplementaryGroups=f-control
 # by handing fd and f-confd the text over their sockets, and they
 # write /etc/f; there is deliberately no ReadWritePaths here.
 #
-# Until 0.19 there was no line here at all, and none for /etc/f
+# Until 0.17 there was no line here at all, and none for /etc/f
 # either, so under ProtectSystem=strict the packaged dashboard could
 # save no candidate and apply nothing: every page that changes
 # something was read-only on every box the package was installed on,

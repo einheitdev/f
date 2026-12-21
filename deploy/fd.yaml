@@ -65,7 +65,7 @@ log_level: info
 # when the table is full, and says so in the log and in `show
 # conntrack settings`.
 #
-# A file from before 0.18 has one key, `timeout: 300s`, for every kind
+# A file from before 0.17 has one key, `timeout: 300s`, for every kind
 # of flow. That shipped value is no longer read; a `timeout:` somebody
 # changed still applies to every kind that has no key of its own.
 conntrack:

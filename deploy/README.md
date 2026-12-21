@@ -179,7 +179,7 @@ The unit grants `fd` the smallest cap set that supports the BPF program lifecycl
 | `CAP_SYS_RESOURCE` | Older kernels (≤ 5.10) need this to uplift `RLIMIT_MEMLOCK`; newer kernels ignore it |
 | `CAP_CHOWN` | One call: giving `/run/f/control.sock` to the control group. root without it may only give a file to a group root is in |
 
-`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` names the four locations it must write to: `/sys/fs/bpf`, `/var/lib/f`, `/var/log/f`, and `/etc/f`, its own configuration, where it is the one writer of the policy source a client hands it, a writable table's file, the change rules and `fd.yaml`. (Until 0.19 `/etc/f` was missing, and under the unit every one of those failed with `Read-only file system`.)
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` names the four locations it must write to: `/sys/fs/bpf`, `/var/lib/f`, `/var/log/f`, and `/etc/f`, its own configuration, where it is the one writer of the policy source a client hands it, a writable table's file, the change rules and `fd.yaml`. (Until 0.17 `/etc/f` was missing, and under the unit every one of those failed with `Read-only file system`.)
 
 ## Troubleshooting cold-boot
 

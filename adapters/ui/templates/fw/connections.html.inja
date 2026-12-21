@@ -46,7 +46,7 @@
       <div class="c-form">
         <p class="c-hint" id="ct-fill"><span class="c-word" data-state="{{ ct.fill.state }}">{{ ct.fill.words }}</span>{% if ct.fill.v6 != "" %}, {{ ct.fill.v6 }}{% endif %}, swept every {{ ct.gc_interval_s }}s.{% if ct.fill.pressure != "" %} {{ ct.fill.pressure }}{% endif %}{% if not ct.enabled %} The loaded policy tracks no connections, so nothing uses these yet.{% endif %}</p>
 {% if not ct.marks %}
-        <p class="c-hint" data-state="warn" id="ct-marks">The loaded policy was compiled before 0.18 and does not tell an established TCP flow from a SYN nobody answered, so tcp-established is held to the old timeout until the policy is applied again.</p>
+        <p class="c-hint" data-state="warn" id="ct-marks">The loaded policy was compiled before 0.17 and does not tell an established TCP flow from a SYN nobody answered, so tcp-established is held to the old timeout until the policy is applied again.</p>
 {% endif %}
 {% if may_admin %}
         <div class="c-fields" id="ct-kinds">

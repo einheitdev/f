@@ -325,7 +325,7 @@ auto ParseConfigString(std::string_view yaml)
     if (auto n = c["timeout"]; n) {
       duration(n, "conntrack.timeout", 1, kConnTimeoutMaxS,
                cfg.conntrack_timeout_s);
-      // The one timeout of every kind of flow, before 0.18. A file
+      // The one timeout of every kind of flow, before 0.17. A file
       // that still says the shipped 300 s says nothing: its box gets
       // the per-kind defaults. A value somebody chose still applies
       // to every kind, as it did, until a kind has a key of its own.

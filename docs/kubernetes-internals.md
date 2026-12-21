@@ -2,7 +2,7 @@
 
 How f works as a cluster's CNI, and the evidence that it does. [kubernetes.md](kubernetes.md) is the user guide: installing, settings, operating, limits. This page is the long form behind it. Where a topic is in both, the heading is the same. Words such as fd, zone, uplink, bundle and identity are in the [glossary](glossary.md).
 
-What is new in 0.15 is marked *since 0.15*.
+What is new in 0.18 is marked *since 0.18*.
 
 ## What runs where
 
@@ -542,7 +542,7 @@ A node leaves the tail out (`translate._firewall_partial`, `Plan.firewall_partia
 
 ### FirewallPolicy by name beside `tls`
 
-*Since 0.18* (branch `l7/fw-fqdn-together`). With an FQDNPolicy's `tls` on the node too, both are decided at the one park of the pods' `@tc_ingress` (`translate._sni_lines` with the FirewallPolicies' tails):
+*Since 0.18*. With an FQDNPolicy's `tls` on the node too, both are decided at the one park of the pods' `@tc_ingress` (`translate._sni_lines` with the FirewallPolicies' tails):
 
 ```
 allow if conntrack(pkt).state in [established, related] and not l7
@@ -569,7 +569,7 @@ Why it was one or the other before: the only place f-l7 holds a pod's connection
 
 **What it costs.** A connection a NetworkPolicy admits to a port the FQDNPolicy's `tls` holds is now held too (the hold predicate is the ports of both; alone, the FQDNPolicy admitted it before the park), and fails closed while f-l7 is gone. On the widest shape (dual-stack, both ipBlock families, NodePorts, drop events, flow records, eight sets of names and the `fwl7` policy; `agent/tests/test_stack_budget.py`, `-sni-fwl7`): the pods' `@tc_ingress` at 480 bytes on 6.6 and 448 on 6.12 (400 and `fwl_l7_tc_sum`'s 40), within the 32 bytes kept, as the `fwl7` shape alone; the tail's lookups are those the egress check makes already. Maps: 64 of the 64 a program may use, the union of what each costs alone (62 each on that shape: the policy's selector and fed table, and `pol_sni` and `sni_ports`), the tail adding none. A FirewallPolicy whose head reads one more table than `fwl7`'s, beside `tls` on that widest shape, would be past the verifier's bound and refused at load; a narrower shape has room.
 
-**Drops by name.** f-l7 reports a deny with the rule's index in the block; `fd` names it from the pods' `@tc_ingress` (through 0.17 only from an `@xdp` zone's rules, so a pods drop by name carried no rule), the comment above it names the FirewallPolicy, and `f-agent drops` keeps the name.
+**Drops by name.** f-l7 reports a deny with the rule's index in the block; `fd` names it from the pods' `@tc_ingress`, the comment above it names the FirewallPolicy, and `f-agent drops` keeps the name.
 
 **The stack and the maps.** The widest shape with a policy by name (a head reading its selector and a fed table, an allow carried into four rules by name of every form: `agent/tests/test_stack_budget.py`, `fwl7`) leaves the pods' `@tc_ingress` at 480 bytes on 6.6 and 464 on 6.12 (416 and `fwl_l7_tc_sum`'s 40), and at 61 maps of the 64 a program may use, as with eight FQDNPolicy name sets; the rules by name read no map, the head its selector and its tables. Without the carried fed table, 448 / 432, as one rule by name.
 
@@ -577,13 +577,13 @@ Why it was one or the other before: the only place f-l7 holds a pod's connection
 
 ### Handing connections to a proxy
 
-The user's side is [kubernetes.md § Handing connections to a proxy](kubernetes.md#handing-connections-to-a-proxy). *Since 0.18* (branch `l7/proxy-to-k8s`). It is fwl's `proxy to` at an endpoints zone ([FWL_V04_SPEC.md § Handing a connection to a proxy](FWL_V04_SPEC.md#handing-a-connection-to-a-proxy-proxy-to), "At an endpoints zone"), written by the agent for a FirewallPolicy, on the gateway's machinery (§ 12 of the design: the terminate step, the `sk_lookup` program, the policy route, fwd's listeners and broker, f-l7's relay and PROXY v2).
+The user's side is [kubernetes.md § Handing connections to a proxy](kubernetes.md#handing-connections-to-a-proxy). *Since 0.18*. It is fwl's `proxy to` at an endpoints zone ([FWL_V04_SPEC.md § Handing a connection to a proxy](FWL_V04_SPEC.md#handing-a-connection-to-a-proxy-proxy-to), "At an endpoints zone"), written by the agent for a FirewallPolicy, on the gateway's machinery (the terminate step, the `sk_lookup` program, the policy route, fwd's listeners and broker, f-l7's relay and PROXY v2).
 
 **Where in a cluster, and why there.** Two places were candidates: a pod's egress handed to an in-cluster proxy (an egress gateway, Squid), and north-south TLS passthrough by SNI for the Gateway API's `TLSRoute` (below, built since on a listener behind a Service rather than this terminate step). The first is built: it is where the park already is (the pods' `@tc_ingress`, after the Services translation and the NetworkPolicy checks), it needs no new f-l7 action (the gateway's proxy leg as it is), and the proxy is the user's, so f stays no proxy. The second needed the terminate step at the uplink, a new f-l7 action and a controller; it was built otherwise ([Gateway API TLSRoute](#gateway-api-tlsroute)).
 
 **What the agent writes** (`agent/f_agent/firewall.py`, "Handing connections to a proxy"; `translate._proxy_modes`). A FirewallPolicy's `proxy to` is a rule by name of its tail, emitted after the drops by name above it as `proxy to <prefix>_<upstream> if <the selected pods' addresses> and not (<each allow above it f-l7 reads>) and (<its condition>)`, with `upstream <prefix>_<upstream> { address = <the ClusterIP or address> port = <port> }` among the declarations. While a node hands connections over, the selected pods' address tables (`<prefix>_l7src`, `<prefix>_l7src6`) are not `l7_only`: the datapath reads them in the terminate predicate, so only those pods are terminated. The terminate predicate is the rule's packet part as the datapath reads it (fwl's rule 9 at an endpoints zone): the sources, the carried allows, the ports and the destination's addresses, so a connection the rule cannot take is parked or passed as without it, from the pod's address. A terminated connection is decided by f-l7 on the drops by name first, then the `proxy to`, then the rest of the node's rules by name: the later FirewallPolicies' tails, an FQDNPolicy's sets of names (every FirewallPolicy's tail comes before them), and the datapath tail, whose pick the terminate step keeps in the connection's `TERMINATE` entry (`l7_copies`, the tail's entry plus one) since a terminated connection makes no copy events; f-l7 reads it when it accepts the connection. What is allowed is connected onward from the node (below).
 
-**The onward leg, from the node** (branch `l7/proxy-k8s-names`). A terminated connection f-l7 allows needs a second TCP connection to the destination the pod asked for. Three places it could come from were weighed:
+**The onward leg, from the node**. A terminated connection f-l7 allows needs a second TCP connection to the destination the pod asked for. Three places it could come from were weighed:
 
 1. *From the pod's address* (`IP_TRANSPARENT`, as at a gateway): the destination sees the pod. Its replies are addressed to the pod, and the node forwards them to the pod's veth, so each place a reply to a pod can enter the node would need a server-facing check before routing that makes the reply local by the terminate mark: the uplink's `@tc_ingress` after its reverse translation, the tunnel's and WireGuard's devices, and other pods' `@tc_ingress` on the same node. At the pods' `@tc_egress`, where every reply passes last, routing has already chosen the veth, and turning a packet back into an ingress there (`bpf_redirect` with `BPF_F_INGRESS`, to the veth or `lo`) meets the node's reverse-path filter with a source that is not routed by that device (kind_l7's nodes run strict `rp_filter`, and f does not change `all`). The leg's own packets, a node socket's with a pod's source, would also need the tunnel's identity stamp and the uplink's masquerade, which today read only what a pod's veth sent. Four objects changed, three routings and both families to prove, for a destination that is the node's address anyway for most egress.
 2. *Park first, take over later*: hold the connection as a parked one (the real server's handshake), read the name, and either release it, as the park does today, or hand it to f-l7 by rebuilding the client's side in an accepted socket with `TCP_REPAIR` (fwd, which has the capability): the sequence numbers, window scale, MSS, SACK and timestamp offset of both ends, read by the park and the server-facing check, kept per flow, and the server's half reset. The direct connections would then keep the pod's address and never be relayed, but the state to keep is more than conntrack's entry holds (a map in both pods objects, past the 64 on the widest shape), and a takeover that gets one option wrong stalls the connection.
@@ -640,7 +640,7 @@ A delta costs the change, not the cluster: about 190 bytes and 30 µs of f-l7's 
 
 ### Gateway API TLSRoute
 
-The user's side is [kubernetes.md § Gateway API: TLS passthrough](kubernetes.md#gateway-api-tls-passthrough). *Since 0.18* (branch `l7/tlsroute`). A connection to a Gateway's TLS listener in `Passthrough` mode is accepted on a node, its ClientHello's name read, a backend picked by the routes and their weights, and its bytes sent on to the backend unchanged.
+The user's side is [kubernetes.md § Gateway API: TLS passthrough](kubernetes.md#gateway-api-tls-passthrough). *Since 0.18*. A connection to a Gateway's TLS listener in `Passthrough` mode is accepted on a node, its ClientHello's name read, a backend picked by the routes and their weights, and its bytes sent on to the backend unchanged.
 
 **Where the connection is held, and decided.** Not at the park. The park lets a held connection's handshake go to the real server and decides allow or deny on the first bytes; a Gateway's address has no server behind it until the name has chosen one, and the name comes after the handshake. So the connection is accepted by a socket on the node (the socket path of `proxy to`, design § 12), f-l7 reads the ClientHello on it, and the decision is a backend, not a verdict. Three ways to the socket were weighed:
 

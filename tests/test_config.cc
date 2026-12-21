@@ -509,7 +509,7 @@ TEST(ConntrackConfigTest, EachKindHasItsOwnKey) {
 }
 
 TEST(ConntrackConfigTest, TheShippedOldTimeoutSaysNothing) {
-  // Every fd.yaml before 0.18 carries `timeout: 300s`. Read as "every
+  // Every fd.yaml before 0.17 carries `timeout: 300s`. Read as "every
   // kind", an upgraded box would keep ending idle sessions at 300 s.
   auto cfg = ParseConfigString("conntrack:\n  timeout: 300s\n");
   ASSERT_TRUE(cfg.has_value());

@@ -135,7 +135,7 @@ A client tells `fd` what the change went through (reviewed or not, what the test
 
 What `fd` cannot see it cannot judge. Whether a diff was really read and whether the tests really passed is the client's word. The rules bind what the console and `einheit-f` do; they are not a defence against somebody who can open the control socket and is willing to lie to it. That somebody can already load any policy.
 
-**The system configuration is judged by `f-confd` too** (*since 0.19*). It reads the rules for every apply it is asked for and refuses with the rule's own sentence. Whether the apply has a window, and of what length, it knows itself; that the diff was shown and what the change is for it is told by the client with the commit (`evidence` and `comment`), and a client that says nothing has reviewed nothing. `confirm`, `rollback` and the deadline's own revert are ways out of a change and are never refused by a rule. Through 0.18 only `einheit-f` and the console judged a system change, so a request made by hand was held to nothing.
+**The system configuration is judged by `f-confd` too** (*since 0.17*). It reads the rules for every apply it is asked for and refuses with the rule's own sentence. Whether the apply has a window, and of what length, it knows itself; that the diff was shown and what the change is for it is told by the client with the commit (`evidence` and `comment`), and a client that says nothing has reviewed nothing. `confirm`, `rollback` and the deadline's own revert are ways out of a change and are never refused by a rule. Through 0.16 only `einheit-f` and the console judged a system change, so a request made by hand was held to nothing.
 
 ### What is not bound
 

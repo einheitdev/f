@@ -1147,7 +1147,7 @@ auto RenderConntrackSettings(const Response& resp, Renderer& renderer)
         scale / 10);
   }
   if (!marks) {
-    out << "the loaded policy was compiled before 0.18 and does not "
+    out << "the loaded policy was compiled before 0.17 and does not "
            "tell an established TCP flow from a SYN nobody answered, "
            "so tcp-established is held to the old timeout: `reload "
            "firewall` recompiles it\n";
@@ -8781,7 +8781,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "did, or a RST), `udp` (seen one way), `udp-stream` "
              "(seen both ways), `icmp`, `other`. `timeout` sets all "
              "of them but `tcp-closed`, as the one timeout there was "
-             "before 0.18 did.\n\n"
+             "before 0.17 did.\n\n"
              "`show conntrack settings` lists them and how full the "
              "table is. Above 60% full the sweep shortens every "
              "timeout until it is not.";

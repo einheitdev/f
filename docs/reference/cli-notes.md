@@ -13,7 +13,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
 
-One limit is `f-confd`'s: a system window cannot be extended, and the command says so when it meets it. (Until 0.19 the first revision a box ever recorded could also not be reverted by hand, only by its deadline.)
+One limit is `f-confd`'s: a system window cannot be extended, and the command says so when it meets it. (Until 0.17 the first revision a box ever recorded could also not be reverted by hand, only by its deadline.)
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
 
@@ -146,7 +146,7 @@ A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps o
 
 **A day and not longer**, because the table is a fixed 65,536 flows of each address family. When it is full a new flow is not tracked and the answers to it are dropped by any rule that asks for `established`: connections that were open go on, new ones hang, and `show status` reads `65536 flows`. So the sweep gives ground before that: above 60% full it applies a falling share of every timeout, a third of it when the table is full (`show conntrack settings` shows the share under NOW, and `fd` logs when it starts and stops). What a full table then holds is what was most recently used.
 
-**What the kinds cannot tell.** A translated UDP flow counts as a stream from its first packet, and so does a UDP flow this box itself starts: both are recorded where no answer is seen. The datapath checks no TCP sequence numbers, so `tcp-opening` ends when the side that sent the SYN sends anything without one. A policy compiled before 0.18 does not mark `tcp-opening` at all, and until it is recompiled (`reload firewall`) `fd` holds `tcp-established` to the old 300 s, and both `show` commands say so.
+**What the kinds cannot tell.** A translated UDP flow counts as a stream from its first packet, and so does a UDP flow this box itself starts: both are recorded where no answer is seen. The datapath checks no TCP sequence numbers, so `tcp-opening` ends when the side that sent the SYN sends anything without one. A policy compiled before 0.17 does not mark `tcp-opening` at all, and until it is recompiled (`reload firewall`) `fd` holds `tcp-established` to the old 300 s, and both `show` commands say so.
 
 `clear conntrack flow <proto> <address[:port]> <address[:port]>` forgets one flow, named as `show conntrack` lists it and in either direction; `clear conntrack all` forgets every flow. The next packet of a forgotten TCP connection reads `invalid`, so under a stateful policy the connection is cut, yours to the box included. A translated flow's NAT mapping is freed by the next sweeps, as for any flow that ended.
 

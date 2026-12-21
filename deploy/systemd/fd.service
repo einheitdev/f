@@ -118,7 +118,7 @@ SystemCallArchitectures=native
 # (a confirmed reload that carries the text, and the revert that puts
 # the old text back), a writable table's `source`, the change rules,
 # and fd.yaml for `set log level`, `set autoreload` and the conntrack
-# timeouts. Until 0.19 it was not listed here, so under this unit
+# timeouts. Until 0.17 it was not listed here, so under this unit
 # every one of those answered "Read-only file system": a log level
 # was "applied, NOT persisted", `set change-rule` failed, and a table
 # kept under /etc/f/tables could not be written. Nothing saw it,

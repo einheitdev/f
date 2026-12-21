@@ -79,7 +79,7 @@ On an appliance (the `.deb`, or an image built from the same set) the console is
 
 `www-data`, with the supplementary group `f-control` (on the unit, not on the account), one capability (`CAP_NET_BIND_SERVICE`, for ports 443 and 80), `NoNewPrivileges`, and `ProtectSystem=strict`: the whole file system is read-only to it except `/var/lib/f/ui` (`StateDirectory=f/ui`, mode `0750`), its own state: each user's candidates, the record of the pending change, the change log and preferences. It has a private `/tmp` and sees no home directory.
 
-**It writes nothing under `/etc/f`.** *Since 0.19* every change it makes is text handed to a daemon over that daemon's socket, and the daemon decides what is written:
+**It writes nothing under `/etc/f`.** *Since 0.17* every change it makes is text handed to a daemon over that daemon's socket, and the daemon decides what is written:
 
 | what changes | who writes it | how the console asks |
 |---|---|---|
@@ -91,16 +91,16 @@ On an appliance (the `.deb`, or an image built from the same set) the console is
 | `/etc/f/tls/console.crt`, `console.key` | `f-confd` | `ui_tls_install` |
 | `/etc/f/ssh/keys.json` (SSH keys) | `f-confd` | `ssh_key_add`, `ssh_key_delete` with the key's text or its fingerprint |
 
-Through 0.18 the console wrote `rules.fw`, the tests and `system.yaml` itself, and took `einheit-f`'s configure lock in `/var/lib/f/policy`. The packaged unit never let it: it had no state directory and no write access to `/etc/f`, so on every installed box every page that changes something was read-only, while every test ran the console as root and passed. The tests now run it as the unit does ([dashboard.md § Testing it](dashboard.md#testing-it)).
+Through 0.16 the console wrote `rules.fw`, the tests and `system.yaml` itself, and took `einheit-f`'s configure lock in `/var/lib/f/policy`. The packaged unit never let it: it had no state directory and no write access to `/etc/f`, so on every installed box every page that changes something was read-only, while every test ran the console as root and passed. The tests now run it as the unit does ([dashboard.md § Testing it](dashboard.md#testing-it)).
 
 ### What its user can make the daemons do
 
-Whoever controls the console's process (a logged-in admin through its pages, or an attacker who has taken the process over) has what the group `f-control` has. That is, and was before 0.19, **full control of the firewall**: load any policy, change any table, stop `fd`, and change the box's addresses, zones and services through `f-confd`. 0.19 does not make that smaller. What it changes:
+Whoever controls the console's process (a logged-in admin through its pages, or an attacker who has taken the process over) has what the group `f-control` has. That is, and was before 0.17, **full control of the firewall**: load any policy, change any table, stop `fd`, and change the box's addresses, zones and services through `f-confd`. 0.19 does not make that smaller. What it changes:
 
 - **Nothing in a request is a path the caller chooses, except within the policy's own directory.** `fd` writes only a `.fw` file directly in the policy's directory and a `.pkt` file in its `tests/` (`IsPolicySourcePath`), at most 8 MiB in one request. `f-confd`'s three verbs name no path at all: the one system configuration, the one accounts file, the one certificate.
 - **Size caps, before anything is parsed:** 1 MiB for a system configuration, 64 KiB each for a certificate chain and a key, 4 MiB for a policy candidate in the console.
 - **Checked before anything is replaced, where the daemon can check:** a system configuration is parsed and validated on this box (the model's rules and the feature switches) before it is kept, and again at the apply; a certificate and key must parse, belong together and not have expired. A policy is the exception, said plainly: `fd` writes the file, compiles it, and puts the previous text back if the compile fails. The running policy never changes for a text that does not compile, and the console runs `fwl check` on its copy first, but for the length of a compile the file holds text nobody has validated.
-- **`f-confd` holds the change rules itself.** Through 0.18 `review`, `comment`, `confirm-required` and the window's range were checked for a system change by the two clients only, so a request made by hand was held to nothing. The daemon now judges every apply (`SystemCommitGuard`), from what it knows itself (whether there is a window, and its length) and what the client says of the rest.
+- **`f-confd` holds the change rules itself.** Through 0.16 `review`, `comment`, `confirm-required` and the window's range were checked for a system change by the two clients only, so a request made by hand was held to nothing. The daemon now judges every apply (`SystemCommitGuard`), from what it knows itself (whether there is a window, and its length) and what the client says of the rest.
 - **The first account is not the console's to make.** `ui_setup` creates one admin, on a box that has none, for a caller that names the setup code. A process that has the socket and not the code can make no account; once an account exists the verb refuses whatever it is told.
 
 What it does **not** fix: `fd` and `f-confd` still check no role. The roles (viewer, operator, admin) are the console's own, checked on every route in the console's process, so they bind a person using the pages and not a process that has the socket. A stolen `www-data` with the group is root on the firewall, as before. Two smaller things a holder of the socket can do that are new: fill `/var/lib/f/confd/snapshots` with staged configurations (each is validated and at most 1 MiB; nothing prunes them), and replace the console's certificate.

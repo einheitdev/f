@@ -82,7 +82,7 @@ enum class Cmd : uint8_t {
   /// Change one conntrack idle timeout or the GC sweep interval.
   /// Payload is "<kind>:<seconds>" (a `ConnKindName`:
   /// `tcp_established`, `udp_stream` ...), "gc_interval:<seconds>",
-  /// or "timeout:<seconds>", which until 0.18 was the one timeout
+  /// or "timeout:<seconds>", which until 0.17 was the one timeout
   /// there was and still sets every kind but `tcp_closed`.
   ///
   /// Runtime, because the case that needs it is a table filling up

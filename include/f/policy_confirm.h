@@ -164,7 +164,7 @@ auto ParseConfirmRequest(std::string_view payload)
     -> std::expected<ConfirmRequest, std::string>;
 
 /// What an apply with no window says (`Cmd::kReloadProg`): nothing,
-/// which is what every client before 0.18 sends, or `{"who": "",
+/// which is what every client before 0.17 sends, or `{"who": "",
 /// "comment": "", "evidence": {...}}`.
 auto ParsePlainRequest(std::string_view payload) -> sysconfig::ChangeFacts;
 /// Whether a `Cmd::kReloadProg` payload says the reload puts back what
