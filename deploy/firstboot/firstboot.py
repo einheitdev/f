@@ -78,6 +78,10 @@ SUPERSEDED_KEYS = {
   "dns": "use `system.services.dns`, which binds to a zone",
 }
 DEFAULT_MANAGEMENT_PORTS = [22, 443]
+# An inside zone's management rule, for one port: the box's own
+# addresses only (`pkt.to_box`), so that the zone's connections to that
+# port elsewhere reach the masquerade.
+TO_BOX_MANAGEMENT = "pkt.to_box and pkt.proto == tcp and pkt.dst_port == {port}"
 # The factory gateway: what an appliance with two ports or more is
 # when nobody told it anything. The first port, by name, is the
 # uplink and asks for an address; the second is the LAN, with this
@@ -1624,21 +1628,26 @@ def _zone_block(model, zone, management_ports, inside, uplink_zone,
       "#    address us and broadcasts instead.",
       "allow if pkt.proto == udp and pkt.dst_port == 67",
     ]
+    # Everything else to the box itself (DNS, NTP, ping): by its static
+    # address in the zone, or, where the zone has none (DHCP's, or
+    # `addressing: external`), by `pkt.to_box`, the addresses the
+    # kernel lists for the box, which fwd keeps.
     addresses = _zone_addresses(model, zone)
     for address in addresses:
       out.append(f"allow if pkt.dst_ip == {address}")
-    # The management ports of THE BOX. Without the address the rule
-    # also takes every connection the zone makes to that port anywhere:
-    # HTTPS and SSH from the LAN went up to the kernel, past the
-    # masquerade below, and never came back, and a rule by name on 443
-    # never saw them. A box whose address in the zone is DHCP's has no
-    # address to write here. The rule repeats the one above on purpose:
-    # it is what says the zone is a management zone, to a reader and to
-    # the console (console_listen.h).
+    if not addresses:
+      out.append("allow if pkt.to_box")
+    # The management ports of THE BOX, on any of its addresses. By port
+    # alone (0.17.0) the rule also took every connection the zone made
+    # to that port anywhere: HTTPS and SSH from the LAN went up to the
+    # kernel, past the masquerade below, and never came back, and a
+    # rule by name on 443 never saw them. One form whatever the zone's
+    # addressing, and the one the upgrade rewrites 0.17.0's lines to
+    # (`fwl upgrade-policy`). The rule repeats the one above on purpose: it
+    # is what says the zone is a management zone, to a reader and to the
+    # console (console_listen.h).
     for port in management_ports:
-      guard = f"pkt.proto == tcp and pkt.dst_port == {port}"
-      out += [f"allow if pkt.dst_ip == {address} and {guard}"
-              for address in addresses] or [f"allow if {guard}"]
+      out.append(f"allow if {TO_BOX_MANAGEMENT.format(port=port)}")
     out += [
       "",
       "# 2. This zone's own noise stays inside this zone. None of it",

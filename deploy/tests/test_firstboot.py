@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent
@@ -452,7 +453,7 @@ def test_the_inside_zones_https_and_ssh_leave_through_the_uplink(
   root, _, _, _ = full_run(tmp_path, GATEWAY)
   lan = policy_text(root).split("@xdp(lan)")[1]
   for port in (22, 443):
-    assert (f"allow if pkt.dst_ip == 10.10.0.1 and pkt.proto == tcp "
+    assert (f"allow if pkt.to_box and pkt.proto == tcp "
             f"and pkt.dst_port == {port}\n") in lan
     assert (f"allow if pkt.proto == tcp and pkt.dst_port == {port}\n"
             ) not in lan
@@ -910,8 +911,67 @@ def test_the_inside_zone_still_admits_them():
   """Safe is not the same as unreachable — the box is still managed,
   from the side of it that is not the internet."""
   lan = _block(_gateway_policy(), "lan")
-  assert "allow if pkt.proto == tcp and pkt.dst_port == 22" in lan
-  assert "allow if pkt.proto == tcp and pkt.dst_port == 443" in lan
+  assert "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22" \
+    in lan
+  assert "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443" \
+    in lan
+
+
+def _inside(address, addressing=None):
+  """A gateway whose `lan` port has `address` (None: no key, as under
+  `addressing: external`), and its policy."""
+  lan = {"zone": "lan"}
+  if address is not None:
+    lan["address"] = address
+  model = {"zones": {"lan": {}, "wan": {}},
+           "interfaces": {"p0": lan,
+                          "p1": {"zone": "wan", "address": "dhcp"}}}
+  if addressing is not None:
+    model["addressing"] = addressing
+  return firstboot.render_policy(model, uplink_zone="wan", when=WHEN)
+
+
+_INSIDE = {"static": ("10.10.0.1/24", None), "dhcp": ("dhcp", None),
+           "external": (None, "external")}
+
+
+@pytest.mark.parametrize("shape", sorted(_INSIDE))
+def test_an_inside_zone_manages_the_box_by_its_own_addresses(shape):
+  """One form for the management ports whatever the zone's addressing:
+  `pkt.to_box`, the addresses fwd lists for the box. A zone with a
+  static address keeps the rule for everything else to that address;
+  one without (DHCP's, or the host's under `addressing: external`)
+  gets `allow if pkt.to_box`, so its DNS and NTP to the box are the
+  box's and are not masqueraded out of the uplink."""
+  policy = _inside(*_INSIDE[shape])
+  lan = _block(policy, "lan")
+  rules = [ln for ln in lan.splitlines() if ln and not ln.startswith("#")]
+  to_box = ["allow if pkt.dst_ip == 10.10.0.1"] if shape == "static" \
+    else ["allow if pkt.to_box"]
+  assert rules[:6] == [
+    "xdp(lan)", "count lan_total",
+    "allow if pkt.proto == udp and pkt.dst_port == 67", *to_box,
+    "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22",
+    "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443"]
+  assert rules.index("masquerade") > 5
+
+
+@pytest.mark.parametrize("shape", sorted(_INSIDE))
+def test_an_inside_zones_policy_draws_no_warning(shape):
+  """No firstboot policy is one the NAT-bypass warning (or any other)
+  is said of."""
+  program = _analyze(_inside(*_INSIDE[shape]))
+  assert [w.format() for w in program.warnings] == []
+
+
+@pytest.mark.parametrize("shape", sorted(_INSIDE))
+def test_the_console_still_finds_the_management_zone(shape):
+  """console_listen.cc's `AdmitsPort` reads an `allow` line with `tcp`
+  and `dst_port == 443`: the to-box form is one."""
+  lan = _block(_inside(*_INSIDE[shape]), "lan")
+  line = next(ln for ln in lan.splitlines() if "dst_port == 443" in ln)
+  assert line.startswith("allow") and " tcp " in f" {line} "
+  assert line.endswith("pkt.dst_port == 443")
 
 
 def test_a_box_with_no_uplink_keeps_its_management_ports():
@@ -1002,7 +1062,8 @@ def test_an_unprovisioned_appliance_is_a_gateway_on_192_168_0_1(tmp_path):
   wan = policy.split("@xdp(wan)", 1)[1].split("@xdp(lan)", 1)[0]
   # The LAN reaches the box and leaves through the uplink; the uplink
   # admits nothing for management.
-  assert ("allow if pkt.dst_ip == 192.168.0.1 and pkt.proto == tcp "
+  assert "allow if pkt.dst_ip == 192.168.0.1\n" in lan
+  assert ("allow if pkt.to_box and pkt.proto == tcp "
           "and pkt.dst_port == 443") in lan
   assert "allow if pkt.proto == udp and pkt.dst_port == 67" in lan
   assert "\nmasquerade\n" in lan and "\nredirect to wan\n" in lan

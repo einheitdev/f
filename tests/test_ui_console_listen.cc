@@ -76,6 +76,28 @@ TEST(ConsoleListen, ARuleForTheBoxsAddressAdmitsThePortToo) {
   EXPECT_EQ(c.zone, "lan");
 }
 
+// What firstboot writes since 0.18 for any inside zone, and what the
+// upgrade rewrites 0.17.0's port-only lines to: the box's own addresses,
+// whichever they are, so a LAN addressed by DHCP is found too.
+TEST(ConsoleListen, ARuleForTheBoxsOwnAddressesAdmitsThePort) {
+  const std::string policy =
+      "zone wan = [eth0]\nzone lan = [lan0]\n"
+      "@xdp(wan)\ndefault drop\n"
+      "@xdp(lan)\nallow if pkt.to_box\n"
+      "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22\n"
+      "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443\n"
+      "masquerade\nredirect to wan\ndefault drop\n";
+  const auto zones = ListenZones(policy, 443);
+  ASSERT_EQ(zones.size(), 2U);
+  EXPECT_TRUE(zones[1].admits);
+  EXPECT_FALSE(zones[1].uplink);
+  const auto c = ChooseListen(
+      policy, 443, true,
+      Addresses({{"eth0", {"203.0.113.7"}}, {"lan0", {"10.9.0.77"}}}));
+  EXPECT_EQ(c.address, "10.9.0.77");
+  EXPECT_EQ(c.zone, "lan");
+}
+
 TEST(ConsoleListen, AnUplinkThatAdmitsThePortIsStillNotChosen) {
   std::string policy = kGenerated;
   const std::string ssh = "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
