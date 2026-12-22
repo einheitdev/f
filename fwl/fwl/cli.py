@@ -9,6 +9,8 @@ Subcommands:
                            loop, against F where a case embeds none.
   split <file> <dir>       A one-file policy as a policy directory.
   join <dir>               A policy directory as one file.
+  upgrade-policy           Rewrite what 0.17.0's firstboot wrote for a
+                           gateway's management ports.
   version                  Print version.
 
 Every <file> may be a policy directory (`main.fw` and the files it
@@ -27,7 +29,7 @@ from . import (
   accel,
   __version__, analyzer, ast, emitter, l7_explain, l7park, l7ruleset,
   log_abi, parser,
-  pkt, policydir, rulemeta, runner, splitter
+  pkt, policy_upgrade, policydir, rulemeta, runner, splitter
 )
 from .errors import FwlException
 
@@ -1206,6 +1208,34 @@ def join(directory: Path, output: Path | None) -> None:
     click.echo(assembled.text, nl=False)
   else:
     output.write_text(assembled.text, encoding="utf-8")
+
+
+@main.command("upgrade-policy")
+@click.option("--config", "config", type=click.Path(path_type=Path),
+              default=policy_upgrade.DEFAULT_CONFIG, show_default=True,
+              help="fwd's fd.yaml, whose `watch.source` is the policy.")
+@click.option("--source", "source", type=click.Path(path_type=Path),
+              default=None, help="The policy (a file or a policy "
+              "directory) instead of the one --config names.")
+@click.option("--update-state", "state", type=click.Path(path_type=Path),
+              default=policy_upgrade.UPDATE_STATE, show_default=True,
+              help="f-update's state: nothing is changed while an "
+              "update waits to be confirmed.")
+def upgrade_policy(config: Path, source: Path | None, state: Path) -> None:
+  """Rewrite the management lines 0.17.0's firstboot wrote.
+
+  `allow if pkt.proto == tcp and pkt.dst_port == 22` (and 443), exactly
+  as written, above a `masquerade` in an @xdp block, become `allow if
+  pkt.to_box and ...`. Every other line stays. The policy is compiled as
+  rewritten first and left alone if it does not compile; each changed
+  file is kept beside it as `<name>.before-0.18`. Says one line for each
+  change, and nothing when there is nothing to change. Exits 0 unless
+  the policy had such lines and could not be rewritten.
+  """
+  result = policy_upgrade.run(config=config, source=source, state=state)
+  for line in result.said:
+    click.echo(line)
+  sys.exit(1 if result.refused else 0)
 
 
 @main.command()

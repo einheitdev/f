@@ -206,6 +206,10 @@ class FakeBox(fu.System):
     # counted by the bundle guard, which then quarantines the bundle,
     # and an fd started with the bundle quarantined does not come up.
     self.trips_guard = False
+    # What `fwl upgrade-policy` answers, and the state file's `pending`
+    # each run of it saw.
+    self.upgrade_answer = (0, "")
+    self.upgrade_saw_pending = []
 
   def now(self):
     return self.t
@@ -363,6 +367,11 @@ class FakeBox(fu.System):
       return 0, ""
     if argv[:2] == ["apt-get", "-s"]:
       return 0, ""
+    if argv[:2] == ["fwl", "upgrade-policy"]:
+      state = argv[argv.index("--update-state") + 1]
+      with open(state, encoding="utf-8") as f:
+        self.upgrade_saw_pending.append(json.load(f).get("pending"))
+      return self.upgrade_answer
     raise AssertionError(f"unexpected command: {cmd}")
 
 @pytest.fixture(name="box")
@@ -473,6 +482,50 @@ def test_confirm_keeps_it(box):
   assert keep == ["f-firewall_0.17.1-1.deb", "f-update"]
   # Expiry after a confirm does nothing.
   assert up.expire()["message"] == "nothing is waiting"
+
+def test_confirm_then_rewrites_what_0170s_firstboot_wrote(box):
+  """`fwl upgrade-policy` is skipped by fd.service's start while the
+  update is checked and waits to be confirmed (the check holds the
+  policy to the one it was): it runs once the update is kept, with the
+  update no longer pending, and what it says is journalled."""
+  fake, up, root = box
+  lines = []
+  up.out = _Lines(lines)
+  fake.upgrade_answer = (0, "/etc/f/rules.fw:76: rewritten ...\n")
+  ask(up, "check")
+  ask(up, "apply")
+  assert not [c for c in fake.calls if c[:2] == ["fwl", "upgrade-policy"]]
+  ask(up, "confirm")
+  runs = [c for c in fake.calls if c[:2] == ["fwl", "upgrade-policy"]]
+  assert runs == [["fwl", "upgrade-policy", "--config",
+                   str(root / "etc/f/fd.yaml"), "--update-state",
+                   str(root / "var/lib/f/update/state.json")]]
+  assert fake.upgrade_saw_pending == [None]
+  assert "f-update: /etc/f/rules.fw:76: rewritten ...\n" in lines
+
+def test_a_confirm_stands_when_the_rewrite_cannot_be_made(box):
+  fake, up, root = box
+  lines = []
+  up.out = _Lines(lines)
+  fake.upgrade_answer = (127, "fwl: not found")
+  ask(up, "check")
+  ask(up, "apply")
+  res = ask(up, "confirm")
+  assert res["outcome"] == "confirmed"
+  assert "f-update: fwl upgrade-policy: exit 127\n" in lines
+
+class _Lines:
+  """A file that keeps what is printed to it."""
+
+  def __init__(self, lines):
+    self.lines = lines
+
+  def write(self, text):
+    if text.strip():
+      self.lines.append(text if text.endswith("\n") else text + "\n")
+
+  def flush(self):
+    pass
 
 def test_no_confirm_rolls_back_with_etc_f_as_it_was(box):
   fake, up, root = box
@@ -793,7 +846,6 @@ def test_status_has_what_the_page_shows(box):
               "security", "phase", "key_present", "feature"):
     assert key in st
   assert st["key_present"] and st["installed"] == "0.17.0-1"
-
 
 def test_a_policy_directory_is_digested_whole(tmp_path):
   """A changed or a new zone file is another policy; the same files are

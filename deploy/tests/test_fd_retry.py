@@ -55,7 +55,11 @@ def test_fd_service_reclaims_a_leftover_before_fd_starts():
   # With full privileges ('+'), and never holding up the start ('-').
   pre = [line for line in unit.splitlines()
          if line.startswith("ExecStartPre=")]
-  assert pre == ["ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp"]
+  assert pre == [
+    "ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp",
+    # The upgrade's rewrite of what 0.17.0's firstboot wrote, as the
+    # unit's own user, never holding up the start either.
+    "ExecStartPre=-/usr/bin/fwl upgrade-policy --config /etc/f/fd.yaml"]
   assert unit.index("ExecStartPre=") < unit.index("ExecStart=/usr/bin/fwd")
 
 

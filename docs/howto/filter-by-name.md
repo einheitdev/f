@@ -15,6 +15,35 @@ filtering by name is on
 
 In the console: Policy, Names, Turn on. Nothing changes for any connection yet: it only lets a policy with rules by name be applied. Until it is on, such a policy is refused, and the refusal says so.
 
+## A gateway provisioned before 0.18
+
+Up to 0.17, firstboot wrote two rules in a gateway LAN's block that take every connection to ports 22 and 443, wherever it goes:
+
+```
+allow if pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.proto == tcp and pkt.dst_port == 443
+```
+
+They were meant for the box itself. A connection they take never reaches the `masquerade` and the `redirect to wan` below, so HTTPS and SSH from the LAN to the outside do not work on such a box, and a rule by name on 443 holds nothing.
+
+The upgrade to 0.18 rewrites them for the box's own addresses, where they are exactly as firstboot wrote them:
+
+```
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+```
+
+`pkt.to_box` is true for a connection to any address the box has, whichever interface holds it and however it got it (static, DHCP), so SSH and the console on the box keep working and everything else to those ports goes on to the masquerade. It happens at the first start of the 0.18 `fwd`: with apt, at `systemctl restart fd` (or the next boot); with the updater, once you confirm the update (`einheit-f update confirm`, or Settings, Updates). Each line it changes is said in fd's journal (after an update, in f-update's: `journalctl -u f-update`):
+
+```
+$ journalctl -u fd | grep rewritten
+/etc/f/rules.fw:76: rewritten for the box's own addresses: `allow if pkt.proto == tcp and pkt.dst_port == 22` -> `allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22` (as it was: /etc/f/rules.fw.before-0.18)
+```
+
+The file as it was is kept beside it (`/etc/f/rules.fw.before-0.18`, or `zones/lan.fw.before-0.18` in a policy directory). The rewritten policy runs from the next reload: `einheit-f reload firewall` (after an update you confirmed, fwd's watcher has already done it). Nothing else is changed: not a line you edited (another port, a comment after it, other spacing), not a block with no `masquerade`, and not a policy that would not compile as rewritten, which is left as it is and said in the journal. In those cases, write the rules yourself as above (Policy, Editor, or `/etc/f/rules.fw` and `einheit-f reload firewall`); `einheit-f check` warns of every `allow` above a `masquerade` that names no destination. The same command does it by hand, and does nothing a second time: `sudo fwl upgrade-policy`.
+
+Keep the 443 rule even where a rule for the box's address stands above it: it tells the console which zone is the LAN it listens on.
+
 ## Block a name
 
 ```

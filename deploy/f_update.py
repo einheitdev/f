@@ -1538,9 +1538,26 @@ class Updater:
       self.log(f"the confirmed version has no kept copy yet: {e}")
     st["pending"] = None
     st["available"] = None
-    return self.finish(st, "confirm", "confirmed",
-                       f"{pending['to']} is kept (it was {pending['from']})",
-                       by, version=pending["to"])
+    out = self.finish(st, "confirm", "confirmed",
+                      f"{pending['to']} is kept (it was {pending['from']})",
+                      by, version=pending["to"])
+    self.upgrade_policy()
+    return out
+
+  def upgrade_policy(self):
+    """What fd.service's start does to a policy an older firstboot
+    wrote (`fwl upgrade-policy`), and skips while an update waits to be
+    confirmed, since the check after the install holds the policy to
+    the one it was: once it is kept, here. fwd's watcher compiles the
+    rewritten policy, as any change to it."""
+    rc, text = self.sys.run(
+      ["fwl", "upgrade-policy", "--config", self.paths.at("/etc/f/fd.yaml"),
+       "--update-state", self.paths.state("state.json")], timeout=120)
+    for line in text.splitlines():
+      if line.strip():
+        self.log(line)
+    if rc not in (0, 1):
+      self.log(f"fwl upgrade-policy: exit {rc}")
 
   def do_rollback_request(self, st, req):
     """`update rollback`: an admin asks for the way back now."""

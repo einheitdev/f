@@ -55,6 +55,16 @@ NotifyAccess=main
 # a program as fd's when it uses fd's own pinned maps, and never
 # detaches anything. '-': it must never hold up the start.
 ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp
+# 0.17.0's firstboot wrote a gateway LAN's management rules by port
+# alone, above its masquerade, which took every connection of the LAN
+# to those ports past the masquerade. This rewrites exactly those lines
+# for the box's own addresses (`pkt.to_box`) where nobody changed them,
+# once, and says so in this unit's journal; on any later start it finds
+# nothing and changes nothing (fwl/fwl/policy_upgrade.py). Before fwd,
+# so that a running fwd's watcher never compiles it under an update
+# that is still being checked; the next reload compiles it. '-': it
+# must never hold up the start.
+ExecStartPre=-/usr/bin/fwl upgrade-policy --config /etc/f/fd.yaml
 ExecStart=/usr/bin/fwd -c /etc/f/fd.yaml run
 
 # Fail closed on the path fd cannot cover from inside itself.
