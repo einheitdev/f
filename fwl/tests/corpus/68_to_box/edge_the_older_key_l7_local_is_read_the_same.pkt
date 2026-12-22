@@ -1,0 +1,13 @@
+name: "a case's l7_local is its box_addresses"
+# l7_local is the key's older name, from when only the Layer 7 park
+# read the box's addresses.
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box
+  default drop
+l7_local: ["10.10.0.1"]
+test_packet:
+  builder: udp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=123)
+expected:
+  compiles: true
+  bpf_action: allow

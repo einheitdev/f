@@ -1,0 +1,17 @@
+name: "HTTPS to the box is taken by the management rule, before the masquerade"
+# What reaches the masquerade here is dropped after it: the allow
+# above it is what passes this connection.
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+  masquerade
+  drop
+box_addresses: ["10.10.0.1", "203.0.113.7"]
+state:
+  nat:
+    masq_ip: "203.0.113.7"
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", src_port=40011, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow

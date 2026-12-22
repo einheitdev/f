@@ -783,6 +783,7 @@ class _ToAst(Transformer):
   def IP6_FIELD(self, tok): return tok
   def PORT_FIELD(self, tok): return tok
   def TCP_FLAG_FIELD(self, tok): return tok
+  def TO_BOX_FIELD(self, tok): return tok
   def ICMP_FIELD(self, tok): return tok
   def ICMP6_FIELD(self, tok): return tok
   def VLAN_FIELD(self, tok): return tok
@@ -1718,7 +1719,8 @@ class _ToAst(Transformer):
     return field
 
   def bool_flag(self, children) -> ast.BoolField:
-    """`pkt.tcp.syn` / `pkt.tcp.ack` as a bare condition primary."""
+    """A bool field as a bare condition primary: a TCP flag
+    (`pkt.tcp.syn`) or `pkt.to_box`."""
     (tok,) = children
     return ast.BoolField(
       field=ast.FieldRef(name=str(tok), span=_span(tok)),

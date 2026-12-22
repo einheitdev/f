@@ -1,0 +1,12 @@
+name: "an IPv6 address that is not the box's"
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box
+  drop if pkt.src_ip6 in ::/0
+  default drop
+box_addresses: ["10.10.0.1", "fd00:10::1"]
+test_packet:
+  builder: tcp6(src_ip="fd00:10::50", dst_ip="fd00:10::2", dst_port=22)
+expected:
+  compiles: true
+  bpf_action: drop

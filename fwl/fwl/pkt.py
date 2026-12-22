@@ -128,10 +128,11 @@ class PktCase:
   # `endpoint_ident`). Neither: none recorded.
   endpoint_addrs: tuple = ()
   sender: str | None = None
-  # Layer 7: the box's own addresses (`ipaddress` objects), as fwd
-  # writes them for the park (`l7_abi.LOCAL_MAPS`), which does not hold
-  # a flow to one of them.
-  l7_local: tuple = ()
+  # The box's own addresses (`ipaddress` objects), as fwd writes them
+  # into `l7_abi.LOCAL_MAPS`: what `pkt.to_box` asks about, and the
+  # flows the Layer 7 park does not hold. The case's `box_addresses`
+  # (`l7_local`, its older name, is read the same).
+  box_addrs: tuple = ()
   # Phase 5 NAT. `nat_masq_ip` is the masquerade source (the WAN IP the
   # `state.nat.masq_ip` block supplies, a 32-bit int) and `nat_mappings`
   # the pre-seeded reply mappings for return-traffic de-NAT: each a tuple
@@ -1800,8 +1801,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # Encapsulation: the key a tunnel device decapsulated the packet with,
   # and the identity a decapsulation stamped on it.
   "tunnel", "carried_ident",
-  # Layer 7: the box's own addresses, which the park holds no flow to.
-  "l7_local",
+  # The box's own addresses, which `pkt.to_box` asks about and the
+  # Layer 7 park holds no flow to; `l7_local` is the older name.
+  "box_addresses", "l7_local",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -2538,26 +2540,32 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     endpoints=endpoints,
     endpoint_addrs=source_addrs,
     sender=sender,
-    l7_local=_parse_l7_local(doc),
+    box_addrs=_parse_box_addresses(doc),
     service_seed=_parse_service_seed(doc),
     affinity_seed=_parse_affinity_seed(doc),
     ports_seed=_parse_ports_seed(doc),
   )
 
 
-def _parse_l7_local(doc: dict) -> tuple:
-  """`l7_local`: the box's own addresses, IPv4 or IPv6, in order."""
-  raw = doc.get("l7_local")
+def _parse_box_addresses(doc: dict) -> tuple:
+  """`box_addresses`: the box's own addresses, IPv4 or IPv6, in order.
+  `l7_local` is its older name, from when only the Layer 7 park read
+  them; a case gives one or the other."""
+  if "box_addresses" in doc and "l7_local" in doc:
+    raise ValueError("box_addresses and l7_local are one list (l7_local "
+                     "is its older name); give one")
+  key = "l7_local" if "l7_local" in doc else "box_addresses"
+  raw = doc.get(key)
   if raw is None:
     return ()
   if not isinstance(raw, list):
-    raise ValueError("l7_local must be a list of addresses")
+    raise ValueError(f"{key} must be a list of addresses")
   out = []
   for text in raw:
     try:
       out.append(ipaddress.ip_address(str(text)))
     except ValueError as exc:
-      raise ValueError(f"l7_local: {text!r} is not an address") from exc
+      raise ValueError(f"{key}: {text!r} is not an address") from exc
   return tuple(out)
 
 
@@ -3021,7 +3029,7 @@ def load(path: Path, source_fw: str | None = None) -> PktCase:
     endpoints=endpoints,
     endpoint_addrs=source_addrs,
     sender=sender,
-    l7_local=_parse_l7_local(doc),
+    box_addrs=_parse_box_addresses(doc),
     service_seed=_parse_service_seed(doc),
     affinity_seed=_parse_affinity_seed(doc),
     ports_seed=_parse_ports_seed(doc),

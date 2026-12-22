@@ -1,0 +1,27 @@
+name: "an address next to the box's own is not the box's"
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(lan)
+  allow if pkt.proto == udp and pkt.dst_port == 67
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+  drop if pkt.dst_ip in 224.0.0.0/4
+  masquerade
+  redirect to wan
+  default drop
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+ingress_zone: lan
+box_addresses: ["10.10.0.1", "203.0.113.7"]
+state:
+  nat:
+    masq_ip: "203.0.113.7"
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.2", src_port=40003, dst_port=22, syn=true)
+expected:
+  compiles: true
+  bpf_action: redirect

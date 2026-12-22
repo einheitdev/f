@@ -64,9 +64,9 @@ class TestTheModel:
 class TestTheCase:
   def test_l7_local_is_parsed_in_order(self):
     case = pkt.load(_XDP)
-    assert case.l7_local == (ipaddress.ip_address("10.9.8.15"),
-                             ipaddress.ip_address("127.0.0.1"),
-                             ipaddress.ip_address("fd00::15"))
+    assert case.box_addrs == (ipaddress.ip_address("10.9.8.15"),
+                              ipaddress.ip_address("127.0.0.1"),
+                              ipaddress.ip_address("fd00::15"))
 
   def test_a_word_that_is_no_address_is_refused(self, tmp_path):
     bad = tmp_path / "bad.pkt"

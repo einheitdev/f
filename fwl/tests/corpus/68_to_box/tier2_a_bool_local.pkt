@@ -1,0 +1,14 @@
+name: "Tier 2: pkt.to_box held in a bool local"
+source_fw: |
+  @xdp(lan)
+  def firewall(pkt):
+    mine = pkt.to_box
+    if mine:
+      allow
+    drop
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.9", dst_port=443)
+expected:
+  compiles: true
+  bpf_action: drop

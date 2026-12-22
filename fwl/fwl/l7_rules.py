@@ -333,6 +333,9 @@ def _leaf_name(n) -> str:
 
 def _per_packet(n) -> bool:
   """A leaf whose value differs between packets of one flow."""
+  if _is_to_box(n):
+    # The flow's destination, asked of the box's own addresses.
+    return False
   if isinstance(n, (ast.BoolField, ast.ConntrackStateCompare,
                     ast.CountCompare)):
     return True
@@ -369,11 +372,21 @@ def _check_per_flow(n, where: str, first: ast.Rule) -> None:
       f"(line {first.span.line})", n.span)
 
 
+def _is_to_box(n) -> bool:
+  return isinstance(n, ast.BoolField) and n.field.name == ast.FIELD_TO_BOX
+
+
 def _check_tuple_leaf(n, decls: dict, where: str, first: ast.Rule,
                       last: ast.Rule) -> None:
   """A packet condition f-l7 must answer from the wire tuple."""
   if isinstance(n, (ast.ZoneCompare, ast.L7Compare, ast.L7Held)):
     return
+  if _is_to_box(n):
+    raise _err(
+      f"pkt.to_box in {where}: the park holds no flow to the box's own "
+      f"addresses, so for every flow f-l7 decides it is false, and f-l7 "
+      f"does not know them; move the test above the first L7 rule "
+      f"(line {first.span.line})", n.span)
   _check_per_flow(n, where, first)
   if not _tuple_readable(n, decls):
     below = ("" if last is first else

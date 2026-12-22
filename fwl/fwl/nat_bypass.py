@@ -43,12 +43,16 @@ def names_destination(cond) -> bool:
   """True when every packet `cond` matches is to an address it names.
 
   A positive `pkt.dst_ip` / `pkt.dst_ip6` test (`==` or `in`, against a
-  literal, a list, a CIDR, a table or a country) on every way through
-  the condition: one in a conjunction is enough, and every branch of a
-  disjunction needs one. A negation names nothing (`not pkt.dst_ip ==
-  10.0.0.1` is every other address), nor does `!=` or an `ident()`
-  read, whose miss value covers the addresses the table does not hold.
+  literal, a list, a CIDR, a table or a country), or `pkt.to_box` (the
+  box's own addresses), on every way through the condition: one in a
+  conjunction is enough, and every branch of a disjunction needs one. A
+  negation names nothing (`not pkt.dst_ip == 10.0.0.1` is every other
+  address, `not pkt.to_box` every address but the box's), nor does
+  `!=` or an `ident()` read, whose miss value covers the addresses the
+  table does not hold.
   """
+  if isinstance(cond, ast.BoolField):
+    return cond.field.name == ast.FIELD_TO_BOX
   if isinstance(cond, ast.Comparison):
     return (cond.field.name in _DST_FIELDS and cond.op in ("==", "in")
             and cond.lookup is None)
@@ -137,8 +141,9 @@ def _message(nat: ast.Rule, zone: str) -> str:
     f"and names no destination: connections this matches to other "
     f"hosts leave untranslated, with their private source address, "
     f"and their replies never come back (nor does a rule by name "
-    f"below see them). If it is for this box, add `and pkt.dst_ip == <this "
-    f"box's address in {zone}>`; if it is for traffic passing "
+    f"below see them). If it is for this box, add `and pkt.to_box` (or "
+    f"`and pkt.dst_ip == <this box's address in {zone}>`); if it is for "
+    f"traffic passing "
     f"through, remove it so that traffic reaches the {verb}"
   )
 

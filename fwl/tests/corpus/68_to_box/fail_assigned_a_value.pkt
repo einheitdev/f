@@ -1,0 +1,10 @@
+name: "pkt.to_box is read, never written"
+source_fw: |
+  @xdp(lan)
+  def firewall(pkt):
+    pkt.to_box = 1
+    allow
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=22)
+expected:
+  compiles: false

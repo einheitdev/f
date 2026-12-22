@@ -96,6 +96,33 @@ default drop
 
 `fwl/examples/storm_shield.fw` is this policy, finished, with the office-facing half written out too.
 
+## The box's own addresses: `pkt.to_box`
+
+`allow if pkt.dst_ip == 10.10.0.1` needs the address when you write the policy. Where you do not have it (the LAN takes its address from DHCP, or the host's network configuration owns it) or the box has several, say what you mean instead:
+
+```fwl
+zone wan = [wan0]
+zone lan = [lan0]
+
+@xdp(lan)
+allow if pkt.proto == udp and pkt.dst_port == 67
+# SSH and the console, on the box itself and nowhere else.
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+# Everything else aimed at the box: DNS, NTP, ping.
+allow if pkt.to_box
+masquerade
+redirect to wan
+
+@xdp(wan)
+allow if conntrack(pkt).state in [established, related]
+default drop
+```
+
+`pkt.to_box` is true when the packet's destination is any address the box has, on any interface, its uplink's included; `fd` keeps the list as the kernel has it, so an address a DHCP client gains counts within a second. It is a bool, like the TCP flags: `not pkt.to_box` is every other destination.
+
+Do not write a rule for the box by port alone above the masquerade. `allow if pkt.proto == tcp and pkt.dst_port == 443` takes every HTTPS connection the LAN makes, to the box or to anywhere else, and hands it to the kernel untranslated: it leaves with its private source address and gets no answer. The compiler warns of every `allow` above a `masquerade` that names no destination, and `pkt.to_box` names one. (A box provisioned by 0.17.0 had exactly those two rules; the upgrade to 0.18 rewrites them, [howto](../howto/filter-by-name.md#a-gateway-provisioned-before-018).)
+
 ## Port forwarding
 
 ```fwl

@@ -1,0 +1,9 @@
+name: "pkt.to_box is a bool: it is not compared"
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box == 1
+  default drop
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=22)
+expected:
+  compiles: false

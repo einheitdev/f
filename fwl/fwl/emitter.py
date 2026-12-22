@@ -1123,12 +1123,14 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
   *(_MapKind(
     name, MapScope.SHARED,
     "the box's own addresses, which fwd writes from the kernel's "
-    "address list: the same for every zone that holds flows",
+    "address list: the same for every zone that holds flows or reads "
+    "pkt.to_box",
     lifetime=MapLifetime.FLOW,
     lifetime_why=(
       "written by fwd, from no policy. A map discarded at a reload would "
-      "hold no address until fwd wrote it again, and a connection to the "
-      "box opened meanwhile would be held"
+      "hold no address until fwd wrote it again: a connection to the "
+      "box opened meanwhile would be held, and pkt.to_box would read "
+      "false for it"
     ),
   ) for name in l7_abi.LOCAL_MAPS),
   _MapKind(
@@ -1303,10 +1305,13 @@ def persistent_map_names(
       # zone whose rules read no conntrack state, and the park holds
       # IPv6 flows in it whatever the rules read.
       names.append(CONNTRACK6_MAP)
+    if l7 or bundle_reads_to_box(program):
+      # The box's own addresses: the park's, and what `pkt.to_box`
+      # asks about.
+      names.extend(l7_abi.LOCAL_MAPS)
     if l7:
       names.extend(l7_abi.RING_MAPS)
       names.append(l7_abi.CFG_MAP)
-      names.extend(l7_abi.LOCAL_MAPS)
       names.append(l7_abi.HOP_MAP)
       # Declared by the @xdp objects alone (`l7park.shared_decls`).
       if any(not zp.hook.is_tc for zp in program.programs):
@@ -9655,7 +9660,7 @@ def _referenced_fields(program: ast.Program) -> set[str]:
       elif isinstance(n, ast.PairIn):
         fields.update(_PAIR_FIELDS)
       elif isinstance(n, ast.BoolField):
-        fields.add(n.field.name)
+        fields.update(_bool_field_reads(n.field.name))
 
   for rule in program.rules:
     read(rule.condition)
@@ -9842,9 +9847,36 @@ def _add_field_refs_from_node(node, fields: set[str]) -> None:
   elif isinstance(node, ast.PairIn):
     fields.update(_PAIR_FIELDS)
   elif isinstance(node, ast.BoolField):
-    fields.add(node.field.name)
+    fields.update(_bool_field_reads(node.field.name))
   elif isinstance(node, ast.FieldRef):
     fields.add(node.name)
+
+
+def _bool_field_reads(name: str) -> set[str]:
+  """The fields a bool field's read makes the prelude extract: the
+  field itself, and for `pkt.to_box` the destination of either family,
+  which it looks up in the box's own addresses."""
+  if name == ast.FIELD_TO_BOX:
+    return {name} | ast.TO_BOX_READS
+  return {name}
+
+
+def reads_to_box(zp) -> bool:
+  """True when the block's rules, Tier 2 body or hold predicate read
+  `pkt.to_box`, so its object declares the box's address maps."""
+  return ast.FIELD_TO_BOX in _referenced_fields(zp)
+
+
+def bundle_reads_to_box(program: ast.Program) -> bool:
+  """True when some block of the unit, or a helper one reaches, reads
+  `pkt.to_box`: the bundle then declares the box's address maps
+  (`l7_abi.LOCAL_MAPS`), which `fd` writes."""
+  for zp in program.programs:
+    units = [zp] + [_synth_unit(zp, h) for h in
+                    _reachable_helpers(zp, program.helpers or [])]
+    if any(reads_to_box(u) for u in units):
+      return True
+  return False
 
 
 # What a pair reads from the packet besides its two identities: the
@@ -9940,6 +9972,9 @@ def _node_activates_v6(n) -> bool:
           return True
   if isinstance(n, ast.FieldRef) and n.name in ast.IP6_FIELDS:
     return True
+  # Not `pkt.to_box`: it reads the destination of whichever family the
+  # block parses, and a block that names nothing of IPv6 still parses
+  # IPv4 alone, its IPv6 frames meeting the default as before.
   return False
 
 
@@ -10870,12 +10905,45 @@ def _emit_bool_field(node: ast.BoolField) -> str:
   the underlying byte stays 0 (which it does on every non-TCP
   packet, by construction).
   """
+  if node.field.name == ast.FIELD_TO_BOX:
+    return _TO_BOX_C
   for field_const, c_var, _bit in _TCP_FLAG_VARS:
     if node.field.name == field_const:
       return f"(l4_ok && {c_var})"
   raise NotImplementedError(
     f"emitter: unsupported bool field {node.field.name}"
   )
+
+
+# `pkt.to_box`: the destination the prelude read, in the family the
+# packet is, looked up in the box's own addresses (`TO_BOX_HELPER`).
+# Neither family parsed (a non-IP frame, a truncated header, IPv6 in a
+# block that parses IPv4 alone) reads false, as every address
+# comparison does.
+_TO_BOX_C = "fwl_to_box(v4_ok, dst_ip, v6_ok, dst_ip6_hi, dst_ip6_lo)"
+
+# The lookup behind `_TO_BOX_C`, in every object whose block reads
+# `pkt.to_box`, after the maps it reads (`l7park.LOCAL_DECL`,
+# `LOCAL6_DECL`), which `fd` writes before it attaches the object. The
+# keys are the address bytes in network order, as `fd` writes them and
+# the park reads them; the prelude holds the address in host order.
+TO_BOX_HELPER = f"""
+static __always_inline int fwl_to_box(__u8 v4, __u32 d4, __u8 v6,
+                                      __u64 hi, __u64 lo) {{
+  if (v4) {{
+    __u32 k4 = bpf_htonl(d4);
+    return bpf_map_lookup_elem(&{l7_abi.LOCAL_MAPS[0]}, &k4) != 0;
+  }}
+  if (v6) {{
+    struct fwl_l7_addr6 k6 = {{{{
+      bpf_htonl((__u32)(hi >> 32)), bpf_htonl((__u32)hi),
+      bpf_htonl((__u32)(lo >> 32)), bpf_htonl((__u32)lo),
+    }}}};
+    return bpf_map_lookup_elem(&{l7_abi.LOCAL_MAPS[1]}, &k6) != 0;
+  }}
+  return 0;
+}}
+"""
 
 
 _FIELD_TO_C = {
@@ -14010,6 +14078,13 @@ def _emit_zone_source(
       tc_pull += l7park.EGRESS_REPLY
   if l7_ingress_reply:
     tc_pull += l7park.EGRESS_REPLY
+  # `pkt.to_box`: the box's own addresses, the park's maps (declared
+  # above where the object has the park's), and the lookup.
+  if any(reads_to_box(u) for u in units):
+    if not (l7_active or l7_egress_reply or l7_ingress_reply):
+      maps_block += (_maybe_pin(l7park.LOCAL_DECL, pinned_shared)
+                     + _maybe_pin(l7park.LOCAL6_DECL, pinned_shared))
+    route_helpers += TO_BOX_HELPER
 
   if plan.split and accel:
     raise _codegen_error(
@@ -15650,6 +15725,8 @@ def _emit_scalar(expr, ctx: _Tier2EmitCtx) -> str:
   if isinstance(expr, ast.FieldRef):
     return _emit_field_read_scalar(expr.name)
   if isinstance(expr, ast.BoolField):
+    if expr.field.name == ast.FIELD_TO_BOX:
+      return _TO_BOX_C
     return _emit_field_read_scalar(expr.field.name)
   if isinstance(expr, ast.PairIn):
     return _emit_pair_in(expr)

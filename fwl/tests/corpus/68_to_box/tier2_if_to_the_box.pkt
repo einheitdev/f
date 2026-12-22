@@ -1,0 +1,13 @@
+name: "Tier 2: pkt.to_box as an if condition"
+source_fw: |
+  @xdp(lan)
+  def firewall(pkt):
+    if pkt.to_box:
+      allow
+    drop
+box_addresses: ["10.10.0.1", "fd00:10::1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=443)
+expected:
+  compiles: true
+  bpf_action: allow

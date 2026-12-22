@@ -1,0 +1,26 @@
+name: "a LAN's management rule takes a connection to the box's LAN address"
+# What firstboot writes for an inside zone since 0.18, and what the
+# upgrade rewrites 0.17.0's port-only lines to.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(lan)
+  allow if pkt.proto == udp and pkt.dst_port == 67
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+  drop if pkt.dst_ip in 224.0.0.0/4
+  masquerade
+  redirect to wan
+  default drop
+
+  @xdp(wan)
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+ingress_zone: lan
+box_addresses: ["10.10.0.1", "203.0.113.7", "127.0.0.1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow

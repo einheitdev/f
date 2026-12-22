@@ -37,6 +37,14 @@ drop if pkt.src_ip6 in 2001:db8::/32
 default drop
 ```
 
+The box's own addresses, whatever they are, are one condition: `pkt.to_box` is true when the destination is any address the box has, in either family. It is how a rule for the box's own services is written when its address comes from DHCP, and it matters most on a gateway ([step 6](06-nat.md#the-boxs-own-addresses-pktto_box)):
+
+```fwl
+@xdp(eth0)
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+default drop
+```
+
 ## Long lists of addresses: tables
 
 A rule is code. Twenty of them is fine; two thousand is a chain of two thousand comparisons the box walks for every packet, and on the rig that is 12% of line rate against 99% for an empty policy. A **table** is the same intent as data: one lookup against a prefix trie, at a cost that does not depend on how many prefixes are in it. Measured, 50,000 prefixes cost what 1,000 cost, and both cost what none cost.

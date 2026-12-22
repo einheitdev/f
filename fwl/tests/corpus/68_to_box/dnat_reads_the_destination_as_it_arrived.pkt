@@ -1,0 +1,20 @@
+name: "after a dnat, pkt.to_box reads the destination as the packet arrived, as pkt.dst_ip does"
+# The rules read the packet as it arrived; a rewrite above them changes
+# the frame that leaves, not what they compare. A port forwarded to the
+# box itself is not pkt.to_box: write its rule for the public address
+# and port, as the dnat is.
+source_fw: |
+  @xdp(wan)
+  dnat to 10.10.0.1:22 if pkt.proto == tcp and pkt.dst_port == 2222
+  drop if pkt.dst_ip == 10.10.0.1
+  allow if not pkt.to_box
+  default drop
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: tcp(src_ip="198.51.100.7", dst_ip="203.0.113.9", src_port=40000, dst_port=2222, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.10.0.1"
+    dst_port: 22

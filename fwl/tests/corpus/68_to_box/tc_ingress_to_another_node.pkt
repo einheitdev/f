@@ -1,0 +1,15 @@
+name: "@tc_ingress: another node is not this one"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  drop if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 10250
+  default allow
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+box_addresses: ["192.168.49.2"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="192.168.49.3", dst_port=10250)
+expected:
+  compiles: true
+  bpf_action: allow

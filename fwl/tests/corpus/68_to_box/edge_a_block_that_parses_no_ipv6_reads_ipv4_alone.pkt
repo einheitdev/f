@@ -1,0 +1,14 @@
+name: "a block that names nothing of IPv6 parses IPv4 alone, pkt.to_box or not"
+# pkt.to_box reads the destination of whichever family the block
+# parses. It does not make a block parse IPv6: an IPv6 frame here meets
+# the default as it always did, even to the box's own IPv6 address.
+source_fw: |
+  @xdp(lan)
+  drop if pkt.to_box
+  default allow
+box_addresses: ["10.10.0.1", "fd00:10::1"]
+test_packet:
+  builder: tcp6(src_ip="fd00:10::50", dst_ip="fd00:10::1", dst_port=22)
+expected:
+  compiles: true
+  bpf_action: allow

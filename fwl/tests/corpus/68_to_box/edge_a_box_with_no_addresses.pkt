@@ -1,0 +1,12 @@
+name: "with no address written, pkt.to_box is false"
+# What a program reads before fd's first write, were it attached then:
+# fd writes the maps before it attaches the program.
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box
+  default drop
+test_packet:
+  builder: udp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=53)
+expected:
+  compiles: true
+  bpf_action: drop

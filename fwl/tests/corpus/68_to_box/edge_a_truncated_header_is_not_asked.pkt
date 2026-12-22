@@ -1,0 +1,13 @@
+name: "a frame whose IP header does not parse leaves before pkt.to_box is asked"
+# The prelude's early out: no destination is read, no rule runs.
+source_fw: |
+  @xdp(lan)
+  drop if not pkt.to_box
+  default drop
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=25)
+  truncate_to: 30
+expected:
+  compiles: true
+  bpf_action: allow

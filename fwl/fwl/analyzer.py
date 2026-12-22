@@ -72,6 +72,8 @@ _ALLOWED_PROTOS: dict[str, frozenset[ast.Proto]] = {
   ast.FIELD_TTL: _ALL_PROTOS,
   ast.FIELD_VLAN_ID: _ALL_PROTOS,
   ast.FIELD_VLAN_PRIORITY: _ALL_PROTOS,
+  # The destination address looked up in the box's own: L3, no guard.
+  ast.FIELD_TO_BOX: _ALL_PROTOS,
 }
 
 
@@ -2144,6 +2146,7 @@ _FIELD_LOCAL_TYPE = {
   ast.FIELD_TCP_URG: ast.LocalType.BOOL,
   ast.FIELD_TCP_ECE: ast.LocalType.BOOL,
   ast.FIELD_TCP_CWR: ast.LocalType.BOOL,
+  ast.FIELD_TO_BOX: ast.LocalType.BOOL,
   # ICMP type/code are u8 on the wire; v0.2 has no u8 LocalType, so
   # they hoist into a u16 local (the smallest unsigned scalar that
   # holds 0..255). Direct field comparisons still range-check 0..255.

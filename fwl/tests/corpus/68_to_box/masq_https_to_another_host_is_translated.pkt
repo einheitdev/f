@@ -1,0 +1,21 @@
+name: "HTTPS to another host passes the management rule and is masqueraded"
+# The rule bound to the box takes nothing else: the masquerade below
+# translates the connection's source.
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+  masquerade
+  allow
+box_addresses: ["10.10.0.1", "203.0.113.7"]
+state:
+  nat:
+    masq_ip: "203.0.113.7"
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="93.184.216.34", src_port=40010, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "203.0.113.7"
+    dst_ip: "93.184.216.34"
+    dst_port: 443

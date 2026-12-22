@@ -258,6 +258,7 @@ primary       : comparison
 bare_field    : value_field
 
 bool_primary  : TCP_FLAG_FIELD                -> bool_flag
+              | TO_BOX_FIELD                  -> bool_flag
               | L7_FIELD                      -> l7_bool
               | IDENTIFIER                    -> bool_local
 
@@ -416,6 +417,11 @@ CT_STATE_FIELD.13  : /conntrack[ \t]*\([ \t]*pkt[ \t]*\)[ \t]*\.[ \t]*state(?![a
 // pkt.* fields); nothing else starts with "pkt.zone", and the negative
 // lookahead keeps a hypothetical "pkt.zone_id" from mis-lexing.
 ZONE_FIELD.13      : /pkt\.zone(?![a-z0-9_])/
+
+// `pkt.to_box`: the packet's destination is one of the box's own
+// addresses (FWL_V04_SPEC.md § pkt.to_box). Its own terminal, as
+// pkt.zone has one; the lookahead keeps `pkt.to_boxes` from lexing.
+TO_BOX_FIELD.13    : /pkt\.to_box(?![a-z0-9_])/
 
 // IV-A4: the identity of the endpoint a tc program runs for. Its own
 // terminal for the reason pkt.zone has one: it is a property of the

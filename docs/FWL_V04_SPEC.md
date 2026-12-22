@@ -1073,6 +1073,46 @@ are a compile error.
 - `pkt.zone` with an ordered operator.
 - `pkt.zone` in a file that declares no zones.
 
+### `pkt.to_box`: the box's own addresses
+
+#### Construct
+
+```
+@xdp(lan)
+allow if pkt.proto == udp and pkt.dst_port == 67
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+allow if pkt.to_box
+masquerade
+redirect to wan
+```
+
+`pkt.to_box` is true when the packet's destination address is one of the box's own: any address the kernel lists on any of the box's interfaces, IPv4 or IPv6, the uplink's and the loopback's included. It is what a rule for the box's own services means when it cannot name an address: a LAN addressed by DHCP, a box whose addresses the host's network configuration owns (`addressing: external`), or a box with several addresses. A rule written for a port alone above a `masquerade` takes every connection to that port, to the box or past it (§ NAT, "An `allow` above the masquerade"); with `pkt.to_box` it takes only those to the box.
+
+#### Type rules
+
+A bool field, used as the TCP flags are: bare in a condition, under `not`, in `and` and `or`, and in Tier 2 as an `if` condition or a `bool` local (`mine = pkt.to_box`). It is never compared (`pkt.to_box == 1` is a syntax error) and never assigned. It needs no guard: it is read on any packet whose IP header was parsed, of any protocol. It is valid at every hook (`@xdp`, `@tc_ingress`, `@tc_egress`) and in a shared helper.
+
+#### Semantics
+
+- **The destination as the rules read it.** That is the packet as it arrived, after the reverse translation that runs before every rule (§ NAT), as `pkt.dst_ip` reads it: a `dnat` above the rule rewrites the frame that leaves, not what the rule compares, so a port forwarded to the box itself is not `pkt.to_box`, and its rule is written for the public address and port, as the `dnat` is (`corpus/68_to_box/dnat_reads_the_destination_as_it_arrived`).
+- **Whichever family the block parses.** In a block that parses IPv6 (it names an IPv6 field, address or `icmp6`, or holds flows for Layer 7, § v0.2 Compilation), an IPv6 packet's destination is looked up among the box's IPv6 addresses. `pkt.to_box` does not by itself make a block parse IPv6: in one that names nothing of IPv6, an IPv6 frame meets the block's default as it always did, and `pkt.to_box` reads IPv4 alone. An IPv4-mapped IPv6 destination (`::ffff:10.0.0.1`) is an IPv6 address and never the box's IPv4 one. A frame whose IP header was not parsed has no destination; the prelude's early out passes it before any rule.
+- **Where the addresses come from.** `fwd` keeps them in two pinned maps, `fwl_l7_local4` and `fwl_l7_local6` (the ones the Layer 7 park reads, § Layer 7 "A connection to the box itself is not held"; `src/l7_local.cc`), from the kernel's address list: when it loads a bundle, as soon as the first object that declares them is loaded and before any program of the bundle is attached, so no packet meets a program reading empty maps; and once a second after, so an address a DHCP client gains, or one taken away, counts within a second. The maps are kept across a reload (`persistent_maps`), so a reload never empties them either. A packet to an address the box has held for less than that second reads false.
+- **Not in a rule f-l7 decides.** The park holds no flow to one of the box's addresses, and f-l7 does not know them, so `pkt.to_box` in an L7 rule, or in a rule between the first and the last L7 rule, is refused (`pkt.to_box in an L7 rule: ...`). Above the first L7 rule and below the last it is read as any packet condition is.
+
+#### Cost
+
+An object whose block reads `pkt.to_box` declares the two maps (two of the verifier's 64; none more where the block holds flows for Layer 7, whose objects have them already) and one inlined lookup per read, in the packet's family. Measured with Linux 6.12's verifier on the policy 0.17.0's firstboot wrote for a gateway (`fwl/tests/unit/data/firstboot_0170_gateway.fw`): its LAN object holds 8 maps and is verified in 31,239 instructions; with the two management rules rewritten for `pkt.to_box` (§ NAT, "An `allow` above the masquerade"), 10 maps and 31,450 instructions. With a rule by name added below the masquerade, which parses IPv6 for the park, 21 maps either way and 71,171 instructions before, 85,812 after: under 9% of the verifier's 1,000,000.
+
+#### The oracles
+
+A `.pkt` case's `box_addresses: [<address>, ...]` is the list `fwd` would write (`l7_local`, its older name from when only the park read it, is read the same; a case gives one or the other). The interpreter answers from it; the BPF oracle writes it into the maps of every object that declares them before the run. `show verdict` (the CLI's and the console's) writes the box's addresses as the kernel lists them into the case it hands `fwl interpret`, so its verdict on a packet to the box is the datapath's. `fwl/tests/corpus/68_to_box` has the cases (both families, a block that parses no IPv6, `not`, Tier 2, a helper, `@tc_ingress`, beside a park in a sequence, after a `dnat`, the refusals), and `fwl/tests/unit/test_to_box.py` plants a defect in each oracle (a lookup that never finds the box, one of the source address, maps left empty) and holds the measured object to the limits.
+
+#### Compile errors
+
+- `pkt.to_box` compared or assigned.
+- `pkt.to_box` in an L7 rule, or between the first and the last L7 rule of a block.
+
 ### 6.7 `rate_limit` zone scope: `scope=`
 
 v0.1 defined `rate_limit(N, per=<field>)` for a world with one program.
@@ -1878,21 +1918,21 @@ warning: 77:1: this `allow` stands above the `masquerade` at line 88
   and names no destination: connections this matches to other hosts
   leave untranslated, with their private source address, and their
   replies never come back (nor does a rule by name below see them). If
-  it is for this box, add `and pkt.dst_ip == <this box's address in
-  lan>`; if it is for traffic passing through, remove it so that
-  traffic reaches the masquerade
+  it is for this box, add `and pkt.to_box` (or `and pkt.dst_ip == <this
+  box's address in lan>`); if it is for traffic passing through, remove
+  it so that traffic reaches the masquerade
 ```
 
-(one line, wrapped here). It is a warning, never a refusal: such a policy compiles and loads as it did. It is said where every compiler warning is: `fwl check` and `fwl compile`, `einheit-f check` and the console's change view, and `fwd`'s journal when a reload compiles the policy (`reload: the compiler warns: ...`); a box loading a bundle compiled before says nothing until the next compile. The fix for a rule meant for the box is its address, `allow if pkt.dst_ip == 10.10.0.1 and pkt.proto == tcp and pkt.dst_port == 443`, which is what firstboot writes since 0.18. A rule meant for traffic passing through is removed, so that traffic reaches the masquerade. Moving the rule below the masquerade is no fix: there `allow` would pass the translated frame to the kernel, which discards a packet from its own address as a martian, and below an unconditional `redirect` it is never reached.
+(one line, wrapped here). It is a warning, never a refusal: such a policy compiles and loads as it did. It is said where every compiler warning is: `fwl check` and `fwl compile`, `einheit-f check` and the console's change view, and `fwd`'s journal when a reload compiles the policy (`reload: the compiler warns: ...`); a box loading a bundle compiled before says nothing until the next compile. The fix for a rule meant for the box is `pkt.to_box` (§ `pkt.to_box`), `allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443`, which is what firstboot writes since 0.18 for every inside zone, whatever its addressing, or the box's address where it is known and fixed. On a box provisioned by 0.17.0 the upgrade makes that change itself: `fwl upgrade-policy`, which `fd.service` runs before every start of `fwd` and `f-update` once an update is confirmed, rewrites exactly the two lines 0.17.0 wrote (`allow if pkt.proto == tcp and pkt.dst_port == 22`, and 443, the whole line as written, in an `@xdp` block with a `masquerade` below it) to `allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22` (and 443), and nothing else; see docs/howto/filter-by-name.md, "A gateway provisioned before 0.18". A rule meant for traffic passing through is removed, so that traffic reaches the masquerade. Moving the rule below the masquerade is no fix: there `allow` would pass the translated frame to the kernel, which discards a packet from its own address as a martian, and below an unconditional `redirect` it is never reached.
 
-What is checked: in each `@xdp` block written as rules (a tc block may not NAT, and a Tier 2 function is not checked), the first `masquerade` or `snat to` that names no destination, and every `allow` above it. A source NAT that names its destination, such as a hairpin's `snat to <box> if ... pkt.dst_ip == <public>`, is for that address alone and does not count. An `allow` is quiet when its condition holds, in a conjunction or on every branch of an `or`, one of these:
+What is checked: in each `@xdp` block written as rules (a tc block may not NAT, and a Tier 2 function is not checked), the first `masquerade` or `snat to` that names no destination, and every `allow` above it. A source NAT that names its destination, such as a hairpin's `snat to <box> if ... pkt.dst_ip == <public>` (or `pkt.to_box`), is for that address alone and does not count. An `allow` is quiet when its condition holds, in a conjunction or on every branch of an `or`, one of these:
 
-- a test of `pkt.dst_ip` or `pkt.dst_ip6` with `==` or `in` (an address, a list, a CIDR, a table, a country). `!=`, `not` and `ident()` name no destination.
+- a test of `pkt.dst_ip` or `pkt.dst_ip6` with `==` or `in` (an address, a list, a CIDR, a table, a country), or `pkt.to_box`. `!=`, `not` (`not pkt.to_box` is every address but the box's) and `ident()` name no destination.
 - a conntrack state that matches only a flow conntrack already holds: `established`, `related`, or `in` a list of the two. A connection the masquerade translates is entered by its translated tuple, so its client's own packets never read either (the first reads `new` and the masquerade takes it, a later TCP segment reads `invalid`), and `new`, `invalid` and `!=` warn.
 - a test only an IPv6 packet passes (an IPv6 field, `pkt.proto == icmp6`): the XDP NAT translates IPv4 alone.
 - DHCP's ports, `pkt.dst_port == 67` (or 68, or `in` a list of the two), as the gateway example above writes it. DHCP is the box's on its own link: a client with no lease broadcasts to `255.255.255.255`, which nothing forwards, and one renewing its lease sends to the server that gave it, on a gateway's LAN the box.
 
-`fwl/tests/unit/test_nat_bypass.py` holds 0.17.0's generated gateway policy verbatim (it warns on the 22 and 443 lines and nothing else) and each quiet shape; `deploy/tests/test_firstboot.py` runs firstboot's generator and checks what it writes now draws no such warning.
+`fwl/tests/unit/test_nat_bypass.py` holds 0.17.0's generated gateway policy verbatim (it warns on the 22 and 443 lines and nothing else) and each quiet shape; `deploy/tests/test_firstboot.py` runs firstboot's generator and checks what it writes, for a LAN with a static address, one addressed by DHCP and one under `addressing: external`, draws no such warning; `fwl/tests/unit/test_policy_upgrade.py` holds the upgrade's rewrite to the same policy, to lines a user changed (left alone), a block with no masquerade (left alone), a second run (nothing) and a policy that would not compile (left alone, and said).
 
 ```
 # Port forward TCP/80 on the WAN address to an internal web server.
@@ -3905,7 +3945,7 @@ The last two rules are the tail: f-l7 decides a connection to 443 by the two rul
 
 This is how the Kubernetes agent puts a FirewallPolicy's drops by name and an FQDNPolicy's `tls` at the one park of the pods' `@tc_ingress` (`agent/f_agent/translate.py`, `_sni_lines`): a connection a NetworkPolicy admits is held when a rule by name may apply to it, its name meets the drops first, and its admission is read by the park for f-l7. What it costs: the tail's conditions on every held segment (here map lookups the rules before the park make already), a 16-bit field the event had spare, and no map. The oracles: corpus `61_l7_endpoints/seq_pods_the_datapath_tail_decides` (three oracles: the tail's allow and its drop each deciding, a drop by name deciding whatever the tail admits, a connection not held meeting the tail per packet), `fwl/tests/unit/test_l7_analyzer.py` (`TestTheDatapathTail`, and a planted defect in each oracle: the park picking nothing, the park picking one fixed entry), `test_l7_syntax.py` (rule 10's refusals), `test_l7_ruleset.py` (the ruleset), and the C++ reader and evaluator (`tests/test_l7_eval.cc`, `tests/test_l7_daemon.cc`, against `tests/data/l7/tail.json`, which `tests/fuzz/check_ruleset_fixture.py` holds to the compiler).
 
-**A connection to the box itself is not held.** A rule by name is about the connections the box forwards. A segment the hold predicate matches whose destination, as the block's rewrites left it, is one of the box's own addresses (the console on the LAN address, SSH, a DNS forwarder over TCP) meets the park, which leaves it alone and counts it `local`: it takes the rules after the park with every L7 rule false, as a connection the block does not hold. So `drop if tls.sni ends_with ".tiktok.com"` never touches the console, and an allow-list by name (`allow if tls.sni in allowed`, then `drop`) needs a rule admitting the box's own services after it or before it. The box's addresses are what the kernel lists for it, on every interface, both families: `fwd` writes them into two pinned maps (`fwl_l7_local4`, `fwl_l7_local6`; `src/l7_local.cc`) at every load and once a second after, so an address a DHCP client gains counts within a second. A port forwarded to a server behind the box (`dnat`) is held: the park reads the destination after the rewrite. Before this, such a connection was held and decided, but the box's answers never pass an `@xdp` program, so the datapath never saw the server acknowledge past the guard, and f-l7 kept the decided bytes until its retain timeout (10 s). The oracles: a case's `l7_local: [<address>, ...]` is the list `fwd` would write; `fwl/tests/corpus/59_l7_sequences/seq_the_box_itself_is_not_held` (`@xdp`, both families, beside a flow through the box that is held and denied) and `61_l7_endpoints/seq_pods_the_node_itself_is_not_held` (`@tc_ingress`), and `fwl/tests/unit/test_l7_local.py`, which plants a defect in each oracle.
+**A connection to the box itself is not held.** A rule by name is about the connections the box forwards. A segment the hold predicate matches whose destination, as the block's rewrites left it, is one of the box's own addresses (the console on the LAN address, SSH, a DNS forwarder over TCP) meets the park, which leaves it alone and counts it `local`: it takes the rules after the park with every L7 rule false, as a connection the block does not hold. So `drop if tls.sni ends_with ".tiktok.com"` never touches the console, and an allow-list by name (`allow if tls.sni in allowed`, then `drop`) needs a rule admitting the box's own services after it or before it. The box's addresses are what the kernel lists for it, on every interface, both families: `fwd` writes them into two pinned maps (`fwl_l7_local4`, `fwl_l7_local6`; `src/l7_local.cc`) at every load and once a second after, so an address a DHCP client gains counts within a second. A port forwarded to a server behind the box (`dnat`) is held: the park reads the destination after the rewrite. Before this, such a connection was held and decided, but the box's answers never pass an `@xdp` program, so the datapath never saw the server acknowledge past the guard, and f-l7 kept the decided bytes until its retain timeout (10 s). The same maps are what `pkt.to_box` reads (§ `pkt.to_box`). The oracles: a case's `box_addresses: [<address>, ...]` (`l7_local`, its older name) is the list `fwd` would write; `fwl/tests/corpus/59_l7_sequences/seq_the_box_itself_is_not_held` (`@xdp`, both families, beside a flow through the box that is held and denied) and `61_l7_endpoints/seq_pods_the_node_itself_is_not_held` (`@tc_ingress`), and `fwl/tests/unit/test_l7_local.py`, which plants a defect in each oracle.
 
 A connection held by the park is tracked even where the rule that forwards it (`redirect`) tracks nothing (`LAYER7_PHASE1.md` finding 4): its replies read `established`. `fwd` loads a bundle with an `l7` section only with `l7: enabled: true` (below).
 

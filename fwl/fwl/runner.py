@@ -833,6 +833,7 @@ def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
     carried_ident=case.carried_ident,
     tunnel_key=case.tunnel_key,
     trace=trace,
+    box=frozenset(case.box_addrs),
   )
   return result, svc_state, nat_state, masq
 
@@ -1123,6 +1124,7 @@ def _bpf_oracle(
   map_init.update(_source_addr_map_init(c_source, program, case))
   map_init.update(_service_lb_init(program, case.table_data or {}))
   map_init.update(_service_flow_init(c_source, case))
+  map_init.update(_box_map_init(c_source, case))
   counter_slots = _parse_counter_table(c_source)
   n_slots = len(counter_slots)
   has_log = any(
@@ -1433,6 +1435,7 @@ def _bpf_map_init(program, case, c_source):
   map_init.update(_source_addr_map_init(c_source, program, case))
   map_init.update(_service_lb_init(program, case.table_data or {}))
   map_init.update(_service_flow_init(c_source, case))
+  map_init.update(_box_map_init(c_source, case))
   n_slots = len(_parse_counter_table(c_source))
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   return map_init, n_slots, has_log
@@ -1624,7 +1627,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   flows = interpreter.flow_limiter(program)
   # Layer 7: f-l7 stood in for, across the steps, deciding by this
   # interpreter's evaluation of the block's rules.
-  l7env = _l7_env(full, program, tables, case.l7_local)
+  l7env = _l7_env(full, program, tables, case.box_addrs)
   # Steps are numbered from 1, as a person counts them (`sequence[i]`
   # paths stay the YAML's 0-based index).
   for i, step in enumerate(case.sequence, 1):
@@ -1667,7 +1670,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=endpoint_addrs, services=svc_state,
       endpoints=endpoints, drops=drops, cpu=step.cpu, flows=flows,
-      rejects=rejects, l7=l7env,
+      rejects=rejects, l7=l7env, box=frozenset(case.box_addrs),
     )
     l7_diff = _check_l7(
       step.expected, res.l7_stats,
@@ -1849,6 +1852,9 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   map_init.update(_source_addr_map_init(c_source, program, case))
   map_init.update(_service_lb_init(program, case.table_data or {}))
   map_init.update(_service_flow_init(c_source, case))
+  # Whichever of the step objects reads `pkt.to_box`: the maps are the
+  # bundle's.
+  map_init.update(_box_map_init("\n".join([c_source] + others), case))
   counter_slots = _parse_counter_table(c_source)
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   packets = [step.packet.raw for step in case.sequence]
@@ -2097,7 +2103,7 @@ def _l7_env(full, program, tables,
   """f-l7 stood in for, for a sequence of a unit that holds flows: it
   decides by the interpreter's evaluation of the case's block, which
   is the block whose park copies. `local` is the box's own addresses
-  (the case's `l7_local`). None for a unit without a park."""
+  (the case's `box_addresses`). None for a unit without a park."""
   if not emitter.bundle_holds_l7(full):
     return None
   zp = program.programs[0]
@@ -2109,6 +2115,17 @@ def _l7_env(full, program, tables,
                            tc_out_holders=emitter.tc_out_holding_zones(
                              full),
                            local=frozenset(local))
+
+
+def _box_map_init(c_source: str, case: pkt.PktCase) -> dict:
+  """The box's own addresses, the case's `box_addresses`, as fwd writes
+  them into `l7_abi.LOCAL_MAPS` before the object is attached: nothing
+  for an object that declares neither map (it neither reads
+  `pkt.to_box` nor holds flows) or a case that names none."""
+  if not case.box_addrs or not any(
+      f"}} {name} SEC" in c_source for name in l7_abi.LOCAL_MAPS):
+    return {}
+  return l7_local_entries(case.box_addrs)
 
 
 def l7_local_entries(local: tuple) -> dict[str, dict[bytes, bytes]]:
@@ -2300,7 +2317,7 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
           bench.map_put(name, k, v)
         except KeyError:
           break
-    for name, entries in l7_local_entries(case.l7_local).items():
+    for name, entries in l7_local_entries(case.box_addrs).items():
       for k, v in entries.items():
         bench.map_put(name, k, v)
     if zp.hook.is_tc and zp.l7_park is not None and (

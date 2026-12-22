@@ -1,0 +1,45 @@
+name: "beside a park: pkt.to_box and the park read the same addresses"
+# A gateway LAN with a rule by name on 443 and the management rules
+# firstboot writes. The park holds no flow to the box, and the rule
+# after it admits that flow by pkt.to_box; a flow to another host on
+# 443 is held and denied by name. One pair of maps, written once.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443
+  redirect to wan
+box_addresses: ["10.9.8.15", "fd00::15"]
+ingress_zone: lan
+sequence:
+  - name: "SSH to the box, above the park: admitted by pkt.to_box"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40099, dst_port=22, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+  - name: "the console's SYN: not held, admitted by pkt.to_box"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "its hello, with the name the rule drops, is the box's"
+    builder: tls(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "a flow through the box on 443: the SYN is held"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="203.0.113.9", src_port=40101, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and its hello denied by the rule by name"
+    builder: tls(src_ip="10.9.8.50", dst_ip="203.0.113.9", src_port=40101, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "the box's IPv6 address on 443: not held, admitted"
+    builder: tls6(src_ip="fd00::50", dst_ip="fd00::15", src_port=40102, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }

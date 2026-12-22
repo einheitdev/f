@@ -1,0 +1,14 @@
+name: "pkt.to_box in a rule by name is refused"
+# The park holds no flow to the box: such a rule could never match.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.to_box and pkt.dst_port == 443 and tls.sni ends_with ".example"
+  redirect to wan
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=443)
+expected:
+  compiles: false
+  compile_error_pattern: "pkt.to_box in an L7 rule"

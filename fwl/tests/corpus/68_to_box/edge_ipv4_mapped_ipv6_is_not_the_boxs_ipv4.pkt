@@ -1,0 +1,14 @@
+name: "::ffff:10.10.0.1 is an IPv6 address, not the box's 10.10.0.1"
+# The two families are two maps: an IPv6 destination is never looked
+# up among the IPv4 addresses.
+source_fw: |
+  @xdp(lan)
+  allow if pkt.to_box
+  drop if pkt.src_ip6 in ::/0
+  default drop
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: udp6(src_ip="fd00:10::50", dst_ip="::ffff:10.10.0.1", dst_port=53)
+expected:
+  compiles: true
+  bpf_action: drop

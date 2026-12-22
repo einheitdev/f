@@ -1141,6 +1141,13 @@ _TRACE: contextvars.ContextVar = contextvars.ContextVar(
 _L7: contextvars.ContextVar = contextvars.ContextVar("fwl_l7", default=None)
 
 
+# The box's own addresses (`ipaddress` objects) for the evaluation in
+# progress, which `pkt.to_box` asks about; see evaluate_full. A context
+# variable for the reason `_CPU` is one.
+_BOX: contextvars.ContextVar = contextvars.ContextVar(
+  "fwl_box", default=frozenset())
+
+
 # The CPU the packet being evaluated is handled on; see evaluate_full.
 # A context variable for the reason `_TRACE` is one: the bucket that
 # reads it sits far below every signature that could carry it.
@@ -1168,8 +1175,14 @@ def evaluate_full(
   flows: FlowLimiter | None = None,
   rejects: RejectLimiter | None = None,
   l7: "L7Env | None" = None,
+  box: frozenset | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  `box` is the box's own addresses (`ipaddress` objects), what `fd`
+  writes into `l7_abi.LOCAL_MAPS`, which `pkt.to_box` asks about. None
+  takes them from `l7` (`L7Env.local`), and with neither the box has
+  none: `pkt.to_box` is false.
 
   Layer 7: `l7` is what the park meets in a bundle that holds flows
   (`L7Env`: f-l7 stood in for, and whether its heartbeat is fresh),
@@ -1227,6 +1240,9 @@ def evaluate_full(
   """
   token = _TRACE.set(trace)
   cpu_token = _CPU.set(cpu)
+  if box is None:
+    box = l7.local if l7 is not None else frozenset()
+  box_token = _BOX.set(frozenset(box))
   if l7 is None and getattr(program, "l7_park", None) is not None:
     l7 = L7Env(fresh=False)
   if l7 is not None:
@@ -1244,6 +1260,7 @@ def evaluate_full(
       carried_ident, tunnel_key)
   finally:
     _L7.reset(l7_token)
+    _BOX.reset(box_token)
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
   if l7 is not None:
@@ -1916,6 +1933,8 @@ def _eval_scalar(
   if isinstance(expr, ast.FieldRef):
     return _read_field(expr.name, packet)
   if isinstance(expr, ast.BoolField):
+    if expr.field.name == ast.FIELD_TO_BOX:
+      return _to_box(packet)
     val = _read_field(expr.field.name, packet)
     return bool(val) if val is not None else False
   if isinstance(expr, ast.Comparison):
@@ -2115,6 +2134,10 @@ def _ip_or_port_or_proto_in(cmp: ast.Comparison, lhs, ctx: "_Ctx") -> bool:
 # program have to fall through, identical to the BPF runtime.
 _V01_FIELDS_GATED_ON_V6 = (
   "proto", "src_port", "dst_port", "syn", "ack", "src_ip", "dst_ip",
+  # No rule of such a program names it, but `pkt.to_box` reads the
+  # destination of whichever family the block parses, and this block
+  # parses no IPv6.
+  "dst_ip6",
 )
 
 
@@ -2787,6 +2810,8 @@ def _eval(
   if isinstance(node, ast.L7Compare):
     return _eval_l7(node, ctx)
   if isinstance(node, ast.BoolField):
+    if node.field.name == ast.FIELD_TO_BOX:
+      return _to_box(packet)
     return bool(packet.get(_field_key(node.field.name), False))
   if isinstance(node, ast.NotOp):
     return not _eval(node.inner, packet, ctx, counters)
@@ -3359,6 +3384,20 @@ def _eval_ct_state_compare(
   if node.op == "in":
     return ct_state in node.states
   raise AssertionError(f"unexpected ct_state op {node.op}")
+
+
+def _to_box(packet: dict[str, Any]) -> bool:
+  """`pkt.to_box`: the packet's destination, IPv4 or IPv6, is one of
+  the box's own addresses (`_BOX`). A packet whose network header did
+  not parse has no destination, and is not to the box."""
+  box = _BOX.get()
+  for key, family in (("dst_ip", ipaddress.IPv4Address),
+                      ("dst_ip6", ipaddress.IPv6Address)):
+    raw = packet.get(key)
+    if raw is None:
+      continue
+    return family(raw) in box
+  return False
 
 
 def _eval_zone_compare(node: ast.ZoneCompare, zone_name: str | None) -> bool:

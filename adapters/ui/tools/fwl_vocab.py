@@ -57,6 +57,8 @@ FIELD_DOCS = {
     "pkt.zone": "The zone this block runs in.",
     "pkt.endpoint": "The identity of the endpoint the program runs for "
                     "(tc blocks).",
+    "pkt.to_box": "The destination is one of the box's own addresses "
+                  "(any interface, either family).",
     "tls.present": "A TLS ClientHello opened the connection (decided "
                    "once per connection by f-l7).",
     "tls.sni": "The server name in the ClientHello: ==, !=, ends_with "
@@ -106,6 +108,8 @@ def field_type(ast, name):
     if name in getattr(ast, attr, ()):
       return kind
   if name in getattr(ast, "L7_BOOL_FIELDS", ()):
+    return "flag"
+  if name == getattr(ast, "FIELD_TO_BOX", None):
     return "flag"
   if name in getattr(ast, "L7_NAME_FIELDS", ()):
     return "name"

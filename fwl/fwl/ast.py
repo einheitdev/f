@@ -176,6 +176,16 @@ FIELD_ZONE = "pkt.zone"
 # the program reads it from there. Compared like `ident(...)`: ==, !=,
 # `in [...]`, `in <selector>`; a miss is IDENT_MISS.
 FIELD_ENDPOINT = "pkt.endpoint"
+# `pkt.to_box` is true when the packet's destination address, IPv4 or
+# IPv6, is one of the box's own: what the kernel lists on any of its
+# interfaces, which `fd` writes into two pinned maps
+# (`l7_abi.LOCAL_MAPS`) at every load, before any program is attached,
+# and once a second after. A bool field like the TCP flags, read with
+# no protocol guard, at every hook (FWL_V04_SPEC.md § pkt.to_box).
+FIELD_TO_BOX = "pkt.to_box"
+# What `pkt.to_box` reads from the packet: its destination, in
+# whichever family the packet is.
+TO_BOX_READS = frozenset({"pkt.dst_ip", "pkt.dst_ip6"})
 
 IP_FIELDS = frozenset({FIELD_SRC_IP, FIELD_DST_IP})
 IP6_FIELDS = frozenset({FIELD_SRC_IP6, FIELD_DST_IP6})

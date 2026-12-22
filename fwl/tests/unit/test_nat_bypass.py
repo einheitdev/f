@@ -57,7 +57,8 @@ def test_the_0170_firstboot_gateway_warns_on_its_management_ports():
     assert f"`masquerade` at line {masq}" in w.message
     assert "connections this matches to other hosts leave " \
       "untranslated" in w.message
-    assert "`and pkt.dst_ip == <this box's address in lan>`" in w.message
+    assert "add `and pkt.to_box` (or `and pkt.dst_ip == <this box's " \
+      "address in lan>`)" in w.message
     assert w.format().startswith(f"warning: {w.span.line}:1: ")
 
 
@@ -71,7 +72,8 @@ def test_it_is_a_warning_and_the_policy_still_compiles(tmp_path):
 
 
 def test_bound_to_the_box_it_is_quiet():
-  """What firstboot writes now."""
+  """Bound to the box's address, as firstboot wrote it before
+  `pkt.to_box`."""
   assert _lines(_lan(
     "allow if pkt.proto == udp and pkt.dst_port == 67",
     "allow if pkt.dst_ip == 10.10.0.1",
@@ -79,6 +81,37 @@ def test_bound_to_the_box_it_is_quiet():
     "and pkt.dst_port == 22",
     "allow if pkt.dst_ip == 10.10.0.1 and pkt.proto == tcp "
     "and pkt.dst_port == 443")) == []
+
+
+def test_to_the_box_it_is_quiet():
+  """What firstboot writes now, and what the upgrade rewrites 0.17.0's
+  lines to: `pkt.to_box` names the box's own addresses."""
+  assert _lines(_lan(
+    "allow if pkt.proto == udp and pkt.dst_port == 67",
+    "allow if pkt.to_box",
+    "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22",
+    "allow if pkt.proto == tcp and pkt.dst_port == 443 and pkt.to_box",
+    "allow if pkt.proto == udp and (pkt.to_box or "
+    "pkt.dst_ip == 10.10.0.9)")) == []
+
+
+def test_not_to_the_box_names_nothing():
+  """`not pkt.to_box` is every address but the box's, and `pkt.to_box`
+  on one branch of an `or` leaves the other open."""
+  src = _lan(
+    "allow if not pkt.to_box and pkt.proto == tcp",
+    "allow if pkt.to_box or pkt.proto == icmp")
+  assert _lines(src) == [5, 6]
+
+
+def test_a_masquerade_to_the_box_alone_does_not_bound_the_check():
+  """A source NAT for the box's addresses is not the forwarded
+  traffic's, as one for a named address is not."""
+  src = _lan("allow if pkt.proto == tcp",
+             nat="masquerade if pkt.to_box\nmasquerade")
+  warned = _warnings(src)
+  assert [w.span.line for w in warned] == [5]
+  assert "`masquerade` at line 7" in warned[0].message
 
 
 def test_any_positive_destination_test_names_one():

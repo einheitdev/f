@@ -1,0 +1,19 @@
+name: "a shared helper reads pkt.to_box"
+# The block that calls it declares the maps; the helper parses the
+# destination itself.
+source_fw: |
+  def management(pkt):
+    if pkt.to_box:
+      if pkt.proto == tcp:
+        if pkt.dst_port == 22:
+          allow
+  @xdp(lan)
+  def firewall(pkt):
+    management(pkt)
+    drop
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=22)
+expected:
+  compiles: true
+  bpf_action: allow

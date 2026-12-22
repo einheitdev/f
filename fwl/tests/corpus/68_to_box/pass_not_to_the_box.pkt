@@ -1,0 +1,11 @@
+name: "not pkt.to_box: every address but the box's"
+source_fw: |
+  @xdp(lan)
+  drop if not pkt.to_box and pkt.proto == tcp and pkt.dst_port == 25
+  default allow
+box_addresses: ["10.10.0.1"]
+test_packet:
+  builder: tcp(src_ip="10.10.0.50", dst_ip="10.10.0.1", dst_port=25)
+expected:
+  compiles: true
+  bpf_action: allow
