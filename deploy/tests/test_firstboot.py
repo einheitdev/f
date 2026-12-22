@@ -947,13 +947,36 @@ def test_an_inside_zone_manages_the_box_by_its_own_addresses(shape):
   lan = _block(policy, "lan")
   rules = [ln for ln in lan.splitlines() if ln and not ln.startswith("#")]
   to_box = ["allow if pkt.dst_ip == 10.10.0.1"] if shape == "static" \
-    else ["allow if pkt.to_box"]
-  assert rules[:6] == [
+    else ["allow if pkt.to_box", _DHCP_CLIENT]
+  head = [
     "xdp(lan)", "count lan_total",
     "allow if pkt.proto == udp and pkt.dst_port == 67", *to_box,
     "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 22",
     "allow if pkt.to_box and pkt.proto == tcp and pkt.dst_port == 443"]
-  assert rules.index("masquerade") > 5
+  assert rules[:len(head)] == head
+  assert rules.index("masquerade") > len(head) - 1
+
+
+_DHCP_CLIENT = ("allow if pkt.proto == udp and pkt.src_port == 67 "
+                "and pkt.dst_port == 68")
+
+
+@pytest.mark.parametrize("shape", sorted(_INSIDE))
+def test_an_inside_zone_without_a_static_address_takes_its_lease(shape):
+  """A zone whose address is DHCP's (or the host's) admits its DHCP
+  server's answers to the box: they are sent to the address offered,
+  not yet the box's, or to the broadcast address, so `pkt.to_box` does
+  not take them, and without the rule they were masqueraded out of the
+  uplink and the box never had an address on the zone. A zone with a
+  static address is the server, not a client, and gets no such rule."""
+  lan = _block(_inside(*_INSIDE[shape]), "lan")
+  rules = [ln for ln in lan.splitlines() if ln and not ln.startswith("#")]
+  if shape == "static":
+    assert _DHCP_CLIENT not in rules
+  else:
+    assert rules.index(_DHCP_CLIENT) < rules.index("masquerade")
+    assert rules.index(_DHCP_CLIENT) < rules.index(
+      "drop if pkt.dst_ip == 255.255.255.255")
 
 
 @pytest.mark.parametrize("shape", sorted(_INSIDE))

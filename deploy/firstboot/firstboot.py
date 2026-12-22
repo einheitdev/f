@@ -1637,6 +1637,14 @@ def _zone_block(model, zone, management_ports, inside, uplink_zone,
       out.append(f"allow if pkt.dst_ip == {address}")
     if not addresses:
       out.append("allow if pkt.to_box")
+      # The box's own DHCP client on this zone. Its server answers to
+      # the address it offers, which is not yet the box's, or to the
+      # broadcast address, so neither `pkt.to_box` nor anything above
+      # takes the answer, and it would be masqueraded out of the uplink:
+      # the zone would never get its first lease, nor one after a
+      # reboot. The same rule as the uplink's.
+      out.append("allow if pkt.proto == udp and pkt.src_port == 67 "
+                 "and pkt.dst_port == 68")
     # The management ports of THE BOX, on any of its addresses. By port
     # alone (0.17.0) the rule also took every connection the zone made
     # to that port anywhere: HTTPS and SSH from the LAN went up to the
