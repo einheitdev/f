@@ -9,7 +9,9 @@
 #include <netinet/in.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstring>
 #include <format>
 #include <regex>
 
@@ -276,30 +278,38 @@ auto VerdictCase(const VerdictQuery& q, const json& tables,
     if (q.endpoint->ident) doc["endpoint_ident"] = *q.endpoint->ident;
   }
   // The box's own addresses, which `pkt.to_box` asks about.
-  if (!box.empty()) doc["box_addresses"] = box;
+  if (!box.empty()) {
+    doc["box_addresses"] = box;
+  }
   return doc.dump(2) + "\n";
 }
 
 auto KernelBoxAddresses() -> std::vector<std::string> {
   std::vector<std::string> out;
   ifaddrs* list = nullptr;
-  if (::getifaddrs(&list) != 0) return out;
+  if (::getifaddrs(&list) != 0) {
+    return out;
+  }
   for (auto* a = list; a != nullptr; a = a->ifa_next) {
-    if (a->ifa_addr == nullptr) continue;
-    char text[INET6_ADDRSTRLEN] = {};
-    const void* at = nullptr;
-    if (a->ifa_addr->sa_family == AF_INET) {
-      // The kernel's sockaddr of the family it names.
-      at = &reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr;
-    } else if (a->ifa_addr->sa_family == AF_INET6) {
-      at = &reinterpret_cast<const sockaddr_in6*>(a->ifa_addr)->sin6_addr;
-    } else {
+    if (a->ifa_addr == nullptr) {
       continue;
     }
-    if (::inet_ntop(a->ifa_addr->sa_family, at, text, sizeof(text)) !=
-            nullptr &&
-        std::ranges::find(out, std::string(text)) == out.end()) {
-      out.emplace_back(text);
+    std::array<char, INET6_ADDRSTRLEN> text{};
+    const char* got = nullptr;
+    // The kernel's sockaddr of the family it names, copied out rather
+    // than cast.
+    if (a->ifa_addr->sa_family == AF_INET) {
+      sockaddr_in in{};
+      std::memcpy(&in, a->ifa_addr, sizeof(in));
+      got = ::inet_ntop(AF_INET, &in.sin_addr, text.data(), text.size());
+    } else if (a->ifa_addr->sa_family == AF_INET6) {
+      sockaddr_in6 in6{};
+      std::memcpy(&in6, a->ifa_addr, sizeof(in6));
+      got = ::inet_ntop(AF_INET6, &in6.sin6_addr, text.data(), text.size());
+    }
+    if (got != nullptr && std::ranges::find(out, std::string(got)) ==
+                              out.end()) {
+      out.emplace_back(got);
     }
   }
   ::freeifaddrs(list);
