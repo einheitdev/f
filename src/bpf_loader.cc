@@ -3186,8 +3186,22 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   };
 
   auto sync_object = [&](struct bpf_object* obj) {
-    return SyncObjectMaps(obj, *geoip, geoip_done, table_entries,
-                          table_done, table_spec, *table_specs, handles);
+    auto failed = SyncObjectMaps(obj, *geoip, geoip_done, table_entries,
+                                 table_done, table_spec, *table_specs,
+                                 handles);
+    // The box's own addresses, as soon as an object of the bundle has
+    // the maps and before any program of it is attached: `pkt.to_box`
+    // reads them, and a rule like `allow if pkt.to_box and pkt.dst_port
+    // == 22` would refuse the box's own SSH for as long as they were
+    // empty. On a cold boot the maps are new and empty; across a reload
+    // they are adopted pins that already hold the addresses, and this
+    // touches nothing. A failure is said once, at the end of the load.
+    if (!failed && (handles.l7_local4_fd >= 0 || handles.l7_local6_fd >= 0)) {
+      (void)SyncLocalAddresses(handles.l7_local4_fd, handles.l7_local6_fd,
+                               &handles.l7_local_written,
+                               KernelLocalAddressOps());
+    }
+    return failed;
   };
 
   for (const auto& p : programs) {
