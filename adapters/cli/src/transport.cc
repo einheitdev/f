@@ -1414,7 +1414,8 @@ class FLocalTransport final
                      std::format("f-verdict-{}", ::getpid());
     fs::create_directories(dir, ec);
     const auto pkt = (dir / "packet.pkt").string();
-    if (!WriteFile(pkt, VerdictCase(*query, tables, answers))) {
+    if (!WriteFile(pkt, VerdictCase(*query, tables, answers,
+                                    KernelBoxAddresses()))) {
       return MakeErr(req.id, "write_failed",
           std::format("could not write the packet under {}",
                       dir.string()));

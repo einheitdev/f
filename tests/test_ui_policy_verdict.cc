@@ -2,6 +2,7 @@
 /// @brief A packet in words becomes a case the interpreter runs, and
 /// its answer is read back with the statement that decided.
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <string>
@@ -94,6 +95,23 @@ TEST(VerdictCase, IsACaseTheInterpreterReads) {
       json::object()));
   EXPECT_EQ(v6["test_packet"]["builder"],
             "icmp6(src_ip=\"2001:db8::2\", dst_ip=\"2001:db8::1\")");
+}
+
+// `pkt.to_box` is asked of the box the verdict is asked on: the case
+// carries its addresses, as fwd writes them for the datapath.
+TEST(VerdictCase, CarriesTheBoxsOwnAddresses) {
+  const auto q = *ParseVerdictWords(
+      {"lan", "tcp", "from", "10.0.0.2", "to", "10.0.0.1:22"});
+  const auto doc = json::parse(
+      VerdictCase(q, json::object(), json::object(),
+                  {"10.0.0.1", "203.0.113.7", "fd00::1"}));
+  EXPECT_EQ(doc["box_addresses"],
+            json::array({"10.0.0.1", "203.0.113.7", "fd00::1"}));
+  EXPECT_FALSE(json::parse(VerdictCase(q, json::object()))
+                   .contains("box_addresses"));
+  // Loopback is the box's on any box, and is listed once.
+  const auto box = KernelBoxAddresses();
+  EXPECT_EQ(std::ranges::count(box, std::string("127.0.0.1")), 1);
 }
 
 constexpr const char* kSource =

@@ -88,10 +88,17 @@ auto VerdictNameArgs(const VerdictQuery& query) -> std::vector<std::string>;
 /// endpoint-keyed table's as `"<address>=<class>"`, the answers of the
 /// query's endpoint (`EndpointVerdictAnswers`). A query with an
 /// endpoint is a case of its zone's `@tc_ingress` (`hook`), run for
-/// that endpoint (`endpoint_addrs`, `endpoint_ident`).
+/// that endpoint (`endpoint_addrs`, `endpoint_ident`). `box` is the
+/// box's own addresses (`box_addresses`), what `pkt.to_box` asks
+/// about, as fwd writes them: `KernelBoxAddresses`.
 auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables,
-                 const nlohmann::json& answers = nlohmann::json::object())
-    -> std::string;
+                 const nlohmann::json& answers = nlohmann::json::object(),
+                 const std::vector<std::string>& box = {}) -> std::string;
+
+/// Every address the kernel lists on any of the box's interfaces, IPv4
+/// and IPv6, as text: what fwd writes for `pkt.to_box`
+/// (`f::KernelLocalAddressOps`), for a verdict asked on the box.
+auto KernelBoxAddresses() -> std::vector<std::string>;
 
 /// What a verdict says of a connection its zone holds for f-l7 (the
 /// `l7` of `ParseVerdict`), in the words both clients print: `[{text,

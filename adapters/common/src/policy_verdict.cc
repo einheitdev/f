@@ -5,6 +5,8 @@
 #include "adapters/fw/policy_verdict.h"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 
 #include <algorithm>
 #include <charconv>
@@ -240,7 +242,8 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
 }
 
 auto VerdictCase(const VerdictQuery& q, const json& tables,
-                 const json& answers) -> std::string {
+                 const json& answers, const std::vector<std::string>& box)
+    -> std::string {
   const bool v6 = q.src.find(':') != std::string::npos;
   std::string builder = q.proto + (v6 ? "6" : "");
   builder += std::format("(src_ip=\"{}\", dst_ip=\"{}\"", q.src, q.dst);
@@ -272,7 +275,35 @@ auto VerdictCase(const VerdictQuery& q, const json& tables,
     }
     if (q.endpoint->ident) doc["endpoint_ident"] = *q.endpoint->ident;
   }
+  // The box's own addresses, which `pkt.to_box` asks about.
+  if (!box.empty()) doc["box_addresses"] = box;
   return doc.dump(2) + "\n";
+}
+
+auto KernelBoxAddresses() -> std::vector<std::string> {
+  std::vector<std::string> out;
+  ifaddrs* list = nullptr;
+  if (::getifaddrs(&list) != 0) return out;
+  for (auto* a = list; a != nullptr; a = a->ifa_next) {
+    if (a->ifa_addr == nullptr) continue;
+    char text[INET6_ADDRSTRLEN] = {};
+    const void* at = nullptr;
+    if (a->ifa_addr->sa_family == AF_INET) {
+      // The kernel's sockaddr of the family it names.
+      at = &reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr;
+    } else if (a->ifa_addr->sa_family == AF_INET6) {
+      at = &reinterpret_cast<const sockaddr_in6*>(a->ifa_addr)->sin6_addr;
+    } else {
+      continue;
+    }
+    if (::inet_ntop(a->ifa_addr->sa_family, at, text, sizeof(text)) !=
+            nullptr &&
+        std::ranges::find(out, std::string(text)) == out.end()) {
+      out.emplace_back(text);
+    }
+  }
+  ::freeifaddrs(list);
+  return out;
 }
 
 auto VerdictL7Lines(const json& l7) -> json {

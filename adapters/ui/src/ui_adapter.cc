@@ -4175,7 +4175,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       }
     }
     const auto ran = changes_.InterpretLive(
-        VerdictCase(*query, tables, answers), VerdictNameArgs(*query));
+        VerdictCase(*query, tables, answers, KernelBoxAddresses()),
+        VerdictNameArgs(*query));
     auto verdict = ParseVerdict(ran.result.out, ran.text, ran.segments);
     if (ran.result.rc != 0 || !verdict.value("ok", false)) {
       out["error"] = "the policy's interpreter gave no verdict: " +
