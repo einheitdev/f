@@ -6,7 +6,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
-## [0.18.0] - 2026-12-21
+## [0.18.0] - 2026-12-23
 
 ### Added
 
