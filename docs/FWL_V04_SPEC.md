@@ -1144,7 +1144,7 @@ Only as `pkt.cgroup in <table>`, and `not pkt.cgroup in <table>`, against a tabl
 
 #### Cost
 
-Each table is a hash of u64 ids, one of the verifier's 64 maps. Each read is a loop of at most 16 helper calls and lookups, in every rule that reads it and, at a park, once more for each copy event. Measured with Linux 6.12 on the agent's widest uplink (`agent/tests/test_stack_budget.py` and `test_insn_budget.py`, the `-hostnet` shapes): one policy deciding hostNetwork pods by name adds 2 maps to the uplink's `@tc_egress` (its cgroup table and a table of addresses its rules read), 46 to 48; four, 54.
+Each table is a hash of u64 ids, one of the verifier's 64 maps. Each read is a loop of at most 16 helper calls and lookups, in every rule that reads it and, at a park, once more for each copy event. Measured on the agent's widest uplink (`agent/tests/test_stack_budget.py` and `test_insn_budget.py`, the `-hostnet` shapes): one policy deciding hostNetwork pods by name adds 2 maps to the uplink's `@tc_egress` (its cgroup table and a table of addresses its rules read), 46 to 48; four, 54. The verifier walks that program in 144,467 instructions beside the node's own rules by name, 158,545 with one such policy and 197,487 with four on Linux 6.12; 255,817, 266,952 and 297,634 on 6.6 (30% of its 1,000,000).
 
 #### The oracles
 
