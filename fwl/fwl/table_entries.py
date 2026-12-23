@@ -9,6 +9,7 @@ the way `fd`'s verbs take it:
   - `ipv4`/`ipv6`: one address (a host-length prefix is accepted);
   - `ident`: a u32;
   - `port`: a u16;
+  - `cgroup`: a cgroup v2 id, a u64 other than 0;
   - `service` (a Service frontend): `<vip>:<port>/<tcp|udp>`, valued
     with a service number and optionally `+affinity`;
   - `backend`: `<service number>/<address>:<port>`, a set;
@@ -414,7 +415,8 @@ def check_shape(text) -> None:
   if v is not None and not re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
     _parse_int(v, ast.IDENT_MAX, "an identity")
   if _INT_RE.match(k):
-    _parse_int(k, ast.IDENT_MAX, "an integer key")
+    # An identity, a port or a cgroup id (64 bits).
+    _parse_int(k, ast.CGROUP_ID_MAX, "an integer key")
     return
   # A name: only ever with its class, which tells it from a typo.
   if v is not None and (k == "*" or (re.search(r"[a-z_*-]", k.lower())
@@ -512,6 +514,13 @@ def parse(kind: str, valued, text) -> Entry | None:
     return Entry(_parse_int(k, ast.IDENT_MAX, "an identity"), value)
   if kind == "port":
     return Entry(_parse_int(k, 0xFFFF, "a port"), value)
+  if kind == ast.TABLE_CGROUP_KIND:
+    n = _parse_int(k, ast.CGROUP_ID_MAX, "a cgroup id")
+    if n == 0:
+      raise EntryError(
+        f"'{k}': cgroup id 0 is what a packet with no socket reads; no "
+        f"cgroup has it")
+    return Entry(n, value)
   if _INT_RE.match(k):
     raise EntryError(f"'{k}' is not an address")
   try:
@@ -604,6 +613,9 @@ def key_bytes(kind: str, key: Key) -> bytes:
   local; __u32 peer (host order); __u8 proto; __be16 port; __u8 pad}`,
   the bits past the prefix zero (`struct fwl_tbl_<id>_key`).
   """
+  if kind == ast.TABLE_CGROUP_KIND:
+    # A host-order u64, as the program looks the kernel's ids up.
+    return struct.pack("=Q", key)
   if kind == "service":
     ip, port, proto = key
     return struct.pack(">IHBB", ip, port, proto, 0)
@@ -657,7 +669,7 @@ def lookup(kind: str, entries, value) -> Entry | None:
   carrying a different identity.
   """
   if kind in ("ident", "port", "service", "backend", "service6",
-              "backend6", "affinity"):
+              "backend6", "affinity", ast.TABLE_CGROUP_KIND):
     for e in entries:
       if e.key == value:
         return e

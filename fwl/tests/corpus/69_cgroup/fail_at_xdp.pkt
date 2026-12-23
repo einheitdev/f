@@ -1,0 +1,13 @@
+name: "pkt.cgroup in an @xdp block is refused"
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  table ports { kind = port max = 16 source = "/var/lib/f/tables/ports.txt" }
+
+  @xdp(lan)
+  drop if pkt.cgroup in pod_cg
+  default allow
+test_packet:
+  builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: false
+  compile_error_pattern: "pkt.cgroup in @xdp\\(lan\\)"

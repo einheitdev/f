@@ -10983,6 +10983,10 @@ def _emit_comparison(cmp: ast.Comparison) -> str:
     return _emit_flow_compare(cmp)
   if field_name == ast.FIELD_TTL:
     return _emit_ttl_compare(cmp)
+  if field_name == ast.FIELD_CGROUP:
+    # `pkt.cgroup in <table>`: the walk up the socket's cgroups
+    # (`_emit_fed_table`'s `fwl_tbl_<id>_cgroup`).
+    return f"fwl_tbl_{cmp.operand.table_id}_cgroup(ctx)"
   raise NotImplementedError(
     f"emitter: comparison on {field_name} not supported"
   )
@@ -12852,6 +12856,50 @@ struct {{
 _V6_KEY_BYTES_PTR = _V6_KEY_BYTES.replace("key.ip[", "k->ip[")
 
 
+def _l7_cgroups_helper(zp) -> str:
+  """What a park's copy event says of `pkt.cgroup`: bit k of its
+  `cgroups` (the key's padding) set where the segment's socket is under
+  the k-th cgroup table the rules f-l7 decides read
+  (`l7_rules.cgroup_tables`), which f-l7 reads those rules by. "" for a
+  block whose rules from the park on read none; the copy then leaves
+  the padding 0."""
+  names = l7_rules.cgroup_tables(zp)
+  if not names:
+    return ""
+  ids = {}
+  for r in zp.rules:
+    for n in l7_rules.walk(r.condition):
+      if (isinstance(n, ast.Comparison) and n.lookup is None
+          and n.field.name == ast.FIELD_CGROUP):
+        ids[n.operand.resolved] = n.operand.table_id
+  bits = "".join(
+    f"  if (fwl_tbl_{ids[name]}_cgroup(ctx)) m |= 1u << {k};\n"
+    for k, name in enumerate(names))
+  return ("#define FWL_L7_CGROUPS 1\n"
+          "static __always_inline __u32 fwl_l7_cgroups("
+          "struct xdp_md *ctx) {\n"
+          f"  __u32 m = 0;\n{bits}  return m;\n}}\n\n")
+
+
+# `pkt.cgroup in <table>` (FWL_V04_SPEC.md § pkt.cgroup): the cgroup
+# of the skb's socket and each of its ancestors, asked level by level
+# from the root (level 0) down, each looked up in the table. The
+# kernel answers 0 past the socket's own level, and for a packet with
+# no socket or one that is not a full socket (a TIME_WAIT one; a
+# request socket answers for its listener), which ends the walk: such
+# a packet is in no table. A tc program alone has an skb to ask.
+_CGROUP_WALK = """\
+static __always_inline int fwl_tbl_{tid}_cgroup(struct xdp_md *ctx) {{
+  for (int l = 0; l < {levels}; l++) {{
+    __u64 id = bpf_skb_ancestor_cgroup_id(ctx, l);
+    if (!id) return 0;
+    if (bpf_map_lookup_elem(&{trie}, &id)) return 1;
+  }}
+  return 0;
+}}
+"""
+
+
 def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
   """The map and lookup helpers for one fed table (TABLES.md).
 
@@ -12897,7 +12945,8 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
     key_type = f"struct {trie}_key"
   else:
     key_struct = ""
-    key_type = "__u32" if kind == "ident" else "__u16"
+    key_type = {"ident": "__u32", ast.TABLE_CGROUP_KIND: "__u64"}.get(
+      kind, "__u16")
   map_type = "BPF_MAP_TYPE_LPM_TRIE" if lpm else "BPF_MAP_TYPE_HASH"
   flags = "  __uint(map_flags, BPF_F_NO_PREALLOC);\n" if lpm else ""
   map_decl = (
@@ -12931,6 +12980,9 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
     sig = "__u32 id"
     build = "  __u32 key = id;\n"
     suffix = "id"
+  elif kind == ast.TABLE_CGROUP_KIND:
+    return _maybe_pin(map_decl, pinned_shared) + "\n" + _CGROUP_WALK.format(
+      tid=tid, trie=trie, levels=ast.CGROUP_LEVELS)
   else:
     sig = "__u16 port"
     build = "  __u16 key = port;\n"
@@ -14056,7 +14108,7 @@ def _emit_zone_source(
     if park is not None and not target.is_tc:
       route_helpers = l7park.note_redirects(route_helpers)
     route_helpers = (l7park.early(target.is_tc, l7_udp, l7_stamp) + "\n"
-                     + route_helpers
+                     + _l7_cgroups_helper(zp) + route_helpers
                      + l7park.late(target.is_tc, l7_link, l7_out))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
                             counters=names.counters())

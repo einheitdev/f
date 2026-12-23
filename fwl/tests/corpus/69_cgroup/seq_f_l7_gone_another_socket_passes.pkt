@@ -1,0 +1,30 @@
+name: "f-l7 gone: a socket under no cgroup of the table is not held, and connects"
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  pod_cg: [200]
+hook: tc_egress
+socket_cgroups: [100, 400]
+sequence:
+  - name: "the SYN, f-l7 gone: not held"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40030, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { state: none }
+  - name: "its hello: passed"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40030, sni="www.example.com", ack_seq=5001)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { state: none }

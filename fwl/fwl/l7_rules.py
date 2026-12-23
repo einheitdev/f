@@ -352,6 +352,10 @@ def _tuple_readable(n, decls: dict) -> bool:
   it and the flow's Layer 7 fields."""
   if isinstance(n, (ast.ZoneCompare, ast.L7Compare, ast.L7Held)):
     return True
+  if _is_cgroup(n):
+    # The park reads it for f-l7: the copy event's `cgroups`.
+    decl = decls.get(n.operand.resolved)
+    return decl is not None and decl.source is not None
   ok = (isinstance(n, ast.Comparison) and n.lookup is None
         and n.field.name in _TUPLE_FIELDS
         and not isinstance(n.operand, ast.GeoIp))
@@ -370,6 +374,33 @@ def _check_per_flow(n, where: str, first: ast.Rule) -> None:
       f"between the packets of one flow, and {where} is decided once per "
       f"flow; move the test above the first L7 rule "
       f"(line {first.span.line})", n.span)
+
+
+def _is_cgroup(n) -> bool:
+  return (isinstance(n, ast.Comparison) and n.lookup is None
+          and n.field.name == ast.FIELD_CGROUP)
+
+
+# How many cgroup tables the rules f-l7 decides may read in one block:
+# the copy event carries a bit for each, in 24 bits (`l7_abi.h`,
+# `Event::cgroups`).
+CGROUP_TABLES_MAX = 24
+
+
+def cgroup_tables(zp: ast.ZoneProgram) -> list[str]:
+  """The cgroup tables (resolved names) the rules of a holding block
+  read from its first L7 rule on, in order of first read: bit k of a
+  copy event's `cgroups` is the k-th (FWL_V04_SPEC.md § pkt.cgroup).
+  Empty for a block that holds nothing."""
+  park = getattr(zp, "l7_park", None)
+  if park is None:
+    return []
+  out: list[str] = []
+  for r in zp.rules[park.position:]:
+    for n in walk(r.condition):
+      if _is_cgroup(n) and n.operand.resolved not in out:
+        out.append(n.operand.resolved)
+  return out
 
 
 def _is_to_box(n) -> bool:
@@ -1466,4 +1497,11 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
                     fail_open=bypass is not None, dispatch=True,
                     bypass=bypass, tail=tail, terminate=terminate,
                     prewrite=prewrite)
-  return dataclasses.replace(zp, rules=rules, l7_park=park)
+  out = dataclasses.replace(zp, rules=rules, l7_park=park)
+  read = cgroup_tables(out)
+  if len(read) > CGROUP_TABLES_MAX:
+    raise _err(
+      f"zone '{zp.zone_name}': the rules from the first L7 rule on read "
+      f"{len(read)} cgroup tables, and a copy event carries a bit for "
+      f"each of at most {CGROUP_TABLES_MAX}", first_rule.span)
+  return out

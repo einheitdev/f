@@ -48,6 +48,7 @@ _WORDS = {
   "ENDPOINT_FIELD": "pkt.endpoint",
   "ZONE_FIELD": "pkt.zone",
   "TO_BOX_FIELD": "pkt.to_box",
+  "CGROUP_FIELD": "pkt.cgroup",
   "VLAN_FIELD": "a VLAN field (pkt.vlan_id, pkt.vlan_priority)",
   "TTL_FIELD": "pkt.ttl",
   "FLOW_FIELD": "flow.ttl",

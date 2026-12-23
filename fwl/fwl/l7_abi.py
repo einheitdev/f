@@ -101,6 +101,13 @@ EVENT_OFFSETS = {
   "proto": 36, "stamp": 37, "ts_ns": 40,
   "key": 48, "wire": 88,
 }
+# The key tuple's padding is `cgroups`: three bytes, little-endian, bit
+# k set where the packet's socket is under a cgroup of the k-th cgroup
+# table the zone's rules by name read (`l7_rules.cgroup_tables`;
+# FWL_V04_SPEC.md § pkt.cgroup). Padding before, so 0 reads as under
+# none. Not in EVENT_FORMAT, whose tuples skip their padding.
+EVENT_CGROUPS_OFFSET = EVENT_OFFSETS["key"] + 37
+CGROUP_BITS = 24
 
 # A ruleset's stamp fits the event's three bytes; 0 is no stamp.
 STAMP_BITS = 24
@@ -540,6 +547,7 @@ class Event:
   tail: int = 0
   proto: int = IPPROTO_TCP
   stamp: int = 0
+  cgroups: int = 0
 
 
 def address(family: int, raw: bytes) -> str:
@@ -584,7 +592,9 @@ def decode(raw: bytes) -> Event:
     l4_off=l4_off, gso_size=gso_size, pkt_len=pkt_len, ts_ns=ts_ns,
     key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]),
     tail=tail, proto=proto or IPPROTO_TCP,
-    stamp=int.from_bytes(stamp, "little"))
+    stamp=int.from_bytes(stamp, "little"),
+    cgroups=int.from_bytes(
+      raw[EVENT_CGROUPS_OFFSET:EVENT_CGROUPS_OFFSET + 3], "little"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -699,6 +709,8 @@ struct fwl_l7_tuple {
   __u16 sport;
   __u16 dport;
   __u8  family;
+  // 0; in a copy event's `key`, the cgroup tables the packet's socket
+  // is under (`cgroups`, 24 bits little-endian).
   __u8  pad[3];
 };
 

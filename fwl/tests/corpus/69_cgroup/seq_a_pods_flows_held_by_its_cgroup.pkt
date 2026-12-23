@@ -1,0 +1,52 @@
+name: "a pod's connections held at the uplink's @tc_egress by its cgroup, and decided by name"
+# A rule by name that reads pkt.cgroup holds only the connections of
+# sockets under the table's cgroups (the datapath reads it at the SYN),
+# and f-l7 reads the copy event's bit for the table: the hostNetwork
+# pod selected by a FirewallPolicy, on a Kubernetes node.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  pod_cg: [200]
+hook: tc_egress
+socket_cgroups: [100, 200, 300]
+sequence:
+  - name: "the pod's SYN: pending, passed"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello to a blocked name: denied, consumed"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "another connection of the pod's: pending"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello to another name: allowed by the next rule"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40001, sni="www.example.com", ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the IPv6 SYN"
+    builder: tcp6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello to a blocked name: denied"
+    builder: tls6(src_ip="fd00:1::10", dst_ip="2001:db8::9", src_port=40002, sni="api.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }

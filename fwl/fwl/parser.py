@@ -784,6 +784,7 @@ class _ToAst(Transformer):
   def PORT_FIELD(self, tok): return tok
   def TCP_FLAG_FIELD(self, tok): return tok
   def TO_BOX_FIELD(self, tok): return tok
+  def CGROUP_FIELD(self, tok): return tok
   def ICMP_FIELD(self, tok): return tok
   def ICMP6_FIELD(self, tok): return tok
   def VLAN_FIELD(self, tok): return tok
@@ -1770,6 +1771,15 @@ class _ToAst(Transformer):
     field_tok, table = children
     return ast.L7Compare(field=str(field_tok), op="in", value=None,
                          table=table, span=_span(field_tok))
+
+  def cgroup_in(self, children) -> ast.Comparison:
+    """`pkt.cgroup in <table>`: a comparison of the socket's cgroup
+    against a `kind = cgroup` table, which the analyzer checks."""
+    field_tok, table = children
+    span = _span(field_tok)
+    return ast.Comparison(
+      field=ast.FieldRef(name=ast.FIELD_CGROUP, span=span), op="in",
+      operand=table, span=span)
 
   # --- comparisons + operands ---
 

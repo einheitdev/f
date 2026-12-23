@@ -285,6 +285,7 @@ comparison    : lvalue comp_op rvalue          -> value_compare
               | L7_FIELD ENDS_WITH STRING                 -> l7_ends_with
               | L7_FIELD CONTAINS STRING                  -> l7_contains
               | L7_FIELD "in" table_ref                   -> l7_in
+              | CGROUP_FIELD "in" table_ref               -> cgroup_in
 
 // Layer 7 (FWL_V04_SPEC.md § Layer 7): the right side of an L7 field's
 // comparison is a quoted name or a word (`tls.ech == present`). The
@@ -422,6 +423,11 @@ ZONE_FIELD.13      : /pkt\.zone(?![a-z0-9_])/
 // addresses (FWL_V04_SPEC.md § pkt.to_box). Its own terminal, as
 // pkt.zone has one; the lookahead keeps `pkt.to_boxes` from lexing.
 TO_BOX_FIELD.13    : /pkt\.to_box(?![a-z0-9_])/
+
+// `pkt.cgroup`: the cgroup v2 of the socket that sent the packet
+// (FWL_V04_SPEC.md § pkt.cgroup), read only as `pkt.cgroup in <table>`.
+// Its own terminal, as pkt.to_box has one.
+CGROUP_FIELD.13    : /pkt\.cgroup(?![a-z0-9_])/
 
 // IV-A4: the identity of the endpoint a tc program runs for. Its own
 // terminal for the reason pkt.zone has one: it is a property of the

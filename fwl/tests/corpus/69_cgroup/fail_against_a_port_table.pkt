@@ -1,0 +1,15 @@
+name: "pkt.cgroup against a table of another kind is refused"
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  table ports { kind = port max = 16 source = "/var/lib/f/tables/ports.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in ports
+  allow
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: false
+  compile_error_pattern: "kind = port and cannot be matched against pkt.cgroup"

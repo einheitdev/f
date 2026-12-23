@@ -312,6 +312,17 @@ The v0.1 error table extends with v0.2 entries:
 
 The v0.1 error rows remain unchanged.
 
+## `socket_cgroups` (since 0.19)
+
+A top-level key of a `hook: tc_egress` case: the cgroup v2 ids of the socket that sent every packet of the case (and every step of a sequence), level 1 first (the root's child), the socket's own last, each a u64 other than 0 and 1 (the root), none twice, at most 15. Without it the packets have no socket, as a forwarded packet has none. It is what `pkt.cgroup in <table>` reads (docs/FWL_V04_SPEC.md § `pkt.cgroup`, which says how the BPF oracle maps the ids onto its own process's cgroups).
+
+```yaml
+hook: tc_egress
+table_data:
+  pod_cg: [200]
+socket_cgroups: [100, 200, 300]
+```
+
 ## Schema (delta from v0.1)
 
 The JSON-schema sketch from v0.1 grows two additions inside the

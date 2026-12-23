@@ -1,0 +1,43 @@
+name: "two cgroup tables: f-l7 reads the copy's bit for each, and the second decides"
+# Two pods' rules at one park, and a node-wide one: the socket is under
+# the second table's cgroup alone, so the first pod's rule is false for
+# it in f-l7 too (bit 0 clear, bit 1 set).
+source_fw: |
+  table pod_a { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_a.txt" }
+  table pod_b { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_b.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.dst_port == 443 and tls.sni == "node.example"
+  drop if pkt.cgroup in pod_a and pkt.dst_port == 443 and tls.sni == "a.example"
+  drop if pkt.cgroup in pod_b and pkt.dst_port == 443 and tls.sni == "b.example"
+  allow
+table_data:
+  pod_a: [200]
+  pod_b: [300]
+hook: tc_egress
+socket_cgroups: [100, 300]
+sequence:
+  - name: "the SYN: held (the node-wide rule holds every connection)"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40040, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the first pod's name: not this socket's rule, allowed"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40040, sni="a.example", ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 3 }
+  - name: "another connection: held"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40041, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the second pod's name: denied by its rule"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40041, sni="b.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 2 }

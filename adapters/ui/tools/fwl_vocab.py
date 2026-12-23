@@ -59,6 +59,9 @@ FIELD_DOCS = {
                     "(tc blocks).",
     "pkt.to_box": "The destination is one of the box's own addresses "
                   "(any interface, either family).",
+    "pkt.cgroup": "The cgroup v2 of the socket that sent the packet, or "
+                  "an ancestor: `pkt.cgroup in <cgroup table>` (@tc_egress "
+                  "blocks).",
     "tls.present": "A TLS ClientHello opened the connection (decided "
                    "once per connection by f-l7).",
     "tls.sni": "The server name in the ClientHello: ==, !=, ends_with "
@@ -111,6 +114,8 @@ def field_type(ast, name):
     return "flag"
   if name == getattr(ast, "FIELD_TO_BOX", None):
     return "flag"
+  if name == getattr(ast, "FIELD_CGROUP", None):
+    return "cgroup"
   if name in getattr(ast, "L7_NAME_FIELDS", ()):
     return "name"
   return {"pkt.proto": "protocol", "conntrack(pkt).state": "state",

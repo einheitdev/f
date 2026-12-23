@@ -167,6 +167,12 @@ class PktCase:
   # on the packet before the program met it (the skb mark), or None.
   tunnel_key: dict | None = None
   carried_ident: int | None = None
+  # `socket_cgroups` (FWL_V04_SPEC.md § pkt.cgroup): the cgroup v2 ids
+  # of the socket that sent every packet of the case, from level 1 (the
+  # root's child) down to the socket's own cgroup, or None for packets
+  # with no socket. Also in each packet's fields as `cgroups`, which the
+  # interpreter reads.
+  socket_cgroups: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -1804,6 +1810,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # The box's own addresses, which `pkt.to_box` asks about and the
   # Layer 7 park holds no flow to; `l7_local` is the older name.
   "box_addresses", "l7_local",
+  # The cgroups of the socket that sent the case's packets, which
+  # `pkt.cgroup` reads.
+  "socket_cgroups",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -2544,6 +2553,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     service_seed=_parse_service_seed(doc),
     affinity_seed=_parse_affinity_seed(doc),
     ports_seed=_parse_ports_seed(doc),
+    socket_cgroups=_with_cgroups(doc, [st.packet for st in steps]),
   )
 
 
@@ -3035,7 +3045,47 @@ def load(path: Path, source_fw: str | None = None) -> PktCase:
     ports_seed=_parse_ports_seed(doc),
     tunnel_key=tunnel_key,
     carried_ident=carried,
+    socket_cgroups=_with_cgroups(doc, [packet]),
   )
+
+
+def _parse_socket_cgroups(doc: dict) -> tuple | None:
+  """`socket_cgroups`: the cgroup v2 ids of the socket that sent the
+  case's packets, from level 1 down to its own, each a u64 other than
+  0; None (the key absent) for packets with no socket. A `@tc_egress`
+  case's, the only hook that reads `pkt.cgroup`."""
+  raw = doc.get("socket_cgroups")
+  if raw is None:
+    return None
+  if _parse_hook(doc) != "tc_egress":
+    raise ValueError("socket_cgroups is the cgroups of the socket that "
+                     "sent the packet, which a hook: tc_egress case reads")
+  if not isinstance(raw, list) or not raw:
+    raise ValueError("socket_cgroups is a list of cgroup ids, level 1 "
+                     "first, the socket's own last")
+  if len(raw) >= ast.CGROUP_LEVELS:
+    raise ValueError(f"socket_cgroups: at most {ast.CGROUP_LEVELS - 1} "
+                     f"levels below the root are read")
+  out = []
+  for v in raw:
+    if isinstance(v, bool) or not isinstance(v, int) or not (
+        0 < v <= ast.CGROUP_ID_MAX) or v == 1:
+      raise ValueError(f"socket_cgroups: {v!r} is not a cgroup id below "
+                       f"the root (a u64 other than 0 and 1)")
+    out.append(v)
+  if len(set(out)) != len(out):
+    raise ValueError("socket_cgroups: an id appears twice")
+  return tuple(out)
+
+
+def _with_cgroups(doc: dict, packets) -> tuple | None:
+  """The case's `socket_cgroups`, also put in each of `packets`' fields
+  as `cgroups` (what the interpreter reads)."""
+  chain = _parse_socket_cgroups(doc)
+  if chain is not None:
+    for p in packets:
+      p.fields["cgroups"] = chain
+  return chain
 
 
 def _parse_tunnel(doc: dict) -> tuple[dict | None, int | None]:

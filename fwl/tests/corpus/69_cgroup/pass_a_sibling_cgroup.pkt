@@ -1,0 +1,22 @@
+name: "a sibling of the socket's cgroup is not an ancestor: passed"
+# 301 is a child of 200 beside the socket's own 300, as a second
+# pod is beside the first under its QoS class.
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.proto == tcp and pkt.dst_port == 443
+  allow
+table_data:
+  pod_cg: [301]
+hook: tc_egress
+socket_cgroups: [100, 200, 300]
+test_packet:
+  builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow

@@ -1,0 +1,21 @@
+name: "a socket whose own cgroup is in the table: dropped"
+# The socket's cgroup is the last of socket_cgroups.
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.proto == tcp and pkt.dst_port == 443
+  allow
+table_data:
+  pod_cg: [300]
+hook: tc_egress
+socket_cgroups: [100, 200, 300]
+test_packet:
+  builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: drop

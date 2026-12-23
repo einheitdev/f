@@ -312,8 +312,9 @@ class TestThePktFormat:
       "sel": ["1234", "0"], "c": ["10.0.0.0/8=7", "10.1.0.0/16 8"],
     }
 
+  # An integer key past 64 bits: no table's (a cgroup id is the widest).
   @pytest.mark.parametrize("bad", ['["nope"]', '["10.0.0.0/8=x"]',
-                                   "[4294967296]"])
+                                   "[18446744073709551616]"])
   def test_what_no_table_could_hold_is_refused(self, tmp_path, bad):
     with pytest.raises(ValueError):
       self._load(tmp_path, f"  t: {bad}\n")

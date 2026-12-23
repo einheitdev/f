@@ -1,0 +1,30 @@
+name: "a socket under no cgroup of the table: its connections are not held, the blocked name passes"
+# The node's own processes and every other hostNetwork pod: the rule's
+# packet part is false at the SYN, so the park holds nothing of theirs.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  pod_cg: [200]
+hook: tc_egress
+socket_cgroups: [100, 400]
+sequence:
+  - name: "the SYN: not held"
+    builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40010, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { state: none }
+  - name: "its hello to a blocked name: passed"
+    builder: tls(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40010, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { state: none }

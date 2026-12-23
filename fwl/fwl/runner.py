@@ -1112,7 +1112,7 @@ def _bpf_oracle(
   ).items():
     map_init[name] = entries
   for name, entries in _build_table_map_init(
-    program, case.table_data or {}
+    program, _bpf_cgroup_tables(program, case)
   ).items():
     map_init[name] = entries
   map_init.update(_build_conntrack_map_init(
@@ -1420,7 +1420,7 @@ def _bpf_map_init(program, case, c_source):
   ).items():
     map_init[name] = entries
   for name, entries in _build_table_map_init(
-    program, case.table_data or {}
+    program, _bpf_cgroup_tables(program, case)
   ).items():
     map_init[name] = entries
   map_init.update(_build_conntrack_map_init(
@@ -1833,7 +1833,8 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # is seeded where it is, as `fd` fills every map of the bundle.
   for h in hooks:
     for name, entries in _build_table_map_init(
-      _station_program(full, h), case.table_data or {}
+      _station_program(full, h),
+      _bpf_cgroup_tables(_station_program(full, h), case)
     ).items():
       map_init.setdefault(name, {}).update(entries)
   map_init.update(_build_conntrack_map_init(
@@ -2227,13 +2228,18 @@ def _ct_l7_from_bytes(dumps: dict) -> dict:
   return out
 
 
-def _l7_wire_fields(t: l7_abi.Tuple, proto: str = "tcp") -> dict:
-  """A copy event's wire tuple as a builder's decoded fields."""
+def _l7_wire_fields(t: l7_abi.Tuple, proto: str = "tcp",
+                    cgroups: int = 0) -> dict:
+  """A copy event's wire tuple as a builder's decoded fields, with the
+  event's `cgroups`, which `pkt.cgroup in` reads in its place
+  (`interpreter._cgroup_in`)."""
   if t.family == 6:
     return {"proto": proto, "ether_type": 0x86DD, "src_ip6": t.saddr,
-            "dst_ip6": t.daddr, "src_port": t.sport, "dst_port": t.dport}
+            "dst_ip6": t.daddr, "src_port": t.sport, "dst_port": t.dport,
+            "cgroup_bits": cgroups}
   return {"proto": proto, "ether_type": 0x0800, "src_ip": t.saddr,
-          "dst_ip": t.daddr, "src_port": t.sport, "dst_port": t.dport}
+          "dst_ip": t.daddr, "src_port": t.sport, "dst_port": t.dport,
+          "cgroup_bits": cgroups}
 
 
 def _l7_feed(bench, standin, events, zp) -> None:
@@ -2256,7 +2262,8 @@ def _l7_feed(bench, standin, events, zp) -> None:
     k = ev.key
     decision = standin.copy((k.family, k.saddr, k.daddr, k.sport, k.dport),
                             ev.kind, ev.base_seq, seq, payload,
-                            _l7_wire_fields(ev.wire, proto), tail=ev.tail,
+                            _l7_wire_fields(ev.wire, proto, ev.cgroups),
+                            tail=ev.tail,
                             proto=proto)
     if decision is not None:
       bench.verdict(k.saddr, k.daddr, k.sport, k.dport, decision.state,
@@ -3544,6 +3551,82 @@ def _merged_table_map_ops(programs: list, step) -> tuple:
       have = deletes.setdefault(name, [])
       have.extend(k for k in keys if k not in have)
   return updates, deletes
+
+
+def own_cgroups(proc: str = "/proc/self/cgroup",
+                root: str = "/sys/fs/cgroup") -> list[int]:
+  """The cgroup v2 ids of this process's cgroup and its ancestors below
+  the root of what it sees, level 1 first: the ids
+  `bpf_skb_ancestor_cgroup_id` gives a `BPF_PROG_TEST_RUN` packet,
+  whose socket the kernel makes in the running process's cgroup. Each
+  is the inode number of the cgroup's directory. Empty where there is
+  no cgroup v2 to read."""
+  import os  # pylint: disable=import-outside-toplevel
+  try:
+    with open(proc, encoding="utf-8") as f:
+      line = next((ln for ln in f if ln.startswith("0::")), None)
+  except OSError:
+    return []
+  if line is None:
+    return []
+  parts = [p for p in line[3:].strip().split("/") if p]
+  out = []
+  for i in range(1, len(parts) + 1):
+    try:
+      out.append(os.stat(os.path.join(root, *parts[:i])).st_ino)
+    except OSError:
+      return []
+  return out
+
+
+# Ids the BPF oracle gives a case's cgroups that its socket is not in:
+# none the kernel has handed out (they count up from 1).
+_FOREIGN_CGROUP = 1 << 62
+
+
+def cgroup_map(chain: tuple | None, own: list[int],
+               ids) -> dict[int, int]:
+  """How the BPF oracle writes a case's cgroup ids: {case id: id}. The
+  socket of a `BPF_PROG_TEST_RUN` packet is in the running process's
+  cgroup (`own`, level 1 first), so the case's `socket_cgroups` are
+  matched to that chain from its leaf up: the socket's own cgroup is
+  the process's, its parent the process's parent, and so on. Every
+  other id of `ids` (one the case's tables name and its socket is not
+  under, or every id where its packets have no socket) is given one no
+  cgroup has. Raises ValueError where the chain is deeper than the
+  process's."""
+  chain = tuple(chain or ())
+  if len(chain) > len(own):
+    raise ValueError(
+      f"socket_cgroups names {len(chain)} levels and this process's "
+      f"cgroup is {len(own)} below the root")
+  out = dict(zip(chain, own[len(own) - len(chain):]))
+  for k, i in enumerate(sorted(set(ids) - set(out))):
+    out[i] = _FOREIGN_CGROUP + k
+  return out
+
+
+def _bpf_cgroup_tables(program: ast.Program, case) -> dict:
+  """The case's `table_data` as the BPF oracle seeds it: the entries of
+  every cgroup table written in this process's own ids (`cgroup_map`),
+  the rest as they are."""
+  data = dict(case.table_data or {})
+  kinds = {name: kind for _m, kind, _v, name in _read_tables(program)}
+  cg = [n for n, k in kinds.items()
+        if k == ast.TABLE_CGROUP_KIND and n in data]
+  if not cg:
+    return data
+  ids = set()
+  for n in cg:
+    for t in data[n]:
+      e = table_entries.parse(ast.TABLE_CGROUP_KIND, None, t)
+      if e is not None:
+        ids.add(e.key)
+  m = cgroup_map(getattr(case, "socket_cgroups", None), own_cgroups(), ids)
+  for n in cg:
+    data[n] = [str(m[table_entries.parse(ast.TABLE_CGROUP_KIND, None,
+                                         t).key]) for t in data[n]]
+  return data
 
 
 def _build_table_map_init(

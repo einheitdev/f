@@ -51,8 +51,12 @@ def _prefixes(field: str, operand) -> list[str]:
   return out
 
 
-def _compare(cmp: ast.Comparison) -> dict:
+def _compare(cmp: ast.Comparison, cgroups: dict | None = None) -> dict:
   f, o = cmp.field.name, cmp.operand
+  if f == ast.FIELD_CGROUP:
+    # The copy event's bit for the table (`l7_rules.cgroup_tables`):
+    # f-l7 reads no cgroup table, the park reads them for it.
+    return {"field": f, "op": "in", "bit": (cgroups or {})[o.resolved]}
   if isinstance(o, ast.TableRef):
     return {"field": f, "op": "in_table", "table": o.table_id}
   if f == ast.FIELD_PROTO:
@@ -89,16 +93,17 @@ def _l7(cmp: ast.L7Compare) -> dict:
           "value": l7_rules.normal_name(cmp.value)}
 
 
-def when(cond, zone: str) -> dict:
-  """A rule's condition as the ruleset's condition tree."""
+def when(cond, zone: str, cgroups: dict | None = None) -> dict:
+  """A rule's condition as the ruleset's condition tree. `cgroups`:
+  {cgroup table: its bit} of the zone's (`l7_rules.cgroup_tables`)."""
   if cond is None:
     return {"all": []}
   if isinstance(cond, ast.AndOp):
-    return {"all": [when(c, zone) for c in cond.operands]}
+    return {"all": [when(c, zone, cgroups) for c in cond.operands]}
   if isinstance(cond, ast.OrOp):
-    return {"any": [when(c, zone) for c in cond.operands]}
+    return {"any": [when(c, zone, cgroups) for c in cond.operands]}
   if isinstance(cond, ast.NotOp):
-    return {"not": when(cond.inner, zone)}
+    return {"not": when(cond.inner, zone, cgroups)}
   if isinstance(cond, ast.L7Compare):
     return _l7(cond)
   if isinstance(cond, ast.ZoneCompare):
@@ -107,7 +112,7 @@ def when(cond, zone: str) -> dict:
       hit = not hit
     return {"all": []} if hit else {"any": []}
   if isinstance(cond, ast.Comparison):
-    return _compare(cond)
+    return _compare(cond, cgroups)
   raise ValueError(f"no ruleset form for {type(cond).__name__}")
 
 
@@ -120,12 +125,13 @@ _DATAPATH = {"any": []}
 _PROTO_NUMBERS = {"tcp": 6, "udp": 17}
 
 
-def _with_tcp(rule: ast.Rule, zone: str, tc: bool = False) -> dict:
+def _with_tcp(rule: ast.Rule, zone: str, tc: bool = False,
+              cgroups: dict | None = None) -> dict:
   """An L7 rule's condition with the protocols its hold implies, as the
   datapath holds it: a rule naming no protocol reads TCP flows, and
   QUIC's (UDP) too where it reads a tls.* field
   (`l7_rules.rule_protos`)."""
-  c = when(rule.condition, zone)
+  c = when(rule.condition, zone, cgroups)
   has_proto = any(isinstance(n, ast.Comparison)
                   and n.field.name == ast.FIELD_PROTO
                   for n in l7_rules.packet_part(rule.condition))
@@ -199,8 +205,10 @@ def _tables(program: ast.Program, zps: list) -> dict:
         if c.table is not None:
           ids[c.table.resolved] = c.table.table_id
       for n in l7_rules.walk(r.condition):
+        # Not a cgroup table: the park reads it for f-l7 (`_compare`).
         if (isinstance(n, ast.Comparison)
-            and isinstance(n.operand, ast.TableRef)):
+            and isinstance(n.operand, ast.TableRef)
+            and n.field.name != ast.FIELD_CGROUP):
           ids[n.operand.resolved] = n.operand.table_id
   decls = {t.name: t for t in program.tables}
   return {str(i): {"name": name, "kind": decls[name].kind,
@@ -276,14 +284,16 @@ def _ruleset(program: ast.Program, source_text: str | None) -> dict | None:
     decl = next((z for z in decls if z.name == zp.zone_name), None)
     rules = []
     reach = l7_rules.reachable_entries(zp, park.position)
+    cgroups = {name: k for k, name in
+               enumerate(l7_rules.cgroup_tables(zp))}
     for i, r in enumerate(zp.rules):
       if i < park.position:
         continue
       # The datapath tail's entries f-l7 never reads: the park picks one.
       cond = (_DATAPATH if park.tail is not None and i >= park.tail
-              else _with_tcp(r, zp.zone_name, zp.hook.is_tc)
+              else _with_tcp(r, zp.zone_name, zp.hook.is_tc, cgroups)
               if l7_rules.is_l7_rule(r)
-              else when(r.condition, zp.zone_name))
+              else when(r.condition, zp.zone_name, cgroups))
       entry = {
         "rule": i, "line": r.span.line,
         "text": _text(lines, r.span.line, f"rule {i}"),

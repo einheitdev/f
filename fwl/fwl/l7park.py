@@ -1481,6 +1481,14 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.stamp[2] = (__u8)(FWL_L7_STAMP >> 16);
   s->ev.ts_ns = bpf_ktime_get_ns();
   fwl_l7_tuple_of(p, &s->ev.key);
+#ifdef FWL_L7_CGROUPS
+  // The cgroup tables the segment's socket is under (`pkt.cgroup in`),
+  // in the key's padding, for f-l7 to read the rules by.
+  __u32 cg = fwl_l7_cgroups(ctx);
+  s->ev.key.pad[0] = (__u8)cg;
+  s->ev.key.pad[1] = (__u8)(cg >> 8);
+  s->ev.key.pad[2] = (__u8)(cg >> 16);
+#endif
   __u32 h = p->saddr[0] ^ p->saddr[3] ^ p->daddr[0] ^ p->daddr[3] ^
             ((__u32)p->sport << 16) ^ p->dport;
   h ^= h >> 16;

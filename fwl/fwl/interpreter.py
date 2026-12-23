@@ -22,6 +22,7 @@ from . import drop_abi
 from . import flow_abi
 from . import l7_abi
 from . import l7_model
+from . import l7_rules
 from . import log_abi
 from . import reject_abi
 from . import service_lb
@@ -2717,6 +2718,10 @@ class _Ctx:
     # § Encapsulation: the identity a tunnel stamped on the packet, read
     # by `ident(pkt.src_ip, t, tunnel)`; None when none did.
     self.carried_ident: int | None = None
+    # `pkt.cgroup in <t>` as f-l7 reads it, from a copy event's bits:
+    # the table's resolved name -> its bit (`l7_rules.cgroup_tables`).
+    # Set by `l7_decide`; empty elsewhere.
+    self.cgroup_index: dict[str, int] = {}
     # TABLES.md: canonical table name -> its CIDR strings, mirroring
     # what the bundle's payload holds for `fwl_tbl_<id>`. Keyed by the
     # resolved name rather than the id, because a .pkt names tables the
@@ -3352,6 +3357,8 @@ def l7_decide(program, wire: dict[str, Any], facts,
   ctx = _Ctx(geoip_data={}, zone_name=program.hook.interface,
              table_data=table_data)
   ctx.l7_facts = facts
+  ctx.cgroup_index = {name: k for k, name in
+                      enumerate(l7_rules.cgroup_tables(program))}
   rules = program.rules[park.position:]
   forwarding = (ast.Action.ALLOW, ast.Action.REDIRECT)
   start = None if park.tail is None else park.tail - park.position
@@ -3384,6 +3391,24 @@ def _eval_ct_state_compare(
   if node.op == "in":
     return ct_state in node.states
   raise AssertionError(f"unexpected ct_state op {node.op}")
+
+
+def _cgroup_in(ref: ast.TableRef, packet: dict[str, Any],
+               ctx: "_Ctx") -> bool:
+  """`pkt.cgroup in <table>`: some cgroup of the packet's socket, its
+  own or an ancestor (`cgroups`, the case's `socket_cgroups`), is an
+  entry of the table. A packet with no socket has no `cgroups` and is
+  in no table. What f-l7 reads of a held flow instead is the copy
+  event's `cgroups` (`cgroup_bits`): bit k for the k-th cgroup table
+  the zone's rules by name read (`l7_rules.cgroup_tables`), set where
+  the park found the socket under it."""
+  chain = packet.get("cgroups")
+  if chain is not None:
+    return any(_table_match(int(c), ref, ctx) for c in chain)
+  bits = packet.get("cgroup_bits")
+  if bits is not None and ref.resolved in ctx.cgroup_index:
+    return bool((int(bits) >> ctx.cgroup_index[ref.resolved]) & 1)
+  return False
 
 
 def _to_box(packet: dict[str, Any]) -> bool:
@@ -3806,6 +3831,8 @@ def _eval_comparison(
   """
   if cmp.lookup is not None:
     return _eval_ident_compare(cmp, packet, ctx)
+  if cmp.field.name == ast.FIELD_CGROUP:
+    return _cgroup_in(cmp.operand, packet, ctx)
   if isinstance(cmp.operand, ast.FlowField):
     # False when no record existed: `!=` has nothing to differ from
     # and `==` has nothing to match. The opening packet of a flow

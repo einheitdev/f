@@ -1113,6 +1113,49 @@ A `.pkt` case's `box_addresses: [<address>, ...]` is the list `fwd` would write 
 - `pkt.to_box` compared or assigned.
 - `pkt.to_box` in an L7 rule, or between the first and the last L7 rule of a block.
 
+### `pkt.cgroup`: the cgroup of the socket that sent the packet
+
+*Since 0.19.*
+
+#### Construct
+
+```
+table pod_cg { kind = cgroup  max = 1024  source = "/var/lib/f/tables/pod_cg.txt" }
+endpoints uplink { source_check = off }
+
+@tc_egress(uplink)
+drop if pkt.cgroup in pod_cg and pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+allow
+```
+
+`pkt.cgroup in <table>` is true when the packet carries the socket that sent it (a packet of the box's own, at a `@tc_egress` hook) and that socket's cgroup, or one of its ancestors, is an entry of the table: a table of `kind = cgroup`, whose entries are cgroup v2 ids. It is how one workload's connections are told apart from the rest of a host's where they all leave from the host's address: on a Kubernetes node, a hostNetwork pod's, which is every process under the pod's cgroup (docs/kubernetes.md, "hostNetwork pods by name").
+
+#### Type rules
+
+Only as `pkt.cgroup in <table>`, and `not pkt.cgroup in <table>`, against a table of `kind = cgroup` (`pkt.cgroup == 5` is a syntax error, a table of another kind is refused, and so is a cgroup table against any other field). Only in the rules of a `@tc_egress` block: refused in an `@xdp` block (no skb, let alone a socket), in a `@tc_ingress` block (a packet arriving has no socket of the box's own yet), in a Tier 2 body and in a shared helper. It needs no guard.
+
+#### Semantics
+
+- **The socket's cgroup and its ancestors.** The program asks the kernel for the cgroup of the skb's socket at each level of the hierarchy from the root (level 0) down, `bpf_skb_ancestor_cgroup_id`, and looks each up in the table; the first that is an entry makes it true. 16 levels are read; a cgroup deeper than that is not asked about.
+- **A socket's cgroup is set when it is made**, to the cgroup v2 of the process that makes it, and never changes: a socket handed to another process keeps it, and a process moved to another cgroup keeps its sockets' and makes new ones in the new one. Only cgroup v2 counts (on a host with v1 controllers the socket's v2 cgroup is still what is read).
+- **No socket, no cgroup.** A forwarded packet has none (the stack orphans what it receives) and is in no table. A TIME_WAIT socket's packet (an ACK or a RST it answers with) reads as none; a request socket's (a SYN-ACK) reads its listener's.
+- **An id is the kernel's**: the inode number of the cgroup's directory in the cgroup2 filesystem, unique for as long as the kernel runs (an id is never given again).
+- **In a rule f-l7 decides.** At a `@tc_egress` park (§ Layer 7) `pkt.cgroup in` may stand in an L7 rule and in any rule after the first: the datapath reads it in the hold predicate, so only the connections of sockets under the table's cgroups are held (and, with f-l7 gone, reset), and the park writes it into each copy event for f-l7 (`cgroups`, the key tuple's padding: bit k for the k-th cgroup table the rules from the first L7 rule on read, in order of first read; at most 24 such tables a block). `l7.json` writes it as `{"field": "pkt.cgroup", "op": "in", "bit": k}`, and lists no cgroup table in `tables`: f-l7 reads none.
+
+#### Cost
+
+Each table is a hash of u64 ids, one of the verifier's 64 maps. Each read is a loop of at most 16 helper calls and lookups, in every rule that reads it and, at a park, once more for each copy event. Measured with Linux 6.12 on the agent's widest uplink (`agent/tests/test_stack_budget.py` and `test_insn_budget.py`, the `-hostnet` shapes): one policy deciding hostNetwork pods by name adds 2 maps to the uplink's `@tc_egress` (its cgroup table and a table of addresses its rules read), 46 to 48; four, 54.
+
+#### The oracles
+
+A `.pkt` case's `socket_cgroups: [<id>, ...]` is the cgroups of the socket that sent every packet of the case (and of every step of a sequence), level 1 first, its own last; without it the packets have no socket (docs/PKT_V02_SPEC.md). The interpreter reads it as written. `BPF_PROG_TEST_RUN` gives every packet a socket in the cgroup of the process that runs it, so the BPF oracle writes the case's ids as that process's own (the case's last is its cgroup, the one before its parent, and so on; the chain may be no deeper than the process's) and every other id of the case's tables as one no cgroup has. Corpus `fwl/tests/corpus/69_cgroup` (the socket's own cgroup, an ancestor, a sibling, no socket, an empty table, `not`, the refusals; held, decided and not held at a `@tc_egress` park, two tables' bits, f-l7 gone); `fwl/tests/unit/test_cgroup.py` plants a defect in each oracle.
+
+#### Compile errors
+
+- `pkt.cgroup` compared with anything but `in`, or against a table not of `kind = cgroup`; a cgroup table against another field.
+- `pkt.cgroup` outside the rules of a `@tc_egress` block.
+- More than 24 cgroup tables read by the rules from a block's first L7 rule on.
+
 ### 6.7 `rate_limit` zone scope: `scope=`
 
 v0.1 defined `rate_limit(N, per=<field>)` for a world with one program.
@@ -2003,6 +2046,7 @@ default allow
 | `cidr4`, `cidr6` | a prefix | LPM trie | `<address field> in t` | `10.0.0.0/8`, or a bare address (a host) |
 | `ipv4`, `ipv6` | one address | hash | `<address field> in t` | `192.0.2.10` (`/32` or `/128` accepted) |
 | `port` | a port | hash | `<port field> in t` | `443` |
+| `cgroup` | a cgroup v2 id (a u64, not 0) | hash | `pkt.cgroup in t` (§ `pkt.cgroup`) | `8127` |
 | `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 | `origin`, `origin6` | a service number and a source prefix | LPM trie | never: read by the zone through its frontend table's `origins` (§ Services, "Origins") | `7/203.0.113.0/24=7` |
@@ -3874,7 +3918,7 @@ Of QUIC, `quic.version` is read besides the ClientHello, whose fields are `tls.*
 2. **No flow state, no L7 field.** Refused in the `@tc_egress` block of an endpoints zone that is a tunnel's or a handoff's, that also holds at its `@tc_ingress`, or that says `proxy to` (§ "The box's own connections: the park at `@tc_egress`" below: elsewhere a `@tc_egress` block holds what the box's own sockets send, and nothing it forwards), in the `@tc_ingress` block of an endpoints zone that is a tunnel's, a handoff's, an uplink that masquerades, one with `snat_remote` or one accelerated in XDP (each with its reason: what such a zone does to a packet after its rules, a re-injected segment would not meet; § "Endpoints zones" below), in a `def` body and in a shared helper. Every `@xdp` block has conntrack, and so has every tc block.
 3. **Per-packet and per-flow do not mix.** A TCP flag, `pkt.ttl`, `pkt.vlan_*`, an ICMP field, `flow.ttl`, `conntrack(pkt).state`, `count(...)` and `limited by rate_limit` are refused in an L7 rule.
 4. **L7 rules name their ports.** The packet part bounds `pkt.dst_port` with `==`, a list, a range or a `port` table; otherwise the error says how many TCP ports the rule would hold. A protocol named is `pkt.proto == tcp` or `pkt.proto == udp` (QUIC: `tls.*` alone); another is refused.
-5. **What follows the first L7 rule is decided by f-l7 for a held connection.** The rules from the first L7 rule on, and the default, must be `allow`, `drop`, `reject` or `redirect`, without a rate limit, on what f-l7 can read from the connection's tuple: the protocol, the ports, the addresses (literals, prefixes, fed tables of kinds `cidr4`, `cidr6`, `ipv4`, `ipv6`, `port`, read with `in`: a `value = ident` one by its keys, f-l7 reading no identity), `pkt.zone`, and L7 fields. Anything else is refused with "move it above line N" (and, between two L7 rules, "or below the last"); after the last L7 rule, rule 10 says what else may stand. Rules above the first L7 rule decide every packet, held or not. At most 253 rules from the first L7 rule on, the default included (`l7_rule` is a byte).
+5. **What follows the first L7 rule is decided by f-l7 for a held connection.** The rules from the first L7 rule on, and the default, must be `allow`, `drop`, `reject` or `redirect`, without a rate limit, on what f-l7 can read from the connection's tuple: the protocol, the ports, the addresses (literals, prefixes, fed tables of kinds `cidr4`, `cidr6`, `ipv4`, `ipv6`, `port`, read with `in`: a `value = ident` one by its keys, f-l7 reading no identity), `pkt.zone`, at a `@tc_egress` park `pkt.cgroup in` a cgroup table (which the park reads for f-l7, § `pkt.cgroup`), and L7 fields. Anything else is refused with "move it above line N" (and, between two L7 rules, "or below the last"); after the last L7 rule, rule 10 says what else may stand. Rules above the first L7 rule decide every packet, held or not. At most 253 rules from the first L7 rule on, the default included (`l7_rule` is a byte).
 6. **The cliff is visible.** `fwl compile` prints, per zone that holds connections, the held protocol and ports by rule, the rules f-l7 decides and the fail mode (`fwl/fwl/l7ruleset.py` `report`).
 7. **Warnings.** A zone whose `tls.sni` rules hold TCP alone (`pkt.proto == tcp`) and that may pass UDP/443: QUIC reaches those names uninspected; leave the protocol out, or `drop if pkt.proto == udp and pkt.dst_port == 443`. A forwarding L7 rule on `tls.sni` with no `observe dns_responses` in the unit (Encrypted Client Hello hides the real name).
 8. **Rewrites come before L7 rules.** `masquerade`, `snat` and `dnat` after the first L7 rule are refused: the park copies the frame as the block's rewrites left it, and f-l7 never translates.

@@ -192,7 +192,8 @@
         {"$ref": "#/$defs/port_table"},
         {"$ref": "#/$defs/addr_cmp"},
         {"$ref": "#/$defs/addr_in"},
-        {"$ref": "#/$defs/addr_table"}
+        {"$ref": "#/$defs/addr_table"},
+        {"$ref": "#/$defs/cgroup_in"}
       ]
     },
     "name": {
@@ -275,6 +276,11 @@
     "addr_table": {
       "type": "object", "additionalProperties": false, "required": ["field", "op", "table"],
       "properties": {"field": {"enum": ["pkt.src_ip", "pkt.dst_ip", "pkt.src_ip6", "pkt.dst_ip6"]}, "op": {"const": "in_table"}, "table": {"type": "integer", "minimum": 0}}
+    },
+    "cgroup_in": {
+      "description": "pkt.cgroup in a cgroup table (since 0.19): the packet's socket is under a cgroup of the zone's bit-th cgroup table, as the park found it and wrote into the copy event's cgroups (the key tuple's padding, 24 bits little-endian). f-l7 reads no cgroup table: the tables are not in `tables`.",
+      "type": "object", "additionalProperties": false, "required": ["field", "op", "bit"],
+      "properties": {"field": {"const": "pkt.cgroup"}, "op": {"const": "in"}, "bit": {"type": "integer", "minimum": 0, "maximum": 23}}
     },
     "range": {
       "type": "array",

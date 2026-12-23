@@ -1,0 +1,22 @@
+name: "a packet with no socket (a forwarded one) is in no table: passed"
+# No socket_cgroups: the packet has no socket. BPF_PROG_TEST_RUN's
+# packets carry one, in the runner's cgroup, which the table does not
+# hold.
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints uplink { source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  drop if pkt.cgroup in pod_cg and pkt.proto == tcp and pkt.dst_port == 443
+  allow
+table_data:
+  pod_cg: [300]
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="192.168.49.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: allow

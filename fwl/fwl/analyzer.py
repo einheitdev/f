@@ -74,6 +74,8 @@ _ALLOWED_PROTOS: dict[str, frozenset[ast.Proto]] = {
   ast.FIELD_VLAN_PRIORITY: _ALL_PROTOS,
   # The destination address looked up in the box's own: L3, no guard.
   ast.FIELD_TO_BOX: _ALL_PROTOS,
+  # The skb's socket's cgroup, asked of the kernel: no guard.
+  ast.FIELD_CGROUP: _ALL_PROTOS,
 }
 
 
@@ -124,6 +126,8 @@ def analyze(program: ast.Program) -> ast.Program:
   # § 6, rule 2); refused elsewhere before the passes that do not know
   # them.
   l7_rules.check_outside_rules(program)
+  # `pkt.cgroup` is read in the rules of a @tc_egress block alone.
+  _check_cgroup_outside_rules(program)
   # v0.4 § 6.5 multi-def: validate + type-check the shared helper defs
   # once, returning the set of callable names for the per-zone passes.
   helper_names = _analyze_helpers(program, declared)
@@ -899,6 +903,62 @@ def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
   return out
 
 
+def _is_cgroup_read(cmp: ast.Comparison) -> bool:
+  return cmp.lookup is None and cmp.field.name == ast.FIELD_CGROUP
+
+
+def cgroup_reads(zp: ast.ZoneProgram):
+  """Every `pkt.cgroup in <table>` in a block's rules, in order. Public
+  so the emitter and the Layer 7 ruleset ask the same walk."""
+  for rule in zp.rules:
+    yield from _endpoint_reads(rule.condition, _is_cgroup_read)
+
+
+def _check_cgroup_outside_rules(program) -> None:
+  """`pkt.cgroup` in a Tier 2 body or a shared helper is refused: it is
+  read in a @tc_egress block's rules, which is where the box's own
+  sockets' packets are, and nowhere a helper could be called from
+  another hook."""
+  bodies = [(f"the Tier 2 body of @{zp.hook.kind}({zp.zone_name})",
+             zp.function.body)
+            for zp in program.programs if zp.function is not None]
+  bodies += [(f"def {h.name}", h.body) for h in program.helpers]
+  for where, body in bodies:
+    reads = list(_endpoint_reads_in_stmts(body, _is_cgroup_read))
+    if reads:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"pkt.cgroup in {where}: it is read only in the rules of a "
+          f"@tc_egress block (FWL_V04_SPEC.md § pkt.cgroup)"
+        ),
+        span=reads[0].span,
+      ))
+
+
+def _check_cgroup_hook(zp: ast.ZoneProgram) -> None:
+  """`pkt.cgroup` only at a @tc_egress hook: an XDP program has no
+  skb, and what a tc ingress hook sees was received, and has no
+  socket of the box's own until the stack has delivered it."""
+  if zp.hook.kind == ast.HOOK_TC_EGRESS:
+    return
+  reads = list(cgroup_reads(zp))
+  if not reads:
+    return
+  why = ("an XDP program runs before there is an skb, let alone a "
+         "socket" if not zp.hook.is_tc else
+         "a packet arriving has no socket of the box's own yet")
+  raise FwlException(FwlError(
+    category="semantic",
+    message=(
+      f"pkt.cgroup in @{zp.hook.kind}({zp.zone_name}): it is the cgroup "
+      f"of the socket that sent the packet, read where the box's own "
+      f"packets leave, at a @tc_egress hook; {why}"
+    ),
+    span=reads[0].span,
+  ))
+
+
 def _check_hook_constructs(
   zp: ast.ZoneProgram, helpers, endpoint_zones: dict | None = None,
 ) -> None:
@@ -915,6 +975,7 @@ def _check_hook_constructs(
   """
   endpoint_zones = endpoint_zones or {}
   _check_observe_hook(zp)
+  _check_cgroup_hook(zp)
   for read in dns_reads(zp):
     if read.lookup.dns_client and zp.hook.is_tc:
       raise FwlException(FwlError(
@@ -3030,6 +3091,20 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
       raise _type_error(field_label, op, operand, span)
     return
 
+  if field_name == ast.FIELD_CGROUP:
+    if op != "in" or not isinstance(operand, ast.TableRef):
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          "pkt.cgroup is read only as `pkt.cgroup in <table>`, against "
+          "a table of kind = cgroup: a cgroup is the socket's or one of "
+          "its ancestors, which no single value says"
+        ),
+        span=span,
+      ))
+    _check_table_family(operand, ast.TABLE_CGROUP_KIND, field_label, span)
+    return
+
   if field_name in _NARROW_INT_FIELDS:
     if op in ("==", "!=", "<", ">", "<=", ">="):
       if not isinstance(operand, ast.IntLiteral):
@@ -3874,6 +3949,16 @@ def _check_table_family(
         f"identities with a protocol and ports, and is read only as "
         f"`(<local>, <peer>) in {ref.name}`, never against "
         f"{field_label}"
+      ),
+      span=ref.span or span,
+    ))
+  if ref.family == ast.TABLE_CGROUP_KIND or want == ast.TABLE_CGROUP_KIND:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = {ref.kind or ref.family} and "
+        f"cannot be matched against {field_label}; a table of kind = "
+        f"cgroup holds cgroup ids, read only by `pkt.cgroup in <table>`"
       ),
       span=ref.span or span,
     ))

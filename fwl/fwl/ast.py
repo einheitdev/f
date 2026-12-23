@@ -186,6 +186,18 @@ FIELD_TO_BOX = "pkt.to_box"
 # What `pkt.to_box` reads from the packet: its destination, in
 # whichever family the packet is.
 TO_BOX_READS = frozenset({"pkt.dst_ip", "pkt.dst_ip6"})
+# `pkt.cgroup in <table>`: the cgroup v2 of the socket that sent the
+# packet, or one of its ancestors, is an entry of a `kind = cgroup`
+# table. Not read from the packet: the program asks the kernel for the
+# ancestors of the skb's socket's cgroup (bpf_skb_ancestor_cgroup_id),
+# level by level from the root, so it is a tc field, and read at a
+# `@tc_egress` hook alone, where the box's own sockets' packets carry
+# their socket. A packet with no socket (a forwarded one) is in no
+# table (FWL_V04_SPEC.md § pkt.cgroup).
+FIELD_CGROUP = "pkt.cgroup"
+# How many levels of the hierarchy the read walks, from the root (level
+# 0) down: an ancestor deeper than this is not asked about.
+CGROUP_LEVELS = 16
 
 IP_FIELDS = frozenset({FIELD_SRC_IP, FIELD_DST_IP})
 IP6_FIELDS = frozenset({FIELD_SRC_IP6, FIELD_DST_IP6})
@@ -1176,7 +1188,7 @@ class ZoneDecl:
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
   "backend", "service6", "backend6", "origin", "origin6", "affinity",
-  "policy", "fqdn", "dns",
+  "policy", "fqdn", "dns", "cgroup",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -1198,7 +1210,14 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "policy": "policy",
   "fqdn": "fqdn",
   "dns": "dns",
+  "cgroup": "cgroup",
 }
+
+# A cgroup table (FWL_V04_SPEC.md § pkt.cgroup): cgroup v2 ids, each a
+# u64 as the kernel numbers them (the inode number of the cgroup's
+# directory), fed from a file, a set. Read only by `pkt.cgroup in`.
+TABLE_CGROUP_KIND = "cgroup"
+CGROUP_ID_MAX = (1 << 64) - 1
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
 # -> a service number) and its backend table (`kind = backend`,
