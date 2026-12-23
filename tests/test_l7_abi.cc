@@ -48,6 +48,9 @@ TEST(L7AbiTest, EventOffsetsMatchThePythonLayout) {
   EXPECT_EQ(offsetof(RawTuple, sport), 32);
   EXPECT_EQ(offsetof(RawTuple, dport), 34);
   EXPECT_EQ(offsetof(RawTuple, family), 36);
+  // The key's padding is the event's `cgroups` (l7_abi.py
+  // EVENT_CGROUPS_OFFSET).
+  EXPECT_EQ(offsetof(RawEvent, key) + offsetof(RawTuple, pad), 85);
 }
 
 TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
@@ -131,6 +134,8 @@ auto Record(const std::vector<uint8_t>& data, uint8_t family = kFamilyIpv4)
   raw.key.family = family;
   raw.wire = raw.key;
   raw.wire.sport = kClientPort;
+  raw.key.pad[0] = 0x06;
+  raw.key.pad[2] = 0x80;
   std::vector<uint8_t> out(sizeof(raw));
   std::memcpy(out.data(), &raw, sizeof(raw));
   out.insert(out.end(), data.begin(), data.end());
@@ -161,6 +166,8 @@ TEST(L7AbiTest, DecodesEveryField) {
   EXPECT_EQ(ev->key.sport, kNatPort);
   EXPECT_EQ(ev->wire.sport, kClientPort);
   EXPECT_EQ(ev->wire.dport, kHttps);
+  // The key's padding: the cgroup tables' bits, little-endian.
+  EXPECT_EQ(ev->cgroups, 0x800006U);
   ASSERT_EQ(ev->data.size(), 3U);
   EXPECT_EQ(ev->data.back(), kByte);
 }

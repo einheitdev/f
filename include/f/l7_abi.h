@@ -73,6 +73,8 @@ inline constexpr uint8_t kCopiesPending = 64;
 inline constexpr uint8_t kCopiesMax = 192;
 /// A pending UDP flow's datagrams copied at most (`l7_abi.COPIES_UDP`).
 inline constexpr uint8_t kCopiesUdp = 4;
+/// The cgroup tables a copy event's `cgroups` has a bit for.
+inline constexpr uint8_t kCgroupBits = 24;
 /// A ruleset's stamp (`l7_abi.STAMP_*`): 24 bits, 0 for none.
 inline constexpr uint32_t kStampMax = 0xFFFFFF;
 /// The IP protocols the park holds: TCP, and UDP (QUIC) since phase 2.
@@ -225,6 +227,10 @@ struct RawTuple {
   uint16_t sport;
   uint16_t dport;
   uint8_t family;
+  /// 0, but in a copy event's `key`: the cgroup tables (`pkt.cgroup
+  /// in`) the packet's socket is under, 24 bits little-endian, bit k
+  /// for the k-th the zone's rules read (`Event::cgroups`); padding
+  /// before, so 0 reads as under none.
   uint8_t pad[3];
 };
 
@@ -362,6 +368,10 @@ struct Event {
   uint8_t proto = kIpProtoTcp;
   /// `RawEvent::stamp`: the ruleset to decide the copy by.
   uint32_t stamp = 0;
+  /// `RawEvent::key.pad`: bit k set where the packet's socket is under
+  /// a cgroup of the k-th cgroup table the zone's rules read, as the
+  /// park found it (docs/FWL_V04_SPEC.md § pkt.cgroup); 0 for none.
+  uint32_t cgroups = 0;
   uint64_t ts_ns = 0;
   /// The flow as the box routes it: what conntrack keys.
   Tuple key;

@@ -615,6 +615,22 @@ auto ParseU32(std::string_view text) -> std::optional<uint32_t> {
   return static_cast<uint32_t>(n);
 }
 
+/// `text` as a u64 in decimal, or nothing.
+auto ParseU64(std::string_view text) -> std::optional<uint64_t> {
+  constexpr size_t kDigitsMax = 20;
+  if (text.empty() || text.size() > kDigitsMax ||
+      text.find_first_not_of("0123456789") != std::string_view::npos) {
+    return std::nullopt;
+  }
+  uint64_t n = 0;
+  for (char c : text) {
+    const auto d = static_cast<uint64_t>(c - '0');
+    if (n > (UINT64_MAX - d) / 10) return std::nullopt;
+    n = (n * 10) + d;
+  }
+  return n;
+}
+
 /// `<address>:<port>` -> (address in network order, port), or a
 /// sentence. The port is 1..65535.
 auto ParseAddrPort(std::string_view text, bool v6)
@@ -1225,6 +1241,8 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return "fqdn";
     case TableKeyShape::kDns:
       return "dns";
+    case TableKeyShape::kCgroup:
+      return "cgroup";
   }
   return "?";
 }
@@ -1254,6 +1272,8 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
       return kFqdnKeySize;
     case TableKeyShape::kDns:
       return spec.dns_client ? kDnsClientKeySize : kDnsKeySize;
+    case TableKeyShape::kCgroup:
+      return sizeof(uint64_t);
   }
   return 0;
 }
@@ -1313,6 +1333,16 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       const auto port = static_cast<uint16_t>(*n);
       TableKey key(2, 0);
       std::memcpy(key.data(), &port, 2);
+      return key;
+    }
+    case TableKeyShape::kCgroup: {
+      auto n = ParseU64(item);
+      if (!n || *n == 0) {
+        return std::unexpected(std::format(
+            "'{}' is not a cgroup id (a u64 other than 0, decimal)", item));
+      }
+      TableKey key(sizeof(uint64_t), 0);
+      std::memcpy(key.data(), &*n, sizeof(uint64_t));
       return key;
     }
     case TableKeyShape::kService:
@@ -1465,6 +1495,12 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
     case TableKeyShape::kPort: {
       uint16_t n = 0;
       std::memcpy(&n, key.data(), 2);
+      return std::to_string(n);
+    }
+    case TableKeyShape::kCgroup: {
+      uint64_t n = 0;
+      if (key.size() < sizeof(n)) return "?";
+      std::memcpy(&n, key.data(), sizeof(n));
       return std::to_string(n);
     }
     case TableKeyShape::kService: {

@@ -156,6 +156,7 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
   }
   flow.tail = ev.tail;
   flow.stamp = ev.stamp;
+  flow.cgroups = ev.cgroups;
   // The connection this datagram is of: a decided one it agrees or
   // disagrees with, an undecided one it adds to, or a new one.
   for (size_t i = 0; i < flow.conns.size(); ++i) {
@@ -272,6 +273,7 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
   view.proto = kIpProtoUdp;
   view.wire = flow.wire;
   view.tail = flow.tail;
+  view.cgroups = flow.cgroups;
   auto d = Evaluate(*zone, facts, view, policy->tables);
   std::optional<Label> label;
   if (d.state == State::kAllow) {

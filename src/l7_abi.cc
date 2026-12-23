@@ -85,6 +85,11 @@ auto DecodeEvent(std::span<const uint8_t> record)
              (uint32_t{raw.stamp[1]} << kBitsPerByte) |
              (uint32_t{raw.stamp[2]} << (2 * kBitsPerByte));
   ev.ts_ns = raw.ts_ns;
+  // The key's padding: the cgroup tables the socket is under, three
+  // bytes, little-endian.
+  ev.cgroups = uint32_t{raw.key.pad[0]} |
+               (uint32_t{raw.key.pad[1]} << kBitsPerByte) |
+               (uint32_t{raw.key.pad[2]} << (2 * kBitsPerByte));
   ev.key = TupleOf(raw.key);
   ev.wire = TupleOf(raw.wire);
   ev.data = record.subspan(sizeof(RawEvent), raw.len);

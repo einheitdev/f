@@ -52,6 +52,9 @@ enum class Field : uint8_t {
   kDstIp,
   kSrcIp6,
   kDstIp6,
+  /// `pkt.cgroup in <table>`: the copy event's bit for the table
+  /// (`Expr::bit`, `FlowView::cgroups`), which the park read.
+  kCgroup,
 };
 
 enum class Op : uint8_t {
@@ -104,6 +107,8 @@ struct Expr {
   std::string text;
   /// `in_table`, by the table's id.
   uint32_t table = 0;
+  /// `pkt.cgroup`'s bit of the copy event's `cgroups`.
+  uint8_t bit = 0;
   /// A port compared, or the port ranges of `in`.
   uint16_t port = 0;
   std::vector<PortRange> ports;
@@ -392,6 +397,9 @@ struct FlowView {
   /// The `tail` of the flow's latest copy event: the datapath tail's
   /// entry plus one, 0 for none.
   uint16_t tail = 0;
+  /// The `cgroups` of the flow's latest copy event: what `pkt.cgroup
+  /// in` reads.
+  uint32_t cgroups = 0;
 };
 
 struct Decision {

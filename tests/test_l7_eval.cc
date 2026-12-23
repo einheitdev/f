@@ -287,6 +287,51 @@ TEST(L7RulesetTest, QuicVersionIsReadAndChecked) {
   EXPECT_FALSE(LoadRuleset(bad));
 }
 
+TEST(L7EvalCmpTest, CgroupReadsTheCopysBit) {
+  MemoryTables t;
+  Expr e = Cmp(Field::kCgroup, Op::kIn);
+  e.bit = 2;
+  FlowView v = Flow(443);
+  EXPECT_FALSE(Holds(e, Facts{}, v, t));
+  v.cgroups = 0b100;
+  EXPECT_TRUE(Holds(e, Facts{}, v, t));
+  v.cgroups = 0b011;
+  EXPECT_FALSE(Holds(e, Facts{}, v, t));
+  // Another op is no comparison of it; a bit past the event's is none.
+  v.cgroups = 0xFFFFFF;
+  e.op = Op::kEq;
+  EXPECT_FALSE(Holds(e, Facts{}, v, t));
+  e.op = Op::kIn;
+  e.bit = kCgroupBits;
+  EXPECT_FALSE(Holds(e, Facts{}, v, t));
+  // A packet condition: the park read it, not the opening bytes.
+  EXPECT_FALSE(ReadsL7(e));
+}
+
+TEST(L7RulesetTest, CgroupIsReadAndChecked) {
+  const std::string ech =
+      "\"field\": \"tls.ech\",\n                  \"op\": \"eq\",\n"
+      "                  \"value\": \"present\"";
+  std::string text = CompiledText();
+  auto at = text.find(ech);
+  ASSERT_NE(at, std::string::npos);
+  auto with = [&](std::string_view leaf) {
+    std::string t = text;
+    t.replace(at, ech.size(), leaf);
+    return t;
+  };
+  auto rs = LoadRuleset(
+      with("\"field\": \"pkt.cgroup\", \"op\": \"in\", \"bit\": 23"));
+  ASSERT_TRUE(rs) << rs.error();
+  EXPECT_FALSE(LoadRuleset(
+      with("\"field\": \"pkt.cgroup\", \"op\": \"in\", \"bit\": 24")));
+  EXPECT_FALSE(LoadRuleset(
+      with("\"field\": \"pkt.cgroup\", \"op\": \"eq\", \"bit\": 0")));
+  EXPECT_FALSE(LoadRuleset(with("\"field\": \"pkt.cgroup\", \"op\": \"in\"")));
+  EXPECT_FALSE(LoadRuleset(with(
+      "\"field\": \"pkt.cgroup\", \"op\": \"in\", \"bit\": 0, \"table\": 0")));
+}
+
 TEST(L7EvalCmpTest, PortOperators) {
   MemoryTables t;
   t.Ports(4).insert(8443);

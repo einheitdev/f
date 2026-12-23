@@ -234,6 +234,27 @@ TEST(ParseTableKey, APortIsAU16) {
   EXPECT_FALSE(f::ParseTableKey("65536", spec).has_value());
 }
 
+TEST(ParseTableKey, ACgroupIdIsAU64InHostOrder) {
+  auto spec = Spec(TableKeyShape::kCgroup);
+  auto k = f::ParseTableKey("18446744073709551615", spec);
+  ASSERT_TRUE(k.has_value()) << k.error();
+  ASSERT_EQ(k->size(), 8u);
+  uint64_t n = 0;
+  std::memcpy(&n, k->data(), 8);
+  EXPECT_EQ(n, UINT64_MAX);
+  EXPECT_EQ(f::FormatTableKey(spec, *k), "18446744073709551615");
+  auto small = f::ParseTableKey("8127", spec);
+  ASSERT_TRUE(small.has_value());
+  EXPECT_EQ(f::FormatTableKey(spec, *small), "8127");
+  // 0 is what a packet with no socket reads; no cgroup has it.
+  EXPECT_FALSE(f::ParseTableKey("0", spec).has_value());
+  EXPECT_FALSE(f::ParseTableKey("18446744073709551616", spec).has_value());
+  EXPECT_FALSE(f::ParseTableKey("0x10", spec).has_value());
+  EXPECT_FALSE(f::ParseTableKey("-1", spec).has_value());
+  EXPECT_EQ(f::TableKindName(spec), "cgroup");
+  EXPECT_EQ(f::TableKeySize(spec), 8u);
+}
+
 TEST(ParseTableKey, AnAddressKindHoldsOneAddressInNetworkOrder) {
   auto spec = Spec(TableKeyShape::kAddress);
   auto k = f::ParseTableKey("192.0.2.1", spec);
@@ -295,7 +316,9 @@ TEST_F(ManifestTest, EveryKindAndTheValueAreRead) {
     "hosts": {"id": 3, "map": "fwl_tbl_3", "kind": "ipv4", "max": 8,
               "source": "/h", "ttl": null, "lifetime": "external"},
     "seen": {"id": 4, "map": "fwl_lrn_abcdef0", "kind": "ipv4",
-             "max": 8, "source": null, "ttl": 60, "lifetime": "learned"}
+             "max": 8, "source": null, "ttl": 60, "lifetime": "learned"},
+    "pods": {"id": 5, "map": "fwl_tbl_5", "kind": "cgroup", "max": 8,
+             "source": "/g", "ttl": null, "lifetime": "external"}
   }})");
   auto specs = f::ParseTableSpecs(dir_.string());
   ASSERT_TRUE(specs.has_value()) << specs.error().message;
@@ -312,6 +335,8 @@ TEST_F(ManifestTest, EveryKindAndTheValueAreRead) {
   EXPECT_EQ(by["hosts"].source, "/h");
   EXPECT_TRUE(by["seen"].learned);
   EXPECT_EQ(by["seen"].ttl_s, 60u);
+  EXPECT_EQ(by["pods"].shape, TableKeyShape::kCgroup);
+  EXPECT_FALSE(by["pods"].valued);
 }
 
 TEST_F(ManifestTest, AnAddressValueIsRead) {

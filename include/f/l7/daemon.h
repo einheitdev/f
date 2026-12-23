@@ -463,6 +463,8 @@ class Worker {
     /// and its `stamp`: the ruleset that pick is an entry of.
     uint16_t tail = 0;
     uint32_t stamp = 0;
+    /// The `cgroups` of its latest copy event (eval.h, FlowView).
+    uint32_t cgroups = 0;
     /// Whole, and waiting for the ruleset of its stamp (`Decide`).
     bool waiting = false;
     uint64_t created_ns = 0;
@@ -516,6 +518,8 @@ class Worker {
     uint16_t tail = 0;
     /// The latest datagram's `stamp` (`Flow::stamp`).
     uint32_t stamp = 0;
+    /// The latest datagram's `cgroups` (`Flow::cgroups`).
+    uint32_t cgroups = 0;
     uint64_t created_ns = 0;
     /// This f-l7 wrote the flow's ALLOW, and when.
     bool written = false;

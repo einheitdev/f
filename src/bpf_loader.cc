@@ -728,6 +728,7 @@ auto ParseTableSpecs(std::string_view bundle_dir)
           {"policy", {TableKeyShape::kPolicy, false}},
           {"fqdn", {TableKeyShape::kFqdn, false}},
           {"dns", {TableKeyShape::kDns, false}},
+          {"cgroup", {TableKeyShape::kCgroup, false}},
       };
   for (const auto& [name, row] : manifest["tables"].items()) {
     if (!row.is_object()) {

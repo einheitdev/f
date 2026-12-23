@@ -149,6 +149,9 @@ auto Compare(const Expr& e, const Facts& facts, const FlowView& flow,
       return AddrHolds(e, kFamilyIpv6, flow.wire, true, tables);
     case Field::kDstIp6:
       return AddrHolds(e, kFamilyIpv6, flow.wire, false, tables);
+    case Field::kCgroup:
+      return e.op == Op::kIn && e.bit < kCgroupBits &&
+             ((flow.cgroups >> e.bit) & 1U) != 0;
   }
   return false;
 }
@@ -209,6 +212,7 @@ auto ReadsL7(const Expr& expr) -> bool {
     case Field::kDstIp:
     case Field::kSrcIp6:
     case Field::kDstIp6:
+    case Field::kCgroup:
       return false;
     default:
       return true;

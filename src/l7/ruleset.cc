@@ -41,7 +41,7 @@ struct FieldSpec {
   Field field;
 };
 
-constexpr std::array<FieldSpec, 14> kFields = {{
+constexpr std::array<FieldSpec, 15> kFields = {{
     {.name = "tls.present", .field = Field::kTlsPresent},
     {.name = "tls.sni", .field = Field::kTlsSni},
     {.name = "tls.alpn", .field = Field::kTlsAlpn},
@@ -56,6 +56,7 @@ constexpr std::array<FieldSpec, 14> kFields = {{
     {.name = "pkt.dst_ip", .field = Field::kDstIp},
     {.name = "pkt.src_ip6", .field = Field::kSrcIp6},
     {.name = "pkt.dst_ip6", .field = Field::kDstIp6},
+    {.name = "pkt.cgroup", .field = Field::kCgroup},
 }};
 
 struct OpSpec {
@@ -515,6 +516,22 @@ auto Others(const json& j, Expr e, const std::string& at) -> Result<Expr> {
         }
         e.protos.push_back(static_cast<uint8_t>(*p));
       }
+      return e;
+    }
+    case Field::kCgroup: {
+      // `{"field": "pkt.cgroup", "op": "in", "bit": k}`: the copy
+      // event's bit k.
+      if (e.op != Op::kIn) {
+        return Refuse(at);
+      }
+      if (auto s = Shape(j, {"field", "op", "bit"}, {}, at); !s) {
+        return Error(s.error());
+      }
+      auto bit = UInt(j["bit"], kCgroupBits - 1);
+      if (!bit) {
+        return Error(std::format("{}: bit is 0 to {}", at, kCgroupBits - 1));
+      }
+      e.bit = static_cast<uint8_t>(*bit);
       return e;
     }
     default:

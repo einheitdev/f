@@ -184,6 +184,9 @@ enum class TableKeyShape : uint8_t {
   /// address, `fwl_dnc_`; TableSpec::dns_client) valued {__u64 expires
   /// (ktime ns); __u32 name class; __u32 pad}.
   kDns,
+  /// `cgroup`: cgroup v2 ids, a hash on a u64 (host order), a set,
+  /// read by `pkt.cgroup in` (docs/FWL_V04_SPEC.md § pkt.cgroup).
+  kCgroup,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.
