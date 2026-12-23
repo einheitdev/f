@@ -4,6 +4,7 @@ import argparse
 import pathlib
 import sys
 
+import pytest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -99,14 +100,18 @@ def test_a_dropped_quic_datagram_reads_as_a_timeout():
 def test_the_workloads_pin_a_client_of_each_kind_to_each_node():
   items = kind_l7.workloads(["a", "b"], "f-compiler:x")["items"]
   pods = {i["metadata"]["name"]: i for i in items if i["kind"] == "Pod"}
-  assert set(pods) == {"tls-0", "plain-0", "host-0", "tls-1", "plain-1",
-                       "host-1", "srv"}
+  assert set(pods) == {"tls-0", "plain-0", "host-0", "hostb-0", "tls-1",
+                       "plain-1", "host-1", "hostb-1", "srv"}
   assert pods["tls-1"]["spec"]["nodeName"] == "b"
   assert pods["srv"]["spec"]["nodeName"] == "b"
   assert pods["tls-0"]["metadata"]["labels"] == {"role": "tls"}
-  # The node's own connections (L18, L19): a hostNetwork pod a node.
+  # The node's own connections (L18, L19): two hostNetwork pods a node,
+  # one of which L19's policy selects.
   assert pods["host-1"]["spec"]["hostNetwork"] is True
   assert pods["host-1"]["spec"]["nodeName"] == "b"
+  assert pods["hostb-1"]["spec"]["hostNetwork"] is True
+  assert pods["hostb-1"]["spec"]["nodeName"] == "b"
+  assert pods["hostb-1"]["metadata"]["labels"] == {"role": "hostb"}
   assert "hostNetwork" not in pods["tls-0"]["spec"]
 
 def test_the_nodes_policy_drops_by_name_at_the_uplink_alone():
@@ -117,6 +122,29 @@ def test_the_nodes_policy_drops_by_name_at_the_uplink_alone():
   host = kind_l7.HOST_PODS["spec"]
   assert host["podSelector"] == {"matchLabels": {"role": "host"}}
   assert "@tc_ingress(pods)" in host["policy"]
+
+def test_the_host_pods_policy_passes_the_agents_check():
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall  # noqa: PLC0415
+  c = firewall.check(firewall.FirewallPolicy.from_api(kind_l7.HOST_PODS))
+  assert c.ok, firewall.format_check(c)
+  assert [r.index for r in c.embedded.pods_by_name()] == [1]
+  assert len(c.embedded.hostnet_lines()) == 2
+
+@pytest.mark.parametrize("rc,err,word", [
+  (56, "curl: (56) Recv failure: Connection reset by peer", "RST"),
+  (35, "curl: (35) OpenSSL SSL_connect: Connection reset by peer in "
+   "connection to evil.allowed.test:443", "RST"),
+  (35, "curl: (35) TLS connect error: error:0A00010B:SSL routines::wrong "
+   "version number", "REACHED"),
+  (28, "curl: (28) Connection timed out after 3001 milliseconds",
+   "TIMEOUT"),
+  (7, "curl: (7) Failed to connect", "NOCONN"),
+  (0, "", "BAD"),
+])
+def test_what_curl_met_from_the_node(rc, err, word):
+  assert kind_l7.curl_word(rc, err) == word
 
 def test_a_reset_must_come_within_a_second():
   results = {}

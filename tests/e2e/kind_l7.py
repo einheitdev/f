@@ -95,7 +95,8 @@ their FQDNPolicy admits:
       server and one naming evil.allowed.test is dropped.
 
 Then the node's own connections (docs/kubernetes.md, "The node's own
-connections"): a `host` pod on each node runs on the host network.
+connections"): a `host` pod and a `hostb` pod on each node run on the
+host network.
 
   L18. a FirewallPolicy `nodes-no-evil` dropping evil.allowed.test by
       name in `@tc_egress(uplink)` (every node) is in force on every
@@ -107,10 +108,16 @@ connections"): a `host` pod on each node runs on the host network.
       web server with evil.allowed.test (a pod's connection is
       forwarded, not the node's own, and not held at the uplink); the
       drop events name the policy, its rule and the name;
-  L19. a FirewallPolicy whose pods block drops by name and whose
-      selector selects the hostNetwork pods is reported PARTIAL on
-      every node (the pod's connections are the node's own), with the
-      rest of it in force.
+  L19. a FirewallPolicy `host-pods` whose pods block drops
+      evil.allowed.test by name and whose selector selects the `host`
+      pods (docs/kubernetes.md, "hostNetwork pods by name") is in force
+      on every node, not PARTIAL: from the `host` pod on each node, both
+      families, evil.allowed.test is reset within a second and
+      www.allowed.test reaches the web server (the pod's connections,
+      held at the uplink by its cgroup); from the `hostb` pod beside it
+      on the same node, and from the node itself (curl in the node's
+      container), evil.allowed.test reaches the web server (not held);
+      the drop events name the policy, its rule and the name.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -495,6 +502,8 @@ def workloads(nodes, image):
     items.append(pod(f"plain-{i}", "plain", node, ["sleep", "infinity"]))
     items.append(pod(f"host-{i}", "host", node, ["sleep", "infinity"],
                      host=True))
+    items.append(pod(f"hostb-{i}", "hostb", node, ["sleep", "infinity"],
+                     host=True))
   items.append(pod("srv", "server", nodes[-1],
                    ["python3", "-c", SERVER]))
   return {"apiVersion": "v1", "kind": "List", "items": items}
@@ -555,6 +564,35 @@ def hello(run, pod, host, family, sni):
   return (words[0], words[1] if len(words) > 2 else "",
           float(words[-1]) if len(words) > 1 else 0.0)
 
+
+def curl_word(rc, stderr):
+  """What a curl of `https://<sni>/` from a node container met, as
+  CLIENT's words: RST (reset), TIMEOUT, NOCONN, or REACHED (the server
+  answered the ClientHello with its hash, which is no TLS, so curl
+  reports an SSL error: the hello got there)."""
+  low = (stderr or "").lower()
+  if "reset" in low:
+    return "RST"
+  if rc == 28:
+    return "TIMEOUT"
+  if rc in (6, 7):
+    return "NOCONN"
+  if rc != 0 and ("ssl" in low or "tls" in low or rc == 35):
+    return "REACHED"
+  return "BAD"
+
+def node_hello(run, docker, node, addr, family, sni):
+  """(word, address, seconds) of a TLS connection from the node itself
+  (a process of the node's container, in no pod's cgroup) to `addr` on
+  443 naming `sni`, by curl (`curl_word`)."""
+  host = f"[{addr}]" if family == 6 else addr
+  t0 = time.monotonic()
+  r = subprocess.run([docker, "exec", node, "curl", "-sS", "-k",
+                      f"-{family}", "--max-time", "3", "--resolve",
+                      f"{sni}:443:{host}", f"https://{sni}/"],
+                     capture_output=True, text=True, check=False)
+  return (curl_word(r.returncode, r.stderr), addr,
+          round(time.monotonic() - t0, 2))
 
 def initial(sni):
   """A QUIC v1 client's first Initial naming `sni`, as a browser's
@@ -1000,8 +1038,9 @@ def firewall_scenario(run, results, nodes, has6):
                 for p, n in want.items()) for ln in lines),
     f"names {names}; lines {lines[:4]}")
 
-def node_scenario(run, results, nodes, web, has6):
-  """L18-L19: the node's own connections by name."""
+def node_scenario(run, results, docker, nodes, web, has6):
+  """L18-L19: the node's own connections by name, and a hostNetwork
+  pod's by its policy."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -1047,22 +1086,43 @@ def node_scenario(run, results, nodes, web, has6):
   run.k("delete", "firewallpolicy", "nodes-no-evil")
 
   run.k("apply", "-f", "-", stdin=json.dumps(HOST_PODS))
-  base.wait("host-pods decided on every node", lambda: all(
-    firewall_state(d, "host-pods") != "absent"
+  base.wait("host-pods in force on every node", lambda: all(
+    firewall_state(d, "host-pods") == "enforced"
     for d in agent_status(run).values()), timeout=300, every=3)
   time.sleep(3)
   docs = agent_status(run)
-  why = {n: next((r.get("reason", "") for r in
-                  (d.get("firewall") or {}).get("refused") or ()
-                  if r.get("name") == "host-pods"), "")
-         for n, d in docs.items()}
   states = {n: firewall_state(d, "host-pods") for n, d in docs.items()}
-  results["L19. a pods block by name selecting hostNetwork pods: PARTIAL "
-          "on every node, saying why"] = (
-    len(states) >= 2 and set(states.values()) == {"partial"}
-    and all("hostNetwork pod" in w and "demo/host-" in w
-            for w in why.values()),
-    f"states {states}; why {why}")
+  cases = []
+  for i, node in enumerate(nodes):
+    for f in fams:
+      cases += [
+        (f"host-{i} IPv{f} evil", hello(run, f"host-{i}", addr[f], f,
+                                        "evil.allowed.test"), "RST"),
+        (f"host-{i} IPv{f} www", hello(run, f"host-{i}", addr[f], f,
+                                       "www.allowed.test"), "OK"),
+        (f"hostb-{i} IPv{f} evil", hello(run, f"hostb-{i}", addr[f], f,
+                                         "evil.allowed.test"), "OK"),
+        (f"node {i} IPv{f} evil", node_hello(run, docker, node, addr[f], f,
+                                             "evil.allowed.test"),
+         "REACHED"),
+      ]
+  name = ("L19. a pods block by name selecting one hostNetwork pod of two "
+          "on each node: in force, its evil name reset by its cgroup at "
+          "the uplink, the other pod and the node itself not held, both "
+          "families")
+  judge(results, name, cases)
+  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  dropped = [d for d in agent_json(run, pod_a, "drops")
+             if d.get("hook") == "l7" and d.get("firewall")
+             and d["firewall"].get("policy") == "host-pods"]
+  lines = [kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped]
+  ok, detail = results[name]
+  results[name] = (
+    ok and len(states) >= 2 and set(states.values()) == {"enforced"}
+    and bool(dropped)
+    and all(d.get("name") == "evil.allowed.test" for d in dropped)
+    and any("FirewallPolicy host-pods rule" in ln for ln in lines),
+    f"states {states}; drops {lines[:2]}; " + detail)
   run.k("delete", "firewallpolicy", "host-pods")
 
 def l7_ready(run):
@@ -1183,7 +1243,7 @@ def main():
       for n in run.kj("get", "nodes")["items"]), timeout=300)
     run.k("apply", "-f", "-",
           stdin=json.dumps(workloads(nodes, args.compiler_image)))
-    base.wait("the demo pods", lambda: len(base.pods(run, "demo")) >= 7,
+    base.wait("the demo pods", lambda: len(base.pods(run, "demo")) >= 9,
               timeout=300)
     srv = dual.pod_ips(run, "demo", "role=server")["srv"]
     web = web_servers(run, args.docker, compiler, web_names(args.name))
@@ -1192,7 +1252,7 @@ def main():
     scenario(run, results, args.docker, web, nodes, has6)
     seccomp_check(run, results)
     firewall_scenario(run, results, nodes, has6)
-    node_scenario(run, results, nodes, web, has6)
+    node_scenario(run, results, args.docker, nodes, web, has6)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:

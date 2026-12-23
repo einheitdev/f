@@ -81,8 +81,15 @@ node's own connections (its processes, hostNetwork pods), every one of
 them, held at the uplink's egress (fwl's park for the box's own
 sockets); its tail goes at the end of the node's uplink @tc_egress with
 no selector, the nodeSelector picking the nodes. A pods block by name
-that selects a hostNetwork pod on the node is said `PARTIAL` there
-(`translate._host_network_partial`): such a pod crosses no veth.
+that selects a hostNetwork pod on the node decides that pod's
+connections there too (`Embedded.hostnet_lines`): such a pod crosses no
+veth, and its sockets are the node's, so its drops by name go at the
+end of the uplink's @tc_egress as well, selecting the pod by the cgroup
+kubelet made for it (fwl's `pkt.cgroup in`, a table of the pod's cgroup
+ids, `<prefix>_cg`, which the agent finds under the node's root cgroup:
+cgroups.py). Where the node cannot (cgroup v1, the pod's cgroup not
+there yet, no uplink) it says so, `PARTIAL`
+(`translate._hostnet`).
 
 **Handing connections to a proxy** (docs/kubernetes.md, "Handing
 connections to a proxy"). The tail may also say `proxy to <upstream>`,
@@ -150,6 +157,9 @@ NAME_CLASS = 1
 # a node, for the policy's rules by name.
 L7_SRC = "l7src"
 L7_SRC6 = "l7src6"
+# The table of the cgroups of the hostNetwork pods it selects on a
+# node, which the uplink's @tc_egress reads (fwl's `pkt.cgroup in`).
+L7_CGROUP = "cg"
 # Where rules by name may stand: the park sits at the pods' @tc_ingress,
 # what a selected pod sends.
 L7_BLOCK = (POD_ZONE, "tc_ingress")
@@ -189,6 +199,8 @@ _REFUSED = {
           "`endpoints uplink`",
   "UPSTREAM": "an upstream is declared in spec.upstreams (an address or "
               "a Service, and its port), not in the program",
+  "CGROUP_FIELD": "pkt.cgroup is the agent's (a selected hostNetwork "
+                  "pod's sockets); select pods with the selectors",
 }
 
 # The rule actions a policy may take. allow and drop are terminal;
@@ -393,6 +405,29 @@ class Embedded:
     """The node's name of the table of the selected pods' addresses its
     rules by name read (f-l7's alone)."""
     return f"{self.prefix}_{L7_SRC if family == 4 else L7_SRC6}"
+
+  def cgroup_table(self):
+    """The node's name of the table of the cgroups of the hostNetwork
+    pods it selects there, which its rules by name read at the uplink's
+    @tc_egress (`hostnet_lines`)."""
+    return f"{self.prefix}_{L7_CGROUP}"
+
+  def hostnet_lines(self):
+    """Its drops by name of @tc_ingress(pods) for the end of the
+    uplink's @tc_egress, selecting the hostNetwork pods it selects on
+    the node by their cgroups (`cgroup_table`): such a pod's sockets
+    are the node's, from the node's address, and cross no veth, and the
+    park there reads the cgroup each socket was made in. A `proxy to`
+    is not among them: the node's own connections are not handed to a
+    proxy (`translate._hostnet`)."""
+    guard = f"pkt.cgroup in {self.cgroup_table()}"
+    out = []
+    for r in self.pods_by_name():
+      if r.proxy:
+        continue
+      out.append(comment(self.name, r))
+      out.append(r.emitted.replace(SRC_GUARD, guard, 1))
+    return out
 
   def named_proxies(self):
     """Its `proxy to` rules that read a name."""

@@ -41,6 +41,7 @@ import sys
 import threading
 import time
 
+from f_agent import cgroups
 from f_agent import configspec
 from f_agent import docs
 from f_agent import drops as drop_events
@@ -653,6 +654,10 @@ class Agent:
     if not in_force:
       # Tried again every --resync seconds, as it always was.
       self.pending = True
+    if getattr(plan, "cgroups_pending", False):
+      # A hostNetwork pod a FirewallPolicy decides by name has no cgroup
+      # yet: looked for again at the next --resync, until it has.
+      self.pending = True
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
@@ -779,10 +784,14 @@ class Agent:
       self.planner.reset()
       self.next_full = self.monotonic() + getattr(self.args, "full_resync",
                                                   300.0)
+    # The node's pods' cgroups, read once this pass if a FirewallPolicy
+    # decides a hostNetwork pod's connections by name.
+    lookup = cgroups.Lookup(getattr(self.args, "cgroup_root", cgroups.ROOT))
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers,
                                extra_pod_ips6=extra6, planner=self.planner,
-                               sizes=self._sizes(), firewall=fw.in_force())
+                               sizes=self._sizes(), firewall=fw.in_force(),
+                               host_cgroups=lookup)
     failed = getattr(self.rec, "resize_failed", None)
     if failed is not None and failed(plan):
       # fwl or fd refused the policy that resizes a Services table (the
@@ -793,7 +802,8 @@ class Agent:
                                  extra_pod_ips6=extra6,
                                  planner=self.planner,
                                  sizes=self._sizes(), resize=False,
-                                 firewall=fw.in_force())
+                                 firewall=fw.in_force(),
+                                 host_cgroups=lookup)
       usable = False
     if not usable or plan.dropped:
       return plan
@@ -1435,6 +1445,10 @@ def build_parser(environ=None):
   p.add_argument("--table-dir", default="/var/lib/f/tables")
   p.add_argument("--compiled-dir", default="/var/lib/f/compiled")
   p.add_argument("--record-dir", default="/run/f/cni")
+  p.add_argument("--cgroup-root", default=cgroups.ROOT,
+                 help="the node's root cgroup (cgroup v2), where the agent "
+                 "finds each hostNetwork pod's cgroup for a FirewallPolicy "
+                 "that selects one (cgroups.py)")
   p.add_argument("--cni-conf-dir", default="/etc/cni/net.d")
   p.add_argument("--cni-bin-dir", default="/opt/cni/bin",
                  help="where the plugin is installed (removed by "

@@ -560,6 +560,12 @@ spec:
             - name: config
               mountPath: /etc/f-cni-config
               readOnly: true
+            # The node's cgroup v2 root, read only: where the agent finds
+            # the cgroup of each hostNetwork pod a FirewallPolicy selects,
+            # whose connections it decides by name (f_agent/cgroups.py).
+            - name: cgroup
+              mountPath: /host/sys/fs/cgroup
+              readOnly: true
             {{- with .Values.extraVolumeMounts.agent }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

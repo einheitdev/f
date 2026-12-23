@@ -219,7 +219,7 @@ _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
 # way to it. The node map goes in before them: a pod on a new node is
 # reachable through the tunnel before anything names it.
 _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
-               "names": 0, "fw_addr": 0, "fw_port": 0,
+               "names": 0, "fw_addr": 0, "fw_port": 0, "cgroup": 0,
                "iso": 1,
                "backend": 2, "origin": 3, "affinity": 3, "service": 4,
                "cidrcache": 5,

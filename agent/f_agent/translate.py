@@ -139,6 +139,7 @@ import ipaddress
 import json
 import re
 
+from f_agent import cgroups as cgroups_mod
 from f_agent import firewall as fwpol
 from f_agent import fqdn
 from f_agent import identity as ids
@@ -178,6 +179,16 @@ ENCRYPTION_MODES = ("none", "wireguard")
 IPCACHE_MAX = 1 << 19
 CIDRCACHE_MAX = 16384
 SELECTOR_MAX = 1 << 15
+# A FirewallPolicy's table of the cgroups of the hostNetwork pods it
+# selects on a node (`firewall.Embedded.cgroup_table`): kubelet's
+# --max-pods is 110 by default and at most a few hundred.
+HOSTNET_CG_MAX = 1024
+# How many FirewallPolicies may decide the hostNetwork pods they select
+# by name at a node's uplink: the park's copy event has a bit for each
+# cgroup table its rules read, 24 of them (fwl's
+# `l7_rules.CGROUP_TABLES_MAX`). Fewer fit where the uplink's program
+# runs out of maps first (`translate`, `hook_maps`).
+HOSTNET_POLICIES_MAX = 24
 # The policy tables: one entry per (local identity, peer identity,
 # protocol, port block) the NetworkPolicies admit, per direction. A
 # trie that allocates as it fills, so the bound costs nothing unused.
@@ -537,6 +548,11 @@ class Plan:
   # Those in its text whose rules by name it leaves out, name -> why
   # (no Layer 7, or an FQDNPolicy's tls holds the pods' connections).
   firewall_partial: dict = dataclasses.field(default_factory=dict)
+  # A FirewallPolicy selects a hostNetwork pod on the node whose cgroup
+  # kubelet has not made yet (or the agent did not find): the agent
+  # translates again soon, so the pod's connections are decided by name
+  # once it is there (`_hostnet`).
+  cgroups_pending: bool = False
   # incremental.Engine's: which of its plans this is, the one its
   # `deltas` ({table: (added, removed)}) are from, and those deltas;
   # None for a whole translation, which the reconciler diffs whole.
@@ -910,7 +926,8 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
 
 def render(config, dual=False, origins=False, affinity=False, blocks=(),
            blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False,
-           firewall=(), sni_slots=0, fw_l7=(), fw_proxy=None):
+           firewall=(), sni_slots=0, fw_l7=(), fw_proxy=None,
+           fw_hostnet=()):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   No NetworkPolicy appears in it: what they allow is the contents of
@@ -952,6 +969,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   {upstream: address}} of those of `fw_l7` whose `proxy to` hands
   connections to their upstreams here (`_proxy_modes`); another's has
   f-l7 reset them, and one not in `fw_l7` drops them per packet.
+  `fw_hostnet`: those of `fw_l7` whose drops by name of the pods'
+  @tc_ingress also decide the connections of the hostNetwork pods they
+  select here (`_hostnet`): they go at the end of the uplink's
+  @tc_egress as well, selecting those pods by their cgroups
+  (`firewall.Embedded.hostnet_lines`), with the table of them.
   """
   sizes = sizes or {}
   sni_slots = sni_slots if fqdn_on else 0
@@ -1075,6 +1097,9 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   for fw in firewall:
     out += fw.declarations(config.table_dir, SELECTOR_MAX, dual=dual,
                            l7=fw.name in fw_l7, proxy=fw.name in fw_proxy)
+    if fw.name in fw_hostnet:
+      out.append(_table(fw.cgroup_table(), "cgroup", HOSTNET_CG_MAX,
+                        config.table_dir))
     if fw.name in fw_proxy:
       out += fw.upstream_lines(fw_proxy[fw.name])
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
@@ -1172,7 +1197,8 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     # decides them once per connection, from what it reads (fwl's rule
     # 5), after every per-packet check.
     out += _firewall_l7_lines(firewall, fw_l7, dual,
-                              block=fwpol.L7_NODE_BLOCK)
+                              block=fwpol.L7_NODE_BLOCK,
+                              hostnet=fw_hostnet)
     out += [
       "allow",
       "",
@@ -1315,7 +1341,7 @@ def onward_ranges(cluster, config, dual, tables):
         tables[name].add(f"{r}={ids.CLUSTER}")
 
 def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None,
-                       block=fwpol.L7_BLOCK):
+                       block=fwpol.L7_BLOCK, hostnet=()):
   """The FirewallPolicies' rules by name, in order of name, for the end
   of the pods' @tc_ingress: drops and `proxy to`s f-l7 decides once per
   connection, which read only what it reads (fwl's rule 5), so every
@@ -1324,13 +1350,16 @@ def _firewall_l7_lines(firewall, fw_l7, dual, fw_proxy=None, onward=None,
   drop; a `proxy to` by name bounded by `onward` (`onward_guard`).
   With `block` the uplink's @tc_egress (`fwpol.L7_NODE_BLOCK`), the
   drops by name of the node's own connections, for the end of that
-  hook."""
+  hook, and those of `hostnet`'s pods' @tc_ingress, which decide the
+  connections of the hostNetwork pods they select by their cgroups."""
   out = []
   for fw in firewall:
     if fw.name not in fw_l7:
       continue
     lines = fw.l7_lines(*block, dual=dual,
                         proxy=fw.name in (fw_proxy or {}), onward=onward)
+    if block == fwpol.L7_NODE_BLOCK and fw.name in hostnet:
+      lines = lines + fw.hostnet_lines()
     if lines:
       out += [f"# FirewallPolicy {fw.name}: its rules by name, decided by "
               "f-l7 once per connection"] + lines
@@ -1659,8 +1688,11 @@ def _fqdn_host_network(cluster, config, policy, subject, warnings):
   """Says so when an FQDNPolicy with `tls` selects a hostNetwork pod on
   this node: such a pod is the node, as for every NetworkPolicy, so
   neither its names nor their SNI decide its connections. A
-  FirewallPolicy rule by name in @tc_egress(uplink) decides the node's
-  own connections."""
+  FirewallPolicy that selects the pod decides them by name, by the
+  pod's cgroup (`_hostnet`): an FQDNPolicy admits what its names allow
+  and the pod's NetworkPolicy isolation drops the rest, and neither
+  isolation nor DNS-learned addresses exist for a pod that is the
+  node."""
   require, suffices = fqdn.tls_of(policy, [])
   if not (require or suffices):
     return
@@ -1675,42 +1707,113 @@ def _fqdn_host_network(cluster, config, policy, subject, warnings):
       f"pod{'s' if len(hit) > 1 else ''} {', '.join(hit)} on this node, "
       "whose connections are the node's own: no FQDNPolicy or "
       "NetworkPolicy applies to a hostNetwork pod, and its SNI is not "
-      f"read; a FirewallPolicy rule by name in "
-      f"@tc_egress({fwpol.HOST_ZONE}) decides the node's own connections")
+      "read; a FirewallPolicy that selects the pod decides its "
+      "connections by name")
 
-def _host_network_partial(cluster, config, fw_here, partial):
-  """Names in `partial` each FirewallPolicy with rules by name in
-  @tc_ingress(pods) whose selectors select a hostNetwork pod on this
-  node: such a pod's connections are the node's own, from the node's
-  address, and cross no pod's veth, so those rules never see them. The
-  rest of the policy, and its rules by name for its other pods, are in
-  force; a rule by name in @tc_egress(uplink) decides the node's own
-  connections, every one of them."""
+# Why a node does not tell a hostNetwork pod's sockets from its own, by
+# `cgroups.mode`.
+_CGROUP_MODES = {
+  cgroups_mod.HYBRID: ("the node's cgroups are hybrid (v1 controllers, "
+                       "v2 at unified), where kubelet arranges the v1 "
+                       "hierarchies by pod and a socket's cgroup is its "
+                       "v2 one"),
+  cgroups_mod.V1: ("the node's cgroups are v1, which kubelet arranges by "
+                   "pod and a socket's cgroup is not of"),
+  cgroups_mod.NONE: "the agent finds no cgroup v2 at {root}",
+}
+
+def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
+  """(the names of the policies of `fw_l7` whose drops by name of the
+  pods' @tc_ingress decide the connections of the hostNetwork pods
+  they select on this node, {name: why} of those whose rules by name
+  do not decide all of them, whether a pod's cgroup is still to come).
+
+  Such a pod's connections are the node's own, from the node's address,
+  and cross no pod's veth, so its policy's rules there never see them.
+  They leave by the uplink's @tc_egress, where the park holds the
+  node's own connections: the policy's drops by name go there too,
+  selecting the pods by the cgroups kubelet made for them
+  (`firewall.Embedded.hostnet_lines`; fwl's `pkt.cgroup in`), whose ids
+  go into the policy's `<prefix>_cg` (`lookup`, cgroups.Lookup: what
+  the node's root cgroup holds). Not where the node cannot tell their
+  sockets from its own (cgroup v1 or hybrid) or has no uplink, nor for
+  more than HOSTNET_POLICIES_MAX, or more than the uplink's program has
+  maps for (`translate`, `hook_maps`); a pod whose cgroup is not
+  there yet (kubelet makes it as it starts the pod) is the node's until
+  it is, and the agent looks again soon (`Plan.cgroups_pending`). A
+  `proxy to` hands none of them over (the node's own connections are
+  not handed to a proxy)."""
   mine = [p for p in (getattr(cluster, "pods", None) or {}).values()
           if p.host_network and p.node == config.node_name
           and p.phase not in ("Succeeded", "Failed")]
+  on, partial, pending = [], {}, False
   if not mine:
-    return
+    return on, partial, pending
   for fw in fw_here:
     rules = fw.pods_by_name()
-    if not rules:
+    if not rules or fw.name not in fw_l7:
       continue
     sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
-    hit = sorted(p.key for p in mine if sel.matches(cluster.identity_key(p)))
+    hit = sorted((p for p in mine if sel.matches(cluster.identity_key(p))),
+                 key=lambda p: p.key)
     if not hit:
       continue
     lines = ", ".join(str(r.line) for r in rules)
-    shown = ", ".join(hit[:3]) + (f" and {len(hit) - 3} more"
-                                  if len(hit) > 3 else "")
-    why = (f"its rules by name (line{'s' if len(rules) > 1 else ''} "
-           f"{lines}) do not decide the connections of the hostNetwork "
-           f"pod{'s' if len(hit) > 1 else ''} it selects on this node "
-           f"({shown}): those are the node's own, from the node's "
-           f"address, and cross no pod's veth; a rule by name in "
-           f"@tc_egress({fwpol.HOST_ZONE}) decides the node's own "
-           f"connections")
-    partial[fw.name] = (f"{partial[fw.name]}; and {why}"
-                        if fw.name in partial else why)
+    names = [p.key for p in hit]
+    shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more"
+                                    if len(names) > 3 else "")
+    plural = "s" if len(hit) > 1 else ""
+    what = (f"its rules by name (line{'s' if len(rules) > 1 else ''} "
+            f"{lines}) do not decide the connections of the hostNetwork "
+            f"pod{plural} it selects on this node ({shown}): those are "
+            f"the node's own, from the node's address, and cross no "
+            f"pod's veth, and ")
+    if not has_uplink(config, dual):
+      partial[fw.name] = what + (
+        "the node has no uplink zone, where the node's own connections "
+        "are decided")
+      continue
+    mode = lookup.mode
+    if mode != cgroups_mod.V2:
+      partial[fw.name] = what + _CGROUP_MODES.get(
+        mode, _CGROUP_MODES[cgroups_mod.NONE]).format(
+          root=getattr(lookup, "root", cgroups_mod.ROOT)) + (
+            ", so their sockets cannot be told from the node's")
+      continue
+    if len(on) >= HOSTNET_POLICIES_MAX:
+      partial[fw.name] = what + (
+        f"{HOSTNET_POLICIES_MAX} other FirewallPolicies already decide "
+        f"the hostNetwork pods they select by name on this node, as "
+        f"many as the uplink's park has a bit of its copies for")
+      continue
+    on.append(fw.name)
+    found = {p.key: lookup.id_of(p.uid) for p in hit}
+    tables[fw.cgroup_table()] = {str(i) for i in found.values()
+                                 if i is not None}
+    roles[fw.cgroup_table()] = "cgroup"
+    why = []
+    missing = [k for k, i in found.items() if i is None]
+    if missing:
+      pending = True
+      why.append(
+        f"its rules by name do not decide the connections of the "
+        f"hostNetwork pod{'s' if len(missing) > 1 else ''} "
+        f"{', '.join(missing[:3])}"
+        + (f" and {len(missing) - 3} more" if len(missing) > 3 else "")
+        + " yet: the agent finds no cgroup of "
+        + ("theirs" if len(missing) > 1 else "its")
+        + " under the node's root cgroup (kubelet makes it as it starts "
+        "the pod), and until it does those connections are the node's "
+        "own")
+    if fw.proxies():
+      why.append(
+        f"its proxy to hands over none of the connections of the "
+        f"hostNetwork pod{plural} it selects on this node ({shown}): "
+        f"those are the node's own, which are not handed to a proxy; "
+        f"its drops by name decide them")
+    if why:
+      partial[fw.name] = "; and ".join(why)
+  return on, partial, pending
 
 def resolve_upstream(cluster, upstream):
   """The address `upstream` (firewall.UpstreamSpec) is reached at from
@@ -1785,9 +1888,14 @@ _MAP_DECL = re.compile(r"\}\s*(\w+)\s+SEC\(\"\.maps\"\)")
 def pods_ingress_maps(text, zone=fwpol.POD_ZONE):
   """How many maps the pods' @tc_ingress object of `text` declares: at
   least what its program uses, which the verifier holds to MAPS_MAX."""
+  return hook_maps(text, zone, "tc_ingress")
+
+def hook_maps(text, zone, hook):
+  """How many maps the object of `text`'s `zone` and `hook` declares
+  (`pods_ingress_maps`)."""
   from fwl import analyzer, emitter, parser  # noqa: PLC0415
   files = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))
-  src = files.get(f"{zone}.tc_ingress.bpf.c", "")
+  src = files.get(f"{zone}.{hook}.bpf.c", "")
   return len(set(_MAP_DECL.findall(src)))
 
 def _node_firewall(cluster, config, dual, firewall):
@@ -1813,12 +1921,17 @@ def _node_firewall(cluster, config, dual, firewall):
 
 def translate(cluster, allocator, config, extra_pod_ips=None,
               numbers=None, extra_pod_ips6=None, planner=None, sizes=None,
-              resize=True, firewall=None):
+              resize=True, firewall=None, host_cgroups=None):
   """Translate a cluster snapshot into a Plan, allocating identities.
 
   `firewall` is the FirewallPolicies in force (firewall.Embedded, as
   the agent's firewall.Registry resolved them); None checks the
   cluster's as a node with no history would (firewall.py).
+
+  `host_cgroups` (cgroups.Lookup) gives the cgroup of each hostNetwork
+  pod on the node, by which a FirewallPolicy that selects one decides
+  its connections by name (`_hostnet`); None reads the node's root
+  cgroup where the agent mounts it.
 
   `numbers` numbers the Service frontends (services.Numbers); a fresh,
   unsaved one when None. `extra_pod_ips6` are the IPv6 addresses of
@@ -2058,8 +2171,10 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   fw_proxy = _proxy_modes(cluster, fw_here, fw_l7, fw_partial)
   _unmasqueraded(config, dual, fw_here, fw_proxy, fw_partial)
   # Said last: the policy's rules by name stay in force for the rest.
-  hostnet = {}
-  _host_network_partial(cluster, config, fw_here, hostnet)
+  fw_hostnet, hostnet, pending = _hostnet(
+    cluster, config, dual, fw_here, fw_l7,
+    host_cgroups if host_cgroups is not None else cgroups_mod.Lookup(),
+    tables, roles)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(
@@ -2071,7 +2186,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                   blocks_in=families_of(ingress_terms),
                   blocks_eg=families_of(egress_terms), sizes=planner.sizes,
                   fqdn_on=fqdn_on, firewall=fw_here,
-                  sni_slots=len(sni.slots), fw_l7=fw_l7, fw_proxy=proxy)
+                  sni_slots=len(sni.slots), fw_l7=fw_l7, fw_proxy=proxy,
+                  fw_hostnet=fw_hostnet)
   text = text_of(fw_proxy)
   if fw_proxy:
     # Terminating reads the selected pods' addresses in the datapath: a
@@ -2088,6 +2204,25 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
           f"would hand over")
       fw_proxy = {}
       text = text_of(fw_proxy)
+  # Each policy deciding hostNetwork pods by name costs the uplink's
+  # @tc_egress a map (its cgroup table) and those of what its drops read
+  # in the datapath: on a shape with no room for them all the program
+  # would be refused at load, so the last by name are left out, and say
+  # so.
+  if fw_hostnet:
+    used = hook_maps(text, UPLINK_ZONE, "tc_egress")
+    while used > MAPS_MAX and fw_hostnet:
+      name = fw_hostnet.pop()
+      fw = next(f for f in fw_here if f.name == name)
+      tables.pop(fw.cgroup_table(), None)
+      roles.pop(fw.cgroup_table(), None)
+      hostnet[name] = (
+        f"its rules by name do not decide the connections of the "
+        f"hostNetwork pods it selects on this node: with them the "
+        f"uplink's program would use {used} maps, and the kernel allows "
+        f"{MAPS_MAX}")
+      text = text_of(fw_proxy)
+      used = hook_maps(text, UPLINK_ZONE, "tc_egress")
   if any(fw.name in fw_proxy and fw.named_proxies() for fw in fw_here):
     # A `proxy to` by name reads the cluster from the ipcache.
     onward_ranges(cluster, config, dual, tables)
@@ -2101,4 +2236,5 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
               sizes=dict(planner.sizes), dropped=planner.dropped,
               wanted=dict(planner.wanted),
               firewall={fw.name: fw.digest for fw in fw_here},
-              firewall_skipped=fw_skipped, firewall_partial=fw_partial)
+              firewall_skipped=fw_skipped, firewall_partial=fw_partial,
+              cgroups_pending=pending)

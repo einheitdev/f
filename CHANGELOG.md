@@ -6,6 +6,11 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Added
+
+- **Kubernetes: a FirewallPolicy decides a hostNetwork pod's connections by name** ([docs/kubernetes.md](docs/kubernetes.md#hostnetwork-pods-by-name)). A pods block's drops by name now apply to the hostNetwork pods its selectors select, and to those alone: on each node the agent puts them at the uplink's `@tc_egress` too, selecting each pod by the cgroup kubelet made for it, so another hostNetwork pod on the node and the node's own processes are not held. Such a policy was reported `PARTIAL` on the pod's node; it is now in force there, and `PARTIAL` only where the selection cannot be honoured: a node with cgroup v1 or hybrid cgroups, a pod whose cgroup the agent has not found yet (it looks again every few seconds), no uplink zone, or past the uplink program's maps. A `proxy to` hands none of a hostNetwork pod's connections over. The agent mounts the node's root cgroup read only. An FQDNPolicy's `tls` still does not decide a hostNetwork pod.
+- **FWL: `pkt.cgroup in <table>`** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#pktcgroup-the-cgroup-of-the-socket-that-sent-the-packet)). True at a `@tc_egress` hook for a packet whose socket's cgroup v2, or one of its ancestors, is an entry of a table of the new `kind = cgroup`; allowed in rules by name there, which hold only those sockets' connections. The `.pkt` key `socket_cgroups` gives a case's socket its cgroups.
+
 ## [0.18.0] - 2026-12-23
 
 ### Added

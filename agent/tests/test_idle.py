@@ -165,6 +165,31 @@ def test_a_policy_not_in_force_is_tried_again_every_pass(idle):
   assert a.settled is None
   assert a.step(inputs(a)) == "full"
 
+def test_a_host_pods_cgroup_to_come_is_looked_for_every_pass(
+    idle, monkeypatch):
+  # A FirewallPolicy decides a hostNetwork pod by name whose cgroup the
+  # node has not got yet: every pass is full until it has.
+  a = idle.a
+  real = agent_mod.translate.translate
+  pending = [True]
+  seen = []
+
+  def with_cgroups(*args, **kw):
+    seen.append(kw.get("host_cgroups"))
+    plan = real(*args, **kw)
+    plan.cgroups_pending = pending[0]
+    return plan
+  monkeypatch.setattr(agent_mod.translate, "translate", with_cgroups)
+  assert a.step(inputs(a)) == "full"
+  assert a.settled is None
+  assert a.step(inputs(a)) == "full"
+  pending[0] = False
+  assert a.step(inputs(a)) == "full"
+  assert a.step(inputs(a)) == "check"
+  # Each pass reads the node's cgroups where the agent mounts them.
+  assert all(lk.root == a.args.cgroup_root for lk in seen)
+  assert a.args.cgroup_root == "/host/sys/fs/cgroup"
+
 def test_events_left_over_from_a_burst_are_a_full_pass(idle):
   a = idle.a
   posted = []

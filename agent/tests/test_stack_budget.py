@@ -193,13 +193,19 @@ def fw_node():
   assert c.ok, firewall.format_check(c)
   return c.embedded
 
-def fw_l7():
+def fw_l7(name="by-name"):
   """FW_L7, checked: what the node embeds."""
-  c = firewall.check(firewall.FirewallPolicy("by-name", {
+  c = firewall.check(firewall.FirewallPolicy(name, {
     "podSelector": {}, "policy": FW_L7,
     "tables": {"blocked": ["*.tiktok.com"], "ours": ["10.0.0.0/8"]}}))
   assert c.ok, firewall.format_check(c)
   return c.embedded
+
+# How many FW_L7 policies the `-hostnetN` shapes decide hostNetwork
+# pods by name with: each costs the uplink's @tc_egress two maps (its
+# cgroup table and `ours`), and the pods' @tc_ingress three (its
+# selector and `ours`, and its l7src, f-l7's alone, none).
+HOSTNET = 4
 
 # The widest FirewallPolicy with `proxy to` (firewall.py, "Handing
 # connections to a proxy"): a drop by name and the rest of two ports
@@ -238,12 +244,14 @@ def fw_proxy(policy=FW_PROXY):
   assert c.ok, firewall.format_check(c)
   return c.embedded
 
-def render(shape, sni_slots=0, fw=(), proxy=()):
+def render(shape, sni_slots=0, fw=(), proxy=(), hostnet=()):
   """The agent's policy text for one shape ({option: setting}); with
   `sni_slots`, as FQDNPolicies with tls make it (`sni_slots` sets of
   names); with `fw`, the FirewallPolicies (firewall.Embedded) whose
   rules by name the node holds for f-l7; with `proxy`, those of them
-  whose `proxy to` hands connections over (the rest reset them)."""
+  whose `proxy to` hands connections over (the rest reset them); with
+  `hostnet`, those of them that decide the hostNetwork pods they select
+  by name at the uplink, by the pods' cgroups."""
   cfg = {k: v for k, v in shape.items()
          if k not in _RENDER and k != "flow"}
   cfg["flow_records"], cfg["flow_sample"] = shape["flow"]
@@ -257,7 +265,8 @@ def render(shape, sni_slots=0, fw=(), proxy=()):
       fqdn_on=shape["fqdn_on"], sni_slots=sni_slots, firewall=list(fw),
       fw_l7=[e.name for e in fw],
       fw_proxy={e.name: {u.name: u.address for u in e.upstreams}
-                for e in proxy})
+                for e in proxy},
+      fw_hostnet=[e.name for e in hostnet])
 
 def widest():
   """(name, shape) of the widest of each routing, encryption and FQDN
@@ -330,6 +339,17 @@ def all_shapes():
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
     yield f"{name}-node", render(shape, fw=[fw_node()])
     yield f"{name}-fwl7-node", render(shape, fw=[fw_l7(), fw_node()])
+    # The widest policy by name deciding the hostNetwork pods it selects
+    # at the uplink too, beside the node's: its cgroup table and its
+    # fed table there, and the walk up the socket's cgroups in every
+    # rule's hold and in the copy. And HOSTNET policies of it: what the
+    # uplink holds most often.
+    w = fw_l7()
+    yield (f"{name}-fwl7-node-hostnet",
+           render(shape, fw=[w, fw_node()], hostnet=[w]))
+    many = [fw_l7(f"by-name-{i}") for i in range(HOSTNET)]
+    yield (f"{name}-node-hostnet{HOSTNET}",
+           render(shape, fw=many + [fw_node()], hostnet=many))
     if shape["fqdn_on"]:
       yield (f"{name}-sni-fwl7-node",
              render(shape, SNI_SLOTS, fw=[fw_l7(), fw_node()]))
@@ -681,3 +701,19 @@ def test_a_proxy_by_name_costs_what_one_by_port_does(measured):
     assert translate.pods_ingress_maps(over) > MAPS_MAX, name
     reset = render(shape, SNI_SLOTS, fw=[e, n])
     assert translate.pods_ingress_maps(reset) <= MAPS_MAX, name
+
+def test_hostnet_policies_cost_the_uplink_their_maps_alone(measured):
+  # A policy by name deciding the hostNetwork pods it selects puts its
+  # cgroup table and the tables its drops read in the datapath into the
+  # uplink's @tc_egress: two maps for FW_L7 (`pod_cg`, `ours`), within
+  # the 64; the pods' hooks are as they were.
+  for name, shape in widest():
+    base = measured.maps[f"{name}-fwl7-node"]
+    one = measured.maps[f"{name}-fwl7-node-hostnet"]
+    assert one["uplink.tc_egress"] == base["uplink.tc_egress"] + 2, name
+    for obj in ("pods.tc_ingress", "pods.tc_egress", "uplink.tc_ingress"):
+      assert one[obj] == base[obj], (name, obj)
+    many = measured.maps[f"{name}-node-hostnet{HOSTNET}"]
+    assert many["uplink.tc_egress"] <= MAPS_MAX, name
+    assert many["uplink.tc_egress"] == (
+      measured.maps[f"{name}-node"]["uplink.tc_egress"] + 2 * HOSTNET), name

@@ -10,8 +10,10 @@ import textwrap
 
 import pytest
 
+from f_agent import cgroups
 from f_agent import firewall
 from f_agent import fqdn
+from f_agent import identity as ids
 from f_agent import model
 from f_agent import translate
 
@@ -171,41 +173,151 @@ class TestTranslate:
                                     masquerade=True).text
     assert "tls.sni" in tf.plan(c, "n2", l7=True, masquerade=True).text
 
+# The hostNetwork pod's uid, and the id of the cgroup kubelet made for it.
+AGENT_UID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
+AGENT_CG = 4242
+
+def _hostnet_plan(c, lookup=None, node="n1", **config):
+  config.setdefault("l7", True)
+  return translate.translate(
+    c, ids.Allocator(), translate.Config(node_name=node, **config),
+    host_cgroups=(lookup if lookup is not None
+                  else cgroups.Fixed({AGENT_UID: AGENT_CG})))
+
 class TestHostNetwork:
-  """A pods block's rules by name and the hostNetwork pods it selects."""
+  """A pods block's rules by name and the hostNetwork pods it selects:
+  decided at the uplink's @tc_egress by the pods' cgroups."""
 
   def _with_host_pod(self, *policies, node="n1"):
     c = tf.cluster(*policies)
     c.pods["shop/agent"] = model.Pod(
       "shop", "agent", labels={"app": "web"}, ip="172.18.0.2", node=node,
-      phase="Running", host_network=True)
+      phase="Running", host_network=True, uid=AGENT_UID)
     return c
 
-  def test_a_selected_host_network_pod_is_said(self):
+  def test_a_selected_host_network_pod_is_decided_by_its_cgroup(self):
     c = self._with_host_pod(tl.tiktok())
-    p = tf.plan(c, l7=True)
+    p = _hostnet_plan(c)
+    assert p.firewall_partial == {}
+    assert not p.cgroups_pending
+    e = tf.checked(tl.tiktok())
+    assert p.tables[e.cgroup_table()] == {str(AGENT_CG)}
+    assert p.roles[e.cgroup_table()] == "cgroup"
+    assert f"table {e.cgroup_table()} {{\n  kind = cgroup\n" in p.text
+    up = _uplink_egress(p.text)
+    lines = [ln for ln in up.split("\n") if ln.startswith("drop if")]
+    assert lines == [
+      f"drop if pkt.cgroup in {e.cgroup_table()} and "
+      "not (pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == tcp and "
+      f"pkt.dst_port == 443 and tls.sni in {e.prefix}_blocked)",
+      f"drop if pkt.cgroup in {e.cgroup_table()} and "
+      "not (pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == tcp and "
+      "pkt.dst_port == 80 and http.host ends_with \".tiktok.com\")"]
+    # Its rules by name stay in force for the other pods.
+    assert p.tables[f"{e.prefix}_l7src"] == {"10.244.1.11/32"}
+    # And the text compiles: the uplink's program reads the table.
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_a_pod_whose_cgroup_is_not_there_yet_is_said_and_looked_for(
+      self):
+    c = self._with_host_pod(tl.tiktok())
+    p = _hostnet_plan(c, cgroups.Fixed({}))
+    why = p.firewall_partial["no-tiktok"]
+    assert ("do not decide the connections of the hostNetwork pod "
+            "shop/agent yet: the agent finds no cgroup of its") in why
+    assert p.cgroups_pending
+    e = tf.checked(tl.tiktok())
+    # The rules are written; the cgroup comes as a table write.
+    assert p.tables[e.cgroup_table()] == set()
+    assert f"pkt.cgroup in {e.cgroup_table()}" in p.text
+    later = _hostnet_plan(c)
+    assert later.text == p.text
+    assert later.tables[e.cgroup_table()] == {str(AGENT_CG)}
+
+  @pytest.mark.parametrize("mode,said", [
+    (cgroups.V1, "the node's cgroups are v1"),
+    (cgroups.HYBRID, "the node's cgroups are hybrid"),
+    (cgroups.NONE, "the agent finds no cgroup v2 at"),
+  ])
+  def test_without_cgroup_v2_it_is_said_and_not_written(self, mode, said):
+    c = self._with_host_pod(tl.tiktok())
+    p = _hostnet_plan(c, cgroups.Fixed({AGENT_UID: AGENT_CG}, mode))
     why = p.firewall_partial["no-tiktok"]
     assert ("do not decide the connections of the hostNetwork pod it "
             "selects on this node (shop/agent)") in why
-    assert "@tc_egress(uplink)" in why
-    # Its rules by name stay in force for the other pods.
-    e = tf.checked(tl.tiktok())
-    assert p.tables[f"{e.prefix}_l7src"] == {"10.244.1.11/32"}
-    assert "tls.sni" in p.text
+    assert said in why and "cannot be told from the node's" in why
+    assert "pkt.cgroup" not in p.text
+    assert not p.cgroups_pending
+
+  def test_a_node_with_no_uplink_says_so(self):
+    c = self._with_host_pod(tl.tiktok())
+    why = _hostnet_plan(c, masquerade=False).firewall_partial["no-tiktok"]
+    assert "the node has no uplink zone" in why
 
   def test_on_another_node_it_is_not(self):
     c = self._with_host_pod(tl.tiktok(), node="n2")
-    assert tf.plan(c, l7=True).firewall_partial == {}
+    p = _hostnet_plan(c)
+    assert p.firewall_partial == {}
+    assert "pkt.cgroup" not in p.text
 
   def test_one_not_selected_is_not(self):
     c = self._with_host_pod(tl.tiktok())
     c.pods["shop/agent"].labels = {"app": "other"}
-    assert tf.plan(c, l7=True).firewall_partial == {}
+    p = _hostnet_plan(c)
+    assert p.firewall_partial == {}
+    assert "pkt.cgroup" not in p.text
 
-  def test_beside_no_layer_7_both_are_said(self):
+  def test_a_finished_pod_is_not(self):
     c = self._with_host_pod(tl.tiktok())
-    why = tf.plan(c).firewall_partial["no-tiktok"]
-    assert "it has no Layer 7" in why and "hostNetwork pod" in why
+    c.pods["shop/agent"].phase = "Succeeded"
+    assert "pkt.cgroup" not in _hostnet_plan(c).text
+
+  def test_beside_no_layer_7_it_is_said(self):
+    c = self._with_host_pod(tl.tiktok())
+    p = _hostnet_plan(c, l7=False)
+    why = p.firewall_partial["no-tiktok"]
+    assert "it has no Layer 7" in why
+    assert "pkt.cgroup" not in p.text
+
+  def test_past_the_parks_bits_the_rest_are_said(self, monkeypatch):
+    monkeypatch.setattr(translate, "HOSTNET_POLICIES_MAX", 2)
+    c = self._with_host_pod(*[tl.tiktok(f"p{i}") for i in range(3)])
+    p = _hostnet_plan(c)
+    assert list(p.firewall_partial) == ["p2"]
+    assert "as many as the uplink's park has a bit of its copies for" in (
+      p.firewall_partial["p2"])
+    assert p.text.count("kind = cgroup") == 2
+
+  def test_past_the_maps_the_last_are_said(self, monkeypatch):
+    # The uplink's program over MAPS_MAX: the last policies by name are
+    # left out of it until it fits, and say so.
+    monkeypatch.setattr(translate, "MAPS_MAX", 0)
+    c = self._with_host_pod(tl.tiktok("p0"), tl.tiktok("p1"))
+    p = _hostnet_plan(c)
+    assert sorted(p.firewall_partial) == ["p0", "p1"]
+    assert "the uplink's program would use" in p.firewall_partial["p0"]
+    assert "kind = cgroup" not in p.text
+    e = tf.checked(tl.tiktok("p0"))
+    assert e.cgroup_table() not in p.tables
+
+  def test_a_proxy_to_hands_none_over_and_its_drops_decide(self):
+    pol = firewall.FirewallPolicy("egress-proxy", {
+      "podSelector": {"matchLabels": {"app": "web"}},
+      "policy": textwrap.dedent("""\
+        endpoints pods
+        @tc_ingress(pods)
+        allow if conntrack(pkt).state in [established, related] and not l7
+        drop if pkt.dst_port == 443 and tls.sni == "evil.example"
+        proxy to squid if pkt.proto == tcp and pkt.dst_port == 80
+        """),
+      "upstreams": {"squid": {"address": "10.96.0.50", "port": 3128}}})
+    c = self._with_host_pod(pol)
+    p = _hostnet_plan(c)
+    why = p.firewall_partial["egress-proxy"]
+    assert "its proxy to hands over none of the connections" in why
+    up = _uplink_egress(p.text)
+    assert "tls.sni == \"evil.example\"" in up
+    assert "proxy to" not in up
 
   def test_an_fqdn_policys_tls_on_a_host_network_pod_is_said(self):
     c = self._with_host_pod()
@@ -214,25 +326,43 @@ class TestHostNetwork:
       "tls": {"requireSNIMatch": True},
       "egress": [{"names": ["*.example.com"],
                   "ports": [{"protocol": "TCP", "port": 443}]}]})
-    said = [w for w in tf.plan(c, l7=True).warnings
-            if "hostNetwork" in w]
+    said = [w for w in _hostnet_plan(c).warnings if "hostNetwork" in w]
     assert said == [
       "FQDNPolicy shop/out tls: it selects the hostNetwork pod shop/agent "
       "on this node, whose connections are the node's own: no FQDNPolicy "
       "or NetworkPolicy applies to a hostNetwork pod, and its SNI is not "
-      "read; a FirewallPolicy rule by name in @tc_egress(uplink) decides "
-      "the node's own connections"]
+      "read; a FirewallPolicy that selects the pod decides its "
+      "connections by name"]
     # Without tls, nothing more than for any NetworkPolicy.
     c.fqdn_policies["shop/out"].spec.pop("tls")
-    assert not [w for w in tf.plan(c, l7=True).warnings
+    assert not [w for w in _hostnet_plan(c).warnings
                 if "hostNetwork" in w]
+
+  def test_a_policy_of_its_own_may_not_read_cgroups(self):
+    # The cgroups are the agent's to write, of the pods it selects.
+    c = firewall.check(firewall.FirewallPolicy("own", {
+      "tables": {"t": ["5"]}, "policy": (
+        "table t { kind = cgroup max = 4 source = \"/t\" }\n"
+        "endpoints uplink\n@tc_egress(uplink)\n"
+        "drop if pkt.cgroup in t\n")}))
+    assert not c.ok
+    assert "pkt.cgroup is the agent's" in c.error
 
   def test_a_node_policy_by_name_is_not_about_pods(self):
     c = self._with_host_pod(node_names())
-    p = tf.plan(c, l7=True, masquerade=True)
+    p = _hostnet_plan(c, masquerade=True)
     assert p.firewall_partial == {}
+    assert "pkt.cgroup" not in p.text
 
-def _node_case(p, steps, hook="tc_egress"):
+  def test_beside_a_node_policy_both_are_at_the_uplink(self):
+    c = self._with_host_pod(node_names(), tl.tiktok())
+    p = _hostnet_plan(c, masquerade=True)
+    assert p.firewall_partial == {}
+    up = _uplink_egress(p.text)
+    assert up.index("FirewallPolicy no-tiktok") < up.index(
+      "FirewallPolicy node-names")
+
+def _node_case(p, steps, hook="tc_egress", socket_cgroups=()):
   words = set(_uplink_egress(p.text).replace("(", " ").replace(")", " ")
               .replace(",", " ").split())
   tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
@@ -244,6 +374,8 @@ def _node_case(p, steps, hook="tc_egress"):
       + [f"    expected: {{ bpf_action: {action}"
          + (f", l7: {l7}" if l7 else "") + " }"]))
   tdata = "\n".join(f"  {n}: {tl.json.dumps(v)}" for n, v in tables.items())
+  sock = (f"socket_cgroups: {list(socket_cgroups)}\n"
+          if socket_cgroups else "")
   return f"""name: "the node's text with a FirewallPolicy by name at the uplink"
 source_fw: |
 {textwrap.indent(p.text, "  ")}
@@ -251,7 +383,7 @@ hook: {hook}
 ingress_zone: uplink
 table_data:
 {tdata}
-sequence:
+{sock}sequence:
 {chr(10).join(seq)}
 """
 
@@ -286,4 +418,51 @@ def test_the_nodes_text_drops_the_nodes_own_by_name(tmp_path, dual,
   ]
   path = tmp_path / "node.pkt"
   path.write_text(_node_case(p, steps))
+  tl._run(path)
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+@pytest.mark.parametrize("mine", [True, False], ids=["the-pod", "another"])
+def test_the_nodes_text_drops_the_selected_host_pods_by_name(
+    tmp_path, dual, routing, mine):
+  # The hostNetwork pod's socket is in a container's cgroup below the
+  # pod's (`socket_cgroups` ends in it); another's (another pod's, or
+  # the node's own processes') is in none of the table's.
+  c = tf.cluster(tl.tiktok())
+  c.pods["shop/agent"] = model.Pod(
+    "shop", "agent", labels={"app": "web"}, ip="172.18.0.2", node="n1",
+    phase="Running", host_network=True, uid=AGENT_UID)
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  p = _hostnet_plan(c, routing=routing, masquerade=True, drop_events=100)
+  assert p.firewall_partial == {}
+  if mine:
+    steps = [
+      ("the pod's SYN to 443 is held", _from_node("172.18.0.2", 41000),
+       "allow", "{ state: pending }", None),
+      ("its hello names www.tiktok.com: denied",
+       tl._hello("172.18.0.2", 41000, "www.tiktok.com"), "drop",
+       "{ state: deny }", None),
+      ("another SYN", _from_node("172.18.0.2", 41001), "allow",
+       "{ state: pending }", None),
+      ("its hello names example.com: allowed",
+       tl._hello("172.18.0.2", 41001, "example.com"), "drop",
+       "{ state: allow }", None),
+      ("a SYN inside the cluster's ranges is not held",
+       _from_node("172.18.0.2", 41002, dst="10.0.0.9"), "allow", None,
+       None),
+    ]
+    chain = (200, AGENT_CG, 300)
+  else:
+    steps = [
+      ("the SYN to 443 is not held", _from_node("172.18.0.2", 41010),
+       "allow", "{ state: none }", None),
+      ("its hello names www.tiktok.com: passed",
+       tl._hello("172.18.0.2", 41010, "www.tiktok.com"), "allow",
+       "{ state: none }", None),
+    ]
+    chain = (200, 301)
+  path = tmp_path / "node.pkt"
+  path.write_text(_node_case(p, steps, socket_cgroups=chain))
   tl._run(path)

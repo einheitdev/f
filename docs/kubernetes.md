@@ -707,16 +707,49 @@ spec:
     drop if pkt.dst_port == 443 and tls.sni in blocked
 ```
 
-- **Every one of the node's own connections**, on the nodes the `nodeSelector` picks: there is no selector of pods in the uplink's blocks (a hostNetwork pod has the node's address, and nothing in a packet says which process sent it). To decide one hostNetwork pod's connections by name, give it nodes of its own and a `nodeSelector` for them.
+- **Every one of the node's own connections**, on the nodes the `nodeSelector` picks: there is no selector of pods in the uplink's blocks. To decide one hostNetwork pod's connections by name and not the rest of the node's, select it in a pods block ([below](#hostnetwork-pods-by-name)).
 - **What leaves the uplink as it is.** The rules read what `@tc_egress(uplink)` sees, as every rule of the block does: the node's connections to destinations outside the cluster and, natively routed, to other nodes' pods. A connection the node routes into another device is not held: to a pod on the same node (its veth), and to another node's pod through the tunnel or WireGuard (it leaves the uplink encapsulated).
 - **Only the node's own.** A pod's connection leaving by the uplink is forwarded and masqueraded, not the node's: it is decided at its own veth by the rules of `@tc_ingress(pods)`, never again at the uplink. The same name may be dropped for the node and allowed for the pods.
 - **Drops only**, as in `@tc_ingress(pods)`; `proxy to` is refused there (the node's own connections are not handed to a proxy).
 - **When f-l7 is gone** a held connection fails closed, as a pod's does: both ends are reset. That holds for **every** new connection of the node to the ports the rules name, the kubelet's, the container runtime's and f's own agent's among them: if the API server, a registry or a cloud's metadata service is reached on such a port, leave it out of the rule by name's own condition (`drop if pkt.dst_port == 443 and not pkt.dst_ip in [192.0.2.10] and tls.sni in blocked`: what a rule by name's addresses, ports and protocol leave out is never held), or name narrower ports. An `allow` above the rule does not do it: f-l7 reads such an allow, so the connection is held all the same. The agent adds no exclusion of its own.
 - **Without Layer 7** on the node, the rules by name are not enforced and the policy is reported `PARTIAL`, as for `@tc_ingress(pods)`. The uplink's blocks need the node's uplink zone (masquerade, NodePorts or encryption on, as by default); a node without one leaves the whole policy out and says so.
 
-**A pods block's rules by name and hostNetwork pods.** `@tc_ingress(pods)` holds what crosses a pod's veth, and a hostNetwork pod's connections cross none. A FirewallPolicy whose selectors select a hostNetwork pod on a node is reported `PARTIAL` there (`its rules by name (line 13) do not decide the connections of the hostNetwork pod it selects on this node (kube-system/agent): those are the node's own, ...`): its rules by name are in force for its other pods, and a rule by name in `@tc_egress(uplink)` decides the node's own connections. Likewise an FQDNPolicy with `tls` that selects a hostNetwork pod is said in the agent's log: no FQDNPolicy or NetworkPolicy applies to a hostNetwork pod.
+#### hostNetwork pods by name
 
-**Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read; one hostNetwork pod's connections apart from the node's other sockets are not told apart.
+*Since 0.19.* A FirewallPolicy whose pods block drops by name and whose selectors select a hostNetwork pod decides that pod's connections by name too, and only that pod's, not the rest of the node's. `@tc_ingress(pods)` holds what crosses a pod's veth, and a hostNetwork pod's connections cross none: they leave by the node's uplink, from the node's address, as the node's own do. So on each node the agent puts the policy's drops by name at the end of the uplink's `@tc_egress` as well, where the node's own connections are held, selecting the pod by the cgroup kubelet made for it: every socket is made in the cgroup of the process that opens it, and every process of the pod's containers is in a cgroup below the pod's. Nothing changes in how the policy is written:
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: agents-no-tiktok
+spec:
+  namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  podSelector: {matchLabels: {app: node-agent}}   # a hostNetwork DaemonSet
+  tables:
+    blocked: ["tiktok.com", "*.tiktok.com"]
+  policy: |
+    table blocked { kind = fqdn  max = 10000  source = "/etc/f/blocked.txt" }
+    endpoints pods
+    @tc_ingress(pods)
+    allow if conntrack(pkt).state in [established, related] and not l7
+    drop if pkt.dst_port == 443 and tls.sni in blocked
+```
+
+The node agent's connections to a blocked name are reset; another hostNetwork pod on the same node, and the node's processes (kubelet, the container runtime), connect as before, and none of their connections is held. Its pods that are not hostNetwork are decided at their veths, as always. What else holds:
+
+- **The cgroup is the socket's.** A socket belongs to the cgroup of the process that made it, from then on. A socket the pod made and handed to another process stays the pod's; a process that left the pod's cgroups keeps its sockets as the pod's and opens new ones as wherever it went (only a privileged container can leave its cgroups, and such a container can do anything to the node). A connection the kernel or another process opens for the pod (an NFS mount, a CSI driver, the container runtime pulling its image) is not the pod's.
+- **What leaves the uplink as it is**, as for every rule of `@tc_egress(uplink)`: the pod's connections out of the cluster and, natively routed, to other nodes' pods; not those to pods on the same node or through the tunnel or WireGuard.
+- **Drops by name only.** The policy's `proxy to` hands none of the pod's connections over (the node's own connections are not handed to a proxy), and says so; its per-packet rules of `@tc_ingress(pods)` (above its first rule by name) do not apply to the pod, which crosses no veth, as before. An `allow` above the rules by name is carried into them as it is at the veth.
+- **TLS and HTTP by TCP, and QUIC**, both families, as at a pod's veth: what the socket sends is the pod's whatever the protocol.
+- **When f-l7 is gone** the pod's held connections fail closed, as the node's own do: both ends are reset. Only the selected pods' connections are held, so only theirs.
+- **When the pod starts.** kubelet makes the pod's cgroup as it starts the pod; the agent finds it there (it reads the node's root cgroup, mounted read only at `/host/sys/fs/cgroup`) on its next pass, within about five seconds (`--resync`), and writes it into a table of the policy's own, which is a table write and no compile. A connection the pod opens before then is the node's, and is not decided by the policy; until the agent has found every selected pod's cgroup the policy is reported `PARTIAL` there (`... do not decide the connections of the hostNetwork pod monitoring/agent-x7 yet: the agent finds no cgroup of its under the node's root cgroup ...`). A container restart keeps the pod's cgroup; a new pod (a new uid) has a new one.
+- **cgroup v2 only.** On a node whose cgroups are v1, or hybrid (v1 controllers with v2 at `unified`), a socket's cgroup does not say which pod made it, and the policy is reported `PARTIAL` there with the reason; its rules by name are in force for its other pods.
+- **How many.** Each such policy costs the uplink's `@tc_egress` program a map, and more for what its rules by name read in the datapath (a table of addresses or ports); past the kernel's 64 the last policies by name (in order of name) are left out of the uplink and reported `PARTIAL`, and at most 24 are put there on a node (the park tells f-l7 which of them a socket is under in 24 bits).
+
+An FQDNPolicy with `tls` that selects a hostNetwork pod is said in the agent's log and does not decide it: an FQDNPolicy admits what its names allow and the pod's NetworkPolicy isolation drops the rest, and a hostNetwork pod, which is the node to every NetworkPolicy, has no isolation and learns no addresses by DNS. Use a FirewallPolicy that selects it.
+
+**Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read.
 
 ### Handing connections to a proxy
 
