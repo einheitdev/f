@@ -328,6 +328,22 @@ def _seed_before_boot(case: pkt.PktCase,
   return None
 
 
+def _shallow_cgroup(case: pkt.PktCase,
+                    own: list[int] | None = None) -> str | None:
+  """Why the BPF oracle cannot give `case`'s socket the cgroups it
+  names: a `BPF_PROG_TEST_RUN` packet's socket is in this process's
+  cgroup, and `socket_cgroups` names more levels than that cgroup is
+  below the root (a CI runner's process sits at the root). None when
+  it can (`cgroup_map`)."""
+  chain = tuple(getattr(case, "socket_cgroups", None) or ())
+  if not chain:
+    return None
+  own = own_cgroups() if own is None else own
+  if len(chain) <= len(own):
+    return None
+  return (f"skipped: socket_cgroups names {len(chain)} levels and this "
+          f"process's cgroup is {len(own)} below the root")
+
 def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   """The case's `state.services` as seeds of the two flow maps."""
   fwd, rev = case.service_seed
@@ -1103,7 +1119,7 @@ def _bpf_oracle(
 
   program = _zone_program(program, case.ingress_zone, case.hook)
   c_source = emitter.emit(program)
-  young = _seed_before_boot(case)
+  young = _seed_before_boot(case) or _shallow_cgroup(case)
   if young:
     return OracleResult("bpf", "skip", young)
   map_init = _build_map_init(program, case.state)
@@ -1460,6 +1476,9 @@ def pipeline_equivalence(case: pkt.PktCase) -> OracleResult:
     program = analyzer.analyze(parser.parse(case.source_fw))
   except FwlException:
     return OracleResult("pipeline", "skip", "compile failed (see interpreter)")
+  shallow = _shallow_cgroup(case)
+  if shallow:
+    return OracleResult("pipeline", "skip", shallow)
   program = _zone_program(program, case.ingress_zone, case.hook)
   c_single = emitter.emit(program, split=False)
   c_split = emitter.emit(program, split=True)
@@ -1941,7 +1960,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     )
   # An entry seeded older than the host, or one a step's `advance`
   # would age past boot (`bpf_runner.age_map` raises), cannot be shown.
-  young = _seed_before_boot(case)
+  young = _seed_before_boot(case) or _shallow_cgroup(case)
   if young:
     return OracleResult("bpf", "skip", young)
   inp = _seq_bpf_inputs(program, case)

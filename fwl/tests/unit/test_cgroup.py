@@ -288,3 +288,19 @@ class TestPlantedDefects:
                         lambda program, case: dict(case.table_data or {}))
     assert _status(_CORPUS / "drop_the_sockets_own_cgroup.pkt",
                    "bpf") == "fail"
+
+class TestShallowCgroup:
+  """The BPF oracle skips a case deeper than this process's cgroup."""
+
+  def test_a_chain_deeper_than_the_process_is_skipped(self):
+    case = type("C", (), {"socket_cgroups": (1, 2, 3)})()
+    why = runner._shallow_cgroup(case, own=[])
+    assert why and "3 levels" in why and "0 below the root" in why
+
+  def test_a_chain_that_fits_runs(self):
+    case = type("C", (), {"socket_cgroups": (1, 2)})()
+    assert runner._shallow_cgroup(case, own=[7, 8, 9]) is None
+
+  def test_no_chain_runs(self):
+    case = type("C", (), {"socket_cgroups": ()})()
+    assert runner._shallow_cgroup(case, own=[]) is None
