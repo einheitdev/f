@@ -460,18 +460,40 @@ class CtMap {
 
 enum class WriteResult {
   kWritten,
-  /// The entry is gone (reaped or evicted): nothing is written, and an
-  /// entry is not made again for a flow conntrack no longer tracks.
+  /// The entry is gone (reaped or evicted), or is no longer the flow's
+  /// (another connection on the tuple, or one the datapath refused):
+  /// nothing is written, and an entry is not made again for a flow
+  /// conntrack no longer tracks.
   kGone,
   kFailed,
 };
 
-/// Writes `verdict` into the flow's entry: read, change the L7 half,
-/// write back. The datapath may change the entry between the read and
-/// the write; what it changes there (the packet count, a mark) is lost,
-/// which costs at most a longer idle timeout (LAYER7_PHASE1.md,
-/// finding 9).
-auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
+/// Whether the entry `v` is still the held connection whose client's
+/// first data byte is `base`, and still open to a verdict: PENDING, or
+/// ALLOW (decided again by an f-l7 that started after the verdict).
+/// Not one a new SYN made PENDING again with its own base, nor one the
+/// datapath denied (an orphan, `fwl_l7_orphaned`), nor one with no L7
+/// state at all.
+auto Decidable(const ConnValue& v, uint32_t base) -> bool;
+
+/// Writes `verdict` into the entry of the flow held from `base`: read,
+/// check that it is still that connection's (`Decidable`), change the
+/// L7 half, write back. Anything else is left as it is (kGone): a
+/// newer connection's state is never overwritten by an older one's
+/// verdict, which would hand it that verdict (0.18.1 and before).
+///
+/// The check and the write are two system calls. The map has no
+/// compare-and-write: BPF_F_LOCK needs a `bpf_spin_lock` in the value,
+/// which `ConnValue` does not have, and the datapath does not take
+/// one. So the read is the last thing before the write, and what the
+/// datapath changes between them is lost: a mark or the packet count,
+/// which costs at most a longer idle timeout (LAYER7_PHASE1.md, finding
+/// 9), or, should a new connection's SYN land in those microseconds, its
+/// PENDING state and base, which the write puts back as the old
+/// connection's, decided. That needs the client to have abandoned the
+/// held connection and opened another from the same port within the
+/// time between two system calls.
+auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
                   const Verdict& verdict) -> WriteResult;
 
 /// Records in a pending flow's entry that its first `released` bytes

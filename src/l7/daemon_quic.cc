@@ -324,7 +324,7 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
           map == nullptr
               ? WriteResult::kGone
               : WriteVerdict(*map, KeyBytes(flow.key, &buf, kIpProtoUdp),
-                             verdict);
+                             flow.base, verdict);
       if (written != WriteResult::kWritten) {
         Bump(written == WriteResult::kGone ? c.verdict_gone
                                            : c.verdict_failed);
@@ -371,7 +371,8 @@ void Worker::DenyQuic(QuicFlow& flow, uint8_t rule, const DropNotice& notice) {
   verdict.rule = rule;
   if (map != nullptr) {
     auto written =
-        WriteVerdict(*map, KeyBytes(flow.key, &buf, kIpProtoUdp), verdict);
+        WriteVerdict(*map, KeyBytes(flow.key, &buf, kIpProtoUdp), flow.base,
+                     verdict);
     if (written == WriteResult::kGone) {
       Bump(c.verdict_gone);
     } else if (written == WriteResult::kFailed) {
