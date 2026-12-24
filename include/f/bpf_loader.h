@@ -502,7 +502,7 @@ struct ZoneBundleHandles {
   /// running" with a fact rather than a hope.
   PolicySource policy_source;
   /// The fwl release that compiled this bundle (the manifest's
-  /// `fwl_version`), or empty for a bundle compiled before 0.19, which
+  /// `fwl_version`), or empty for a bundle compiled before 0.18.2, which
   /// did not record it. fwd's start compares it with the fwl installed
   /// (f/recompile.h).
   std::string compiler_version;

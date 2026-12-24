@@ -210,7 +210,7 @@ def problems(doc):
   if again.get("result") == "failed":
     out.append(
       f"the policy in force here was compiled by fwl "
-      f"{again.get('from') or 'from before 0.19'}, not this node's "
+      f"{again.get('from') or 'from before 0.18.2'}, not this node's "
       f"{again.get('to')}, and compiling it again failed, so the fixes "
       f"in the datapath this release emits are not in force on this "
       f"node ({again.get('detail') or 'see the agent log'}); the agent "

@@ -35,7 +35,7 @@ authoritative, docs/FWL_V04_SPEC.md "Persistence") and diffs from there.
 
 **A bundle another fwl compiled** -- one the agent adopted after an
 upgrade, its manifest's `fwl_version` not this image's fwl, or none
-(written before 0.19) -- is compiled again from the same text by the
+(written before 0.18.2) -- is compiled again from the same text by the
 node's fwl and swapped in as a text change is, once, at the agent's
 first pass: a fix in the datapath fwl emits (0.18.1's) is in force
 after an upgrade with no change to the policy. A compile or load that
@@ -103,7 +103,7 @@ def run_fwl_version(fwl):
 
 def bundle_fwl_version(bundle):
   """The fwl release that compiled the bundle at `bundle`, as its
-  manifest records it: "" for a bundle from before 0.19, which records
+  manifest records it: "" for a bundle from before 0.18.2, which records
   none; None when the manifest cannot be read."""
   try:
     with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as fh:
@@ -442,7 +442,7 @@ class Reconciler:
                    "staged": mine.get("staged"),
                    "fwl_version": str(doc.get("fwl_version") or "")}
     LOG.info("adopted bundle %s: %d tables, compiled by fwl %s", version,
-             len(self.have), self.loaded["fwl_version"] or "before 0.19")
+             len(self.have), self.loaded["fwl_version"] or "before 0.18.2")
 
   def bootstrap(self, plan, cluster=None):
     """Make a bundle `current`, with no `fd` running.
@@ -746,7 +746,7 @@ class Reconciler:
   def recompile_due(self):
     """(the running bundle's fwl, this agent's) when the running bundle
     was compiled by another fwl than this agent's, or by one from before
-    0.19 that recorded none, and compiling it again was not tried yet;
+    0.18.2 that recorded none, and compiling it again was not tried yet;
     else None."""
     if self.loaded is None or "fwl_version" not in self.loaded:
       return None
@@ -779,7 +779,7 @@ class Reconciler:
     as a text change is; the running bundle stays if either fails."""
     running = self.loaded["version"]
     reason = (f"the running bundle {running} was compiled by fwl "
-              f"{had or 'from before 0.19'} and this node's fwl is {own}: "
+              f"{had or 'from before 0.18.2'} and this node's fwl is {own}: "
               f"the same policy compiled again, for the datapath this fwl "
               f"emits")
     failed = list(self.failed)
@@ -790,7 +790,7 @@ class Reconciler:
       self.recompiled = {"version": self.loaded["version"], "from": had,
                          "to": own, "result": "ok", "detail": ""}
       LOG.info("policy: %s compiled again by fwl %s (it was fwl %s's) and "
-               "in force", running, own, had or "from before 0.19")
+               "in force", running, own, had or "from before 0.18.2")
       return True
     why, detail = self.failure or ("compile_failed", "")
     self.failure = None
@@ -799,7 +799,7 @@ class Reconciler:
     LOG.error("policy: %s was compiled by fwl %s, and compiling it again "
               "with this node's fwl %s failed (%s); it stays in force, "
               "without the fixes of the datapath fwl %s emits: %s",
-              running, had or "from before 0.19", own, why, own, detail)
+              running, had or "from before 0.18.2", own, why, own, detail)
     return False
 
   # -- Policy changes --------------------------------------------------------

@@ -621,8 +621,8 @@ def test_start_attempts_counts_the_records_attempts(tmp_path):
 # -- A bundle another fwl compiled --------------------------------------------
 
 def _stamping(compiler, version):
-  """`compiler`, its manifest recording fwl `version` as fwl 0.19 on
-  does (or nothing, for "", as fwl before 0.19)."""
+  """`compiler`, its manifest recording fwl `version` as fwl 0.18.2 on
+  does (or nothing, for "", as fwl before 0.18.2)."""
   def run(fwl, source, bundle):
     compiler(fwl, source, bundle)
     if version:

@@ -42,7 +42,7 @@ TEST(UpdateHold, NoFileOrNoPendingIsNone) {
 }
 
 TEST(UpdateHold, AnOlderUpdatersPendingHolds) {
-  // f-update before 0.19 checks that `current` is the bundle it was.
+  // f-update before 0.18.2 checks that `current` is the bundle it was.
   EXPECT_EQ(UpdateHoldFrom(R"({"pending":{"from":"0.18.0-1"}})"),
             UpdateHold::kHolds);
   EXPECT_EQ(UpdateHoldFrom(R"({"pending":{"recompile":false}})"),
@@ -66,7 +66,7 @@ TEST(DecideRecompile, ABundleFromBefore019RecordsNoCompiler) {
   f.bundle_compiler.clear();
   const auto d = DecideRecompile(f);
   EXPECT_EQ(d.action, RecompileAction::kRecompile);
-  EXPECT_NE(d.message.find("before 0.19"), std::string::npos);
+  EXPECT_NE(d.message.find("before 0.18.2"), std::string::npos);
 }
 
 TEST(DecideRecompile, ANewerCompilersBundleIsCompiledAgainToo) {
