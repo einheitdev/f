@@ -6,6 +6,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Changed
+
+- **An upgrade puts the new compiler's datapath in force without a reload** ([docs/install.md](docs/install.md#updating)). A policy runs as the BPF objects `fwl` compiled from it, and until now an update, `apt` and `systemctl restart fd` all started the new `fwd` on the bundle the old `fwl` had compiled, so a fix in the datapath (0.18.1's among them) waited for `einheit-f reload firewall`. Each bundle now records the `fwl` that compiled it (`fwl_version` in its manifest), and `fwd`, once it is up and filtering on a bundle another `fwl` compiled, compiles the same policy again with the installed one and swaps it in without dropping a connection. The new bundle goes in only when it was compiled from the same policy text as the running one; a policy edited and not reloaded is said, not loaded. A compile or load that fails keeps the running bundle, and `fwd`'s journal, `fctl status` (`recompile`), `einheit-f check` and the console's System page say so. It waits while a policy change waits to be confirmed, and while an update by an older updater does (until it is confirmed); the updater checks a bundle compiled again from the one that ran before as that one, and its rollback still puts the bundle that ran back. With apt, the packages still do not restart `fwd`: the recompile is at its next start. Not on a Kubernetes node, whose bundles are the agent's.
+
 ## [0.18.1] - 2026-12-24
 
 ### Security
