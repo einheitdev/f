@@ -69,6 +69,11 @@ def build_parser():
                  "name a TLS connection says: what FQDNPolicy's "
                  "tls.requireSNIMatch and tls.sniSuffices need "
                  f"({docs.url('kubernetes.md', 'names-in-tls')})")
+  i.add_argument("--l7-workers", type=int, metavar="N", default=None,
+                 help="f-l7's worker threads, 1 to 4, which decide held "
+                 "connections: a node's ceiling on new ones a second "
+                 "(default: one a CPU f-l7 may run on, at most 4); with "
+                 "--l7")
   i.add_argument("--set", action="append", metavar="KEY=VALUE",
                  help="an f-cni-config setting (repeatable), e.g. "
                  "--set drop-events=on")

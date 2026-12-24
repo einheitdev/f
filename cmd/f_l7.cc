@@ -13,6 +13,7 @@
 
 #include <bpf/libbpf.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -805,6 +806,17 @@ auto Probe(const std::string& health_path, f::l7::Probe probe) -> int {
   return r.pass ? 0 : 1;
 }
 
+/// The CPUs this process may run on (its affinity mask: a container's
+/// cpuset), or 0 when that cannot be read.
+auto CpusAllowed() -> size_t {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+    return 0;
+  }
+  return static_cast<size_t>(CPU_COUNT(&set));
+}
+
 }  // namespace
 
 // CLI11 reports a bad option by exception, which CLI11_PARSE catches;
@@ -813,7 +825,8 @@ auto Probe(const std::string& health_path, f::l7::Probe probe) -> int {
 auto main(int argc, char** argv) -> int {
   CLI::App app{"f-l7: decides the flows f's policy holds for Layer 7 rules"};
   std::string socket_path(f::l7::kHandoffSocket);
-  size_t workers = 2;
+  // 0: one a CPU f-l7 may run on, at most one a ring (`WorkersFor`).
+  size_t workers = 0;
   uint32_t hello_timeout_ms = f::l7::kHelloTimeoutMs;
   uint32_t per_source = f::l7::kPerSourcePendingCap;
   uint32_t global = f::l7::kGlobalPendingCap;
@@ -830,8 +843,10 @@ auto main(int argc, char** argv) -> int {
   std::string probe;
   bool no_offers_ahead = false;
   app.add_option("-s,--socket", socket_path, "fwd's handoff socket");
-  app.add_option("-w,--workers", workers, "worker threads (1 to 4)")
-      ->check(CLI::Range(1, static_cast<int>(f::l7::kRings)));
+  app.add_option("-w,--workers", workers,
+                 "worker threads, 1 to 4; 0 (the default): one a CPU "
+                 "f-l7 may run on, at most 4")
+      ->check(CLI::Range(0, static_cast<int>(f::l7::kRings)));
   app.add_option("--hello-timeout-ms", hello_timeout_ms,
                  "time a client has to send its whole hello or head");
   app.add_option("--per-source", per_source,
@@ -872,6 +887,8 @@ auto main(int argc, char** argv) -> int {
   if (!probe.empty()) {
     return Probe(health_path, *f::l7::ProbeOf(probe));
   }
+  // Before the seccomp filter, which has no sched_getaffinity(2).
+  workers = f::l7::WorkersFor(workers, CpusAllowed());
   spdlog::set_level(spdlog::level::from_str(log_level));
   spdlog::set_pattern("%l %v");
 

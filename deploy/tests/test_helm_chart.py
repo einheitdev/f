@@ -298,6 +298,10 @@ def plans():
   l7 = platforms.plan("kind", kind, image="f:dev")
   l7.settings.l7 = True
   out.append(("kind-l7", l7))
+  l7w = platforms.plan("kind", kind, image="f:dev")
+  l7w.settings.l7 = True
+  l7w.settings.l7_workers = 4
+  out.append(("kind-l7-workers", l7w))
   return out
 
 @needs_helm
@@ -630,6 +634,21 @@ def test_l7_is_off_by_default_and_on_is_one_value():
   assert fd_yaml["l7"] == {"enabled": True, "mark": 0x1000,
                            "terminate_mark": 0x2000,
                            "socket": "/run/f/l7.sock", "group": "f-l7"}
+
+@needs_helm
+def test_f_l7s_workers_are_its_own_default_or_the_value():
+  def l7_args(*argv):
+    _rc, out, _err = template("--set", "l7.enabled=true", *argv)
+    objs = by_identity(yaml.safe_load_all(out))
+    ds = objs[("DaemonSet", "kube-system", "f")]["spec"]["template"]
+    return next(c for c in ds["spec"]["containers"]
+                if c["name"] == "l7")["args"]
+  assert "--workers" not in l7_args()
+  assert l7_args("--set", "l7.workers=3")[-2:] == ["--workers", "3"]
+  assert l7_args("--set-string", "l7.workers=2")[-2:] == ["--workers", "2"]
+  rc, _out, err = template("--set", "l7.enabled=true", "--set",
+                           "l7.workers=5", check=False)
+  assert rc != 0 and "workers" in err
 
 def test_f_l7_runs_with_nothing():
   """The l7 container: no root, no capability, no way to gain one, a

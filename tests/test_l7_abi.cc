@@ -88,6 +88,19 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kRefusalReasons.at(4), "no_link");
 }
 
+TEST(L7AbiTest, WorkersFollowTheCpusUpToTheRings) {
+  // Asked for: as asked.
+  EXPECT_EQ(WorkersFor(3, 64), 3U);
+  EXPECT_EQ(WorkersFor(1, 1), 1U);
+  // 0, the default: one a CPU f-l7 may run on, at most one a ring.
+  EXPECT_EQ(WorkersFor(0, 1), 1U);
+  EXPECT_EQ(WorkersFor(0, 2), 2U);
+  EXPECT_EQ(WorkersFor(0, 3), 3U);
+  EXPECT_EQ(WorkersFor(0, 96), kRings);
+  // No count of CPUs to be had: one.
+  EXPECT_EQ(WorkersFor(0, 0), 1U);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 constexpr uint32_t kZone = 0x56608010U;

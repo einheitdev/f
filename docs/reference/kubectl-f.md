@@ -49,6 +49,7 @@ Install f as the cluster's CNI: decide the settings from the platform and the cl
 | `--platform` `{kind,gke,eks}` |  |  |
 | `--encryption` `{wireguard}` |  | pods' traffic between nodes through WireGuard |
 | `--l7` |  | run f-l7 beside fd on every node, which reads the name a TLS connection says: what FQDNPolicy's tls.requireSNIMatch and tls.sniSuffices need (https://github.com/einheitdev/f/blob/master/docs/kubernetes.md#names-in-tls) |
+| `--l7-workers` `N` |  | f-l7's worker threads, 1 to 4, which decide held connections: a node's ceiling on new ones a second (default: one a CPU f-l7 may run on, at most 4); with --l7 |
 | `--set` `KEY=VALUE` |  | an f-cni-config setting (repeatable), e.g. --set drop-events=on |
 | `--image` `IMAGE` |  | the image of f's datapath, which every node runs (default ghcr.io/einheitdev/f:0.19.0-dev) |
 | `--compiler-image` `COMPILER_IMAGE` |  | the image of f's node agent and policy compiler, which every node runs beside the datapath (default ghcr.io/einheitdev/f-compiler:0.19.0-dev) |

@@ -73,6 +73,11 @@ def say_plan(p, out, given=()):
   if p.settings.l7:
     print("  Layer 7: f-l7 beside fd on every node (--l7), for "
           "FQDNPolicy's tls", file=out)
+    workers = p.settings.l7_workers
+    print("    f-l7 workers: " + (f"{workers} (--l7-workers)"
+                                  if workers is not None else
+                                  "one a CPU, at most 4 (f-l7's default)"),
+          file=out)
   for n in p.notes:
     print(f"  note: {n}", file=out)
   for w in p.warnings:
@@ -179,6 +184,14 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
                      compiler_image=args.compiler_image,
                      pod_cidr_pool=args.pod_cidr_pool)
   p.settings.l7 = bool(getattr(args, "l7", False))
+  p.settings.l7_workers = getattr(args, "l7_workers", None)
+  if p.settings.l7_workers is not None and not p.settings.l7:
+    p.errors.append("--l7-workers sets f-l7's workers: it needs --l7")
+    p.settings.l7_workers = None
+  elif p.settings.l7_workers is not None and not (
+      1 <= p.settings.l7_workers <= 4):
+    p.errors.append(f"--l7-workers is 1 to 4, not {p.settings.l7_workers}")
+    p.settings.l7_workers = None
   check_images(p, VERSION)
   # Cilium's leftovers in the API: its nodes and its policies.
   p.warnings += cilium.install_warnings(

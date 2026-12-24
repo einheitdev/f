@@ -130,6 +130,11 @@ flowRecords:
 # `kubectl f install --l7` is the same.
 l7:
   enabled: false
+  # f-l7's worker threads, 1 to 4: what decides held connections, and
+  # so a node's ceiling on new ones a second (each worker decides some
+  # ten thousand a second). null: one a CPU f-l7 may run on, at most 4.
+  # `kubectl f install --l7-workers` is the same.
+  workers: null
   # The runtime's seccomp profile for f-l7. f-l7 installs a filter of
   # its own before it reads a byte (bpf(2) for map reads alone, and a
   # short list besides), narrower than any runtime's, and does not

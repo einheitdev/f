@@ -10,6 +10,11 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 - **Kubernetes: a FirewallPolicy decides a hostNetwork pod's connections by name** ([docs/kubernetes.md](docs/kubernetes.md#hostnetwork-pods-by-name)). A pods block's drops by name now apply to the hostNetwork pods its selectors select, and to those alone: on each node the agent puts them at the uplink's `@tc_egress` too, selecting each pod by the cgroup kubelet made for it, so another hostNetwork pod on the node and the node's own processes are not held. Such a policy was reported `PARTIAL` on the pod's node; it is now in force there, and `PARTIAL` only where the selection cannot be honoured: a node with cgroup v1 or hybrid cgroups, a pod whose cgroup the agent has not found yet (it looks again every few seconds), no uplink zone, or past the uplink program's maps. A `proxy to` hands none of a hostNetwork pod's connections over. The agent mounts the node's root cgroup read only. An FQDNPolicy's `tls` still does not decide a hostNetwork pod.
 - **FWL: `pkt.cgroup in <table>`** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#pktcgroup-the-cgroup-of-the-socket-that-sent-the-packet)). True at a `@tc_egress` hook for a packet whose socket's cgroup v2, or one of its ancestors, is an entry of a table of the new `kind = cgroup`; allowed in rules by name there, which hold only those sockets' connections. The `.pkt` key `socket_cgroups` gives a case's socket its cgroups.
+- **Kubernetes: f-l7's workers** ([docs/kubernetes.md](docs/kubernetes.md#names-in-tls)). `kubectl f install --l7 --l7-workers N`, or the chart's `l7.workers`, sets how many threads f-l7 decides held connections with (1 to 4): they are a node's ceiling on new connections by name a second, some ten thousand each.
+
+### Changed
+
+- **f-l7 runs one worker for each CPU it may run on, at most four** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#f-l7-and-fwd)), where it ran two whatever the machine; `f-l7 --workers` 1 to 4 still sets it. Two workers held a GKE node at about 22,000 new held connections a second; four took 42% more.
 
 ### Security
 

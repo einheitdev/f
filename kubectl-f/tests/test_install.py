@@ -64,6 +64,39 @@ def test_l7_adds_f_l7_and_says_so():
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
   assert "/usr/bin/f-l7" not in out.getvalue()
 
+def test_l7_workers_are_f_l7s_argument_and_the_charts_value():
+  out = io.StringIO()
+  rc = install.run(FakeKube(), args(dry_run=True, l7=True, l7_workers=4,
+                                    image="f:dev"), out, gather=kind_facts())
+  assert rc == 0
+  text = out.getvalue()
+  assert "f-l7 workers: 4 (--l7-workers)" in text
+  assert "--set-string l7.workers=4" in text
+  assert '- --workers\n' in text and "- '4'\n" in text
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True, l7=True, image="f:dev"), out,
+              gather=kind_facts())
+  text = out.getvalue()
+  assert "one a CPU, at most 4 (f-l7's default)" in text
+  assert "--workers" not in text and "l7.workers" not in text
+
+@pytest.mark.parametrize("n", [0, 5])
+def test_l7_workers_past_the_rings_are_refused(n):
+  out = io.StringIO()
+  k = FakeKube()
+  rc = install.run(k, args(l7=True, l7_workers=n, image="f:dev"), out,
+                   gather=kind_facts())
+  assert rc != 0 and k.applied == []
+  assert f"--l7-workers is 1 to 4, not {n}" in out.getvalue()
+
+def test_l7_workers_without_l7_are_refused():
+  out = io.StringIO()
+  k = FakeKube()
+  rc = install.run(k, args(l7_workers=2, image="f:dev"), out,
+                   gather=kind_facts())
+  assert rc != 0 and k.applied == []
+  assert "--l7-workers sets f-l7's workers: it needs --l7" in out.getvalue()
+
 def test_the_dry_runs_helm_command_pins_this_release():
   out = io.StringIO()
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())

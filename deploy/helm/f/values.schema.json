@@ -359,6 +359,22 @@
         "enabled": {
           "type": "boolean"
         },
+        "workers": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-4]$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "seccompProfile": {
           "type": "object"
         },

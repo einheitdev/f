@@ -17,6 +17,7 @@
 #ifndef INCLUDE_F_L7_ABI_H_
 #define INCLUDE_F_L7_ABI_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,15 @@ inline constexpr uint32_t kStampMax = 0xFFFFFF;
 inline constexpr uint8_t kIpProtoTcp = 6;
 inline constexpr uint8_t kIpProtoUdp = 17;
 inline constexpr size_t kRings = 4;
+/// f-l7's worker threads: `asked` (f-l7 --workers, 1 to kRings), or
+/// for 0, the default, one for each of the `cpus` CPUs it may run on,
+/// at most one a ring (a worker drains its rings alone, so a fifth
+/// would have none). The workers are what decide held connections, so
+/// their number is a node's ceiling on new held connections a second.
+constexpr auto WorkersFor(size_t asked, size_t cpus) -> size_t {
+  if (asked != 0) return asked;
+  return std::clamp<size_t>(cpus, 1, kRings);
+}
 inline constexpr size_t kRingBytes = size_t{4} << 20;
 inline constexpr uint64_t kHeartbeatStaleNs = 1'000'000'000;
 

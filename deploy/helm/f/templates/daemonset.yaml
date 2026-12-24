@@ -588,7 +588,8 @@ spec:
           terminationMessagePolicy: FallbackToLogsOnError
           args: ["/usr/bin/f-l7", "--socket", "/run/f/l7.sock",
                  "--stats", "/run/f-l7/stats.json",
-                 "--health", "/run/f-l7/health.json"]
+                 "--health", "/run/f-l7/health.json"
+                 {{- with .Values.l7.workers }}, "--workers", {{ . | quote }}{{ end }}]
           securityContext:
             runAsUser: 65532
             runAsGroup: 65532
