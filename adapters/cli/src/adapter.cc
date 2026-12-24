@@ -4999,6 +4999,20 @@ auto RenderPolicyCheck(const json& j, Renderer& renderer) -> void {
       }
     }
     RenderFormatted(t, renderer);
+    // What runs, when it is not what the installed compiler would make
+    // of it (fd's `recompile`): said whatever the files' verdict.
+    if (j.contains("recompile") && j["recompile"].is_object()) {
+      const auto& rc = j["recompile"];
+      const auto state = rc.value("state", std::string());
+      out << std::format(
+          "The policy in force {}: {}\n",
+          state == "deferred"
+              ? "waits to be compiled again by the installed fwl"
+              : state == "source_changed"
+                    ? "was not compiled again by the installed fwl"
+                    : "could NOT be compiled again by the installed fwl",
+          rc.value("message", std::string()));
+    }
     if (!j.value("ok", false)) {
       out << std::format("{} does not compile. Nothing can be applied "
                          "until it does.\n",

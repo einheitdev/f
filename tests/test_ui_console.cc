@@ -1326,6 +1326,49 @@ TEST(System, WhatIsRunningAndWhatIsRemembered) {
   EXPECT_EQ(down["fd"][2]["v"], "socket_missing");
 }
 
+TEST(System, ABundleTheInstalledFwlCompiledAgainIsSaid) {
+  // fwd compiled the running bundle again at its start (f/recompile.h).
+  auto row = [](const json& panel) -> json {
+    for (const auto& r : panel) {
+      if (r["k"] == "Recompile") return r;
+    }
+    return nullptr;
+  };
+  auto c = Healthy();
+  auto in = FirstTick(kT0);
+  in.status["recompile"] = {{"state", "recompiled"},
+                            {"to", "20261224T150000Z"},
+                            {"message", "compiled again by fwl 0.19.0"}};
+  c.Ingest(std::move(in));
+  auto r = row(c.System("karl", "admin")["fd"]);
+  ASSERT_TRUE(r.is_object());
+  EXPECT_EQ(r["word"], "done");
+  EXPECT_EQ(r["state"], "good");
+  EXPECT_EQ(r["v"], "20261224T150000Z");
+  EXPECT_EQ(LiveText(c, "policy"), "policy rules.fw f6bab8f in sync");
+
+  // It could not: the policy's cell says so, and the row is bad.
+  auto d = Healthy();
+  auto bad = FirstTick(kT0);
+  bad.status["recompile"] = {{"state", "failed"},
+                             {"message", "error: 3:1: unexpected"}};
+  d.Ingest(std::move(bad));
+  EXPECT_EQ(LiveText(d, "policy"),
+            "policy: not compiled by the installed fwl");
+  EXPECT_EQ(d.Live()["state"]["policy"], "bad");
+  r = row(d.System("karl", "admin")["fd"]);
+  ASSERT_TRUE(r.is_object());
+  EXPECT_EQ(r["state"], "bad");
+  EXPECT_EQ(r["more"], "error: 3:1: unexpected");
+
+  // Nothing to say: no row.
+  auto e = Healthy();
+  auto fine = FirstTick(kT0);
+  fine.status["recompile"] = {{"state", "current"}};
+  e.Ingest(std::move(fine));
+  EXPECT_TRUE(row(e.System("karl", "admin")["fd"]).is_null());
+}
+
 TEST(System, ABundleStampIsAMoment) {
   EXPECT_EQ(StampSeconds("20261207T082737Z"), 1796632057);
   EXPECT_EQ(StampSeconds("19700101T000000Z"), 0);
