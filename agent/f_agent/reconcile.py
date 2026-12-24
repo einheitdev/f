@@ -33,6 +33,14 @@ What `fd` holds is learned, not assumed: at start the agent reads the
 running bundle's manifest and the tables' files (which are
 authoritative, docs/FWL_V04_SPEC.md "Persistence") and diffs from there.
 
+**A bundle another fwl compiled** -- one the agent adopted after an
+upgrade, its manifest's `fwl_version` not this image's fwl, or none
+(written before 0.19) -- is compiled again from the same text by the
+node's fwl and swapped in as a text change is, once, at the agent's
+first pass: a fix in the datapath fwl emits (0.18.1's) is in force
+after an upgrade with no change to the policy. A compile or load that
+fails keeps the running bundle and is said (`datapath_facts`).
+
 **When the plan cannot be put in force** -- fwl refuses the text, fd
 refuses the bundle, or fd refuses a table batch (a policy table past its
 size) -- the running program stays, because the node must keep
@@ -81,6 +89,30 @@ def run_fwl(fwl, source, bundle_dir):
                      capture_output=True, text=True, check=False)
   if r.returncode != 0:
     raise CompileError((r.stdout + r.stderr).strip()[-2000:])
+
+def run_fwl_version(fwl):
+  """`fwl --version`: the release of the fwl that compiles, or None when
+  it cannot be asked."""
+  try:
+    r = subprocess.run([fwl, "--version"], capture_output=True, text=True,
+                       check=False, timeout=30)
+  except (OSError, subprocess.SubprocessError):
+    return None
+  version = r.stdout.strip()
+  return version if r.returncode == 0 and version else None
+
+def bundle_fwl_version(bundle):
+  """The fwl release that compiled the bundle at `bundle`, as its
+  manifest records it: "" for a bundle from before 0.19, which records
+  none; None when the manifest cannot be read."""
+  try:
+    with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as fh:
+      doc = json.load(fh)
+  except (OSError, ValueError):
+    return None
+  if not isinstance(doc, dict):
+    return None
+  return str(doc.get("fwl_version") or "")
 
 def _norm(role, entry):
   """(key, value): the canonical form of one table entry."""
@@ -263,8 +295,21 @@ class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
 
   def __init__(self, fd, config, paths, fwl="/usr/bin/fwl", compiler=run_fwl,
-               now=None, stats=None):
+               now=None, stats=None, fwl_version=None):
     self.fd = fd
+    # () -> the release of the fwl that compiles, or None: unknown, and
+    # then no bundle is compiled again for its fwl. By default `fwl
+    # --version` of the real compiler; a compiler handed in (the tests')
+    # has no release unless one is handed in with it.
+    if fwl_version is None:
+      fwl_version = ((lambda: run_fwl_version(self.fwl))
+                     if compiler is run_fwl else (lambda: None))
+    self._fwl_version = fwl_version
+    self._own_fwl = None
+    # The running bundle compiled again for its fwl: None when it was
+    # not needed or not tried, else {"version", "from", "to", "result",
+    # "detail"} (datapath_facts).
+    self.recompiled = None
     # What the metrics endpoint reports of this reconciler's work.
     self.stats = stats if stats is not None else metrics.AgentStats()
     self.config = config
@@ -394,8 +439,10 @@ class Reconciler:
     self.loaded = {"version": version, "text_hash": mine.get("text_hash"),
                    "tables": set(self.have),
                    "sizes": dict(mine.get("sizes") or {}),
-                   "staged": mine.get("staged")}
-    LOG.info("adopted bundle %s: %d tables", version, len(self.have))
+                   "staged": mine.get("staged"),
+                   "fwl_version": str(doc.get("fwl_version") or "")}
+    LOG.info("adopted bundle %s: %d tables, compiled by fwl %s", version,
+             len(self.have), self.loaded["fwl_version"] or "before 0.19")
 
   def bootstrap(self, plan, cluster=None):
     """Make a bundle `current`, with no `fd` running.
@@ -515,12 +562,7 @@ class Reconciler:
     # The empty policy's text is the cluster's when only NetworkPolicies
     # differ (they are tables): a fallback in the same second must not
     # meet the bundle it falls back from.
-    base = version = self._version(plan)
-    n = 1
-    while version == avoid or os.path.lexists(
-        os.path.join(self.paths.compiled_dir, version)):
-      n += 1
-      version = f"{base}-{n}"
+    version = self._fresh_version(plan, avoid)
     source = self._write_source(version, plan)
     bundle = os.path.join(self.paths.compiled_dir, version)
     self.compiler(self.fwl, source, bundle)
@@ -532,7 +574,8 @@ class Reconciler:
     os.replace(staged_link, current)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
                    "tables": set(plan.tables), "sizes": dict(plan.sizes),
-                   "staged": staged}
+                   "staged": staged,
+                   "fwl_version": self._compiled_by(bundle)}
     self.roles = dict(plan.roles)
     self._record(plan)
     LOG.info("bootstrap: staged %s (%s) as current", version,
@@ -685,15 +728,104 @@ class Reconciler:
       changes[name] = (sets, dels)
     return self._ops(changes, delta=True)
 
+  # -- The fwl that compiled the running bundle ------------------------------
+
+  def own_fwl(self):
+    """The release of the fwl this agent compiles with, asked once; None
+    when it cannot be known."""
+    if self._own_fwl is None:
+      self._own_fwl = self._fwl_version() or ""
+    return self._own_fwl or None
+
+  def _compiled_by(self, bundle):
+    """What a bundle this agent just compiled records of its fwl; this
+    agent's fwl where the manifest cannot be read."""
+    got = bundle_fwl_version(bundle)
+    return got if got is not None else (self.own_fwl() or "")
+
+  def recompile_due(self):
+    """(the running bundle's fwl, this agent's) when the running bundle
+    was compiled by another fwl than this agent's, or by one from before
+    0.19 that recorded none, and compiling it again was not tried yet;
+    else None."""
+    if self.loaded is None or "fwl_version" not in self.loaded:
+      return None
+    own = self.own_fwl()
+    had = self.loaded["fwl_version"]
+    if not own or had == own:
+      return None
+    done = self.recompiled
+    if (done is not None and done["version"] == self.loaded["version"]
+        and done["to"] == own):
+      return None
+    return had, own
+
+  def datapath_facts(self):
+    """What /status says of the fwl that compiled the running bundle:
+    {"bundle", "fwl", "compiled_by", "recompile"}, where `recompile` is
+    None, or {"from", "to", "result": "ok" | "failed", "detail"}."""
+    loaded = self.loaded or {}
+    done = self.recompiled
+    return {
+      "bundle": loaded.get("version"),
+      "fwl": self.own_fwl(),
+      "compiled_by": loaded.get("fwl_version"),
+      "recompile": None if done is None else {
+        k: done[k] for k in ("from", "to", "result", "detail")},
+    }
+
+  def _recompile(self, plan, had, own):
+    """The running text compiled again by this agent's fwl and loaded,
+    as a text change is; the running bundle stays if either fails."""
+    running = self.loaded["version"]
+    reason = (f"the running bundle {running} was compiled by fwl "
+              f"{had or 'from before 0.19'} and this node's fwl is {own}: "
+              f"the same policy compiled again, for the datapath this fwl "
+              f"emits")
+    failed = list(self.failed)
+    ok = self.change_policy(plan, reason, recompile=True)
+    # A recompile that failed is not the text's failure: the text runs.
+    self.failed = failed
+    if ok:
+      self.recompiled = {"version": self.loaded["version"], "from": had,
+                         "to": own, "result": "ok", "detail": ""}
+      LOG.info("policy: %s compiled again by fwl %s (it was fwl %s's) and "
+               "in force", running, own, had or "from before 0.19")
+      return True
+    why, detail = self.failure or ("compile_failed", "")
+    self.failure = None
+    self.recompiled = {"version": running, "from": had, "to": own,
+                       "result": "failed", "detail": f"{why}: {detail}"}
+    LOG.error("policy: %s was compiled by fwl %s, and compiling it again "
+              "with this node's fwl %s failed (%s); it stays in force, "
+              "without the fixes of the datapath fwl %s emits: %s",
+              running, had or "from before 0.19", own, why, own, detail)
+    return False
+
   # -- Policy changes --------------------------------------------------------
 
   def _version(self, plan):
     stamp = self.now().strftime("%Y%m%dT%H%M%SZ")
     return f"agent-{stamp}-{plan.text_hash[:10]}"
 
-  def change_policy(self, plan, reason):
-    """Phases A, B, C of a policy change (module docstring)."""
-    if plan.text_hash in self.failed:
+  def _fresh_version(self, plan, avoid=None):
+    """_version, made unique: no bundle has it yet, and it is not
+    `avoid`. The same text compiled again in the same second (a
+    recompile for the fwl) would otherwise meet its own bundle."""
+    base = version = self._version(plan)
+    n = 1
+    while version == avoid or os.path.lexists(
+        os.path.join(self.paths.compiled_dir, version)):
+      n += 1
+      version = f"{base}-{n}"
+    return version
+
+  def change_policy(self, plan, reason, recompile=False):
+    """Phases A, B, C of a policy change (module docstring).
+
+    `recompile`: the running text compiled again (_recompile), which no
+    earlier refusal of the text holds back."""
+    if plan.text_hash in self.failed and not recompile:
       return False
     old = set(self.loaded["tables"]) if self.loaded else set()
     new = set(plan.tables)
@@ -741,7 +873,7 @@ class Reconciler:
       for n in resized:
         write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
                          plan.roles[n], self.have.get(n, {}))
-    version = self._version(plan)
+    version = self._fresh_version(plan)
     source = self._write_source(version, plan)
     bundle = os.path.join(self.paths.compiled_dir, version)
     LOG.info("policy: compiling %s (%s): %d selectors, %d warnings",
@@ -772,7 +904,8 @@ class Reconciler:
     self.stats.inc("compiles", result="ok")
     self.stats.set("last_compile_seconds", time.monotonic() - t0)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
-                   "tables": new, "sizes": dict(plan.sizes)}
+                   "tables": new, "sizes": dict(plan.sizes),
+                   "fwl_version": self._compiled_by(bundle)}
     for n in old - new:
       self.have.pop(n, None)
     for n in resized:
@@ -878,7 +1011,12 @@ class Reconciler:
              "in_force": False, "stale_reason": None}
     changed = self.loaded is None or plan.text_hash != self.loaded[
       "text_hash"]
-    if changed:
+    due = None if changed else self.recompile_due()
+    if due is not None:
+      self.synced = None
+      stats["compiled"] = self._recompile(plan, *due)
+      changed = stats["compiled"]
+    elif changed:
       self.synced = None
       reason = ("first policy" if self.loaded is None
                 else "the node's configuration, the cluster's Service "

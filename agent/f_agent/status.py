@@ -86,6 +86,9 @@ class NodeState:
       "api": {"reachable": None, "problem": None},
       # LoadBalancerPools (lb.py): None while the cluster has none.
       "lb": None,
+      # The bundle in force, the fwl that compiled it and this agent's
+      # (reconcile.Reconciler.datapath_facts): None before a pass.
+      "datapath": None,
     }
 
   def set(self, key, value):
@@ -203,6 +206,15 @@ def problems(doc):
       + (policy.get("stale_reason") or "unknown") + ")"
       + (f": {', '.join(names[:10])}" if names else "")
       + (f" and {len(names) - 10} more" if len(names) > 10 else ""))
+  again = ((doc.get("datapath") or {}).get("recompile")) or {}
+  if again.get("result") == "failed":
+    out.append(
+      f"the policy in force here was compiled by fwl "
+      f"{again.get('from') or 'from before 0.19'}, not this node's "
+      f"{again.get('to')}, and compiling it again failed, so the fixes "
+      f"in the datapath this release emits are not in force on this "
+      f"node ({again.get('detail') or 'see the agent log'}); the agent "
+      f"tries again when its pod restarts")
   refused = (doc.get("firewall") or {}).get("refused") or []
   if refused:
     out.append(
