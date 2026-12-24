@@ -15,30 +15,30 @@ If you want a box with two ports that routes and hands out addresses, that is [f
 ## 1. Download the packages and check them
 
 ```sh
-url=https://github.com/einheitdev/f/releases/download/v0.18.0
+url=https://github.com/einheitdev/f/releases/download/v0.18.1
 for p in f-firewall-core f-cli f-console f-appliance f-kubernetes f-firewall
 do
-  curl -LO "$url/${p}_0.18.0-1_amd64.deb"
+  curl -LO "$url/${p}_0.18.1-1_amd64.deb"
 done
 curl -LO "$url/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ```text
-f-appliance_0.18.0-1_amd64.deb: OK
-f-cli_0.18.0-1_amd64.deb: OK
-f-console_0.18.0-1_amd64.deb: OK
-f-firewall-core_0.18.0-1_amd64.deb: OK
-f-firewall_0.18.0-1_amd64.deb: OK
-f-kubernetes_0.18.0-1_amd64.deb: OK
+f-appliance_0.18.1-1_amd64.deb: OK
+f-cli_0.18.1-1_amd64.deb: OK
+f-console_0.18.1-1_amd64.deb: OK
+f-firewall-core_0.18.1-1_amd64.deb: OK
+f-firewall_0.18.1-1_amd64.deb: OK
+f-kubernetes_0.18.1-1_amd64.deb: OK
 ```
 
-f is six packages from 0.17, and `f-firewall` is the one that depends on all the others; this page uses all of them, since firstboot is in `f-appliance` and `einheit-f` in `f-cli`. `gh release download v0.18.0 --repo einheitdev/f --pattern '*.deb' --pattern SHA256SUMS` fetches the same at once. [install.md](install.md#which-packages) says what each package is, and [what the release publishes](install.md#what-the-release-publishes) every other file.
+f is six packages from 0.17, and `f-firewall` is the one that depends on all the others; this page uses all of them, since firstboot is in `f-appliance` and `einheit-f` in `f-cli`. `gh release download v0.18.1 --repo einheitdev/f --pattern '*.deb' --pattern SHA256SUMS` fetches the same at once. [install.md](install.md#which-packages) says what each package is, and [what the release publishes](install.md#what-the-release-publishes) every other file.
 
 ## 2. Install it
 
 ```sh
-sudo apt install ./f-*_0.18.0-1_amd64.deb
+sudo apt install ./f-*_0.18.1-1_amd64.deb
 ```
 
 apt brings in what f needs (clang, libbpf-dev and the compiler's Python packages among them). The package starts nothing: `fd` will not run until the box has a policy, and firstboot writes that.

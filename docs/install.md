@@ -239,19 +239,19 @@ These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with
 Download the release's packages and their checksums, check them, and install them:
 
 ```
-$ gh release download v0.18.0 --repo einheitdev/f \
+$ gh release download v0.18.1 --repo einheitdev/f \
     --pattern '*.deb' --pattern SHA256SUMS
 $ sha256sum -c --ignore-missing SHA256SUMS
-f-appliance_0.18.0-1_amd64.deb: OK
-f-cli_0.18.0-1_amd64.deb: OK
-f-console_0.18.0-1_amd64.deb: OK
-f-firewall-core_0.18.0-1_amd64.deb: OK
-f-firewall_0.18.0-1_amd64.deb: OK
-f-kubernetes_0.18.0-1_amd64.deb: OK
-$ sudo apt install ./f-*_0.18.0-1_amd64.deb
+f-appliance_0.18.1-1_amd64.deb: OK
+f-cli_0.18.1-1_amd64.deb: OK
+f-console_0.18.1-1_amd64.deb: OK
+f-firewall-core_0.18.1-1_amd64.deb: OK
+f-firewall_0.18.1-1_amd64.deb: OK
+f-kubernetes_0.18.1-1_amd64.deb: OK
+$ sudo apt install ./f-*_0.18.1-1_amd64.deb
 ```
 
-That is all of f; the release has [one `.deb` per package](#which-packages), and `sudo apt install ./f-firewall-core_0.18.0-1_amd64.deb` alone installs the firewall without the CLI, the console or the appliance's services. Without `gh`, `curl -LO https://github.com/einheitdev/f/releases/download/v0.18.0/<file>` fetches each file ([what each one is](#what-the-release-publishes)). [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+That is all of f; the release has [one `.deb` per package](#which-packages), and `sudo apt install ./f-firewall-core_0.18.1-1_amd64.deb` alone installs the firewall without the CLI, the console or the appliance's services. Without `gh`, `curl -LO https://github.com/einheitdev/f/releases/download/v0.18.1/<file>` fetches each file ([what each one is](#what-the-release-publishes)). [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
 
 Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
@@ -410,25 +410,25 @@ The build needs git first, to fetch the source, and then the packages listed one
 
 ```
 $ sudo apt install git ca-certificates
-$ git clone --branch v0.18.0 https://github.com/einheitdev/f && cd f
+$ git clone --branch v0.18.1 https://github.com/einheitdev/f && cd f
 $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-appliance_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-cli_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-console_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-core_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-kubernetes_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall_0.18.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-0.18.0-Linux.tar.gz generated.
+CPack: - package: /…/f/build-release/pkg/f-appliance_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-cli_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-console_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-core_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-kubernetes_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.18.1-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.18.1-Linux.tar.gz generated.
 ```
 
 One `.deb` per package ([which packages](#which-packages)), and the tarball of all of them.
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`--branch v0.18.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`s, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked packages against `deploy/manifest.yaml` before it calls them good.
+`--branch v0.18.1` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`s, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked packages against `deploy/manifest.yaml` before it calls them good.
 
 **The core alone, from Debian's libraries.** `f-firewall-core` builds without the frameworks and without fetching anything: `cmake -B build -DF_CORE_ONLY=ON` finds spdlog, nlohmann-json, CLI11, yaml-cpp, cppzmq and googletest from the system (the Build-Depends in `packaging/debian-core/debian/control`). `ci/build.py dist-core` writes its own source tarball, and `ci/build.py core` builds and tests that tarball and its Debian package in a Debian 13 container with no network.
 
