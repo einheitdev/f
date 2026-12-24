@@ -820,6 +820,14 @@ auto Console::PolicySync(std::string* text) const -> std::string {
     *text = "policy: running a fallback bundle";
     return "bad";
   }
+  // The running bundle was compiled by another fwl and the installed
+  // one could not compile it again (f/recompile.h): the policy is the
+  // operator's, its datapath the old compiler's.
+  if (const auto& rc = Sub(status_, "recompile");
+      Str(rc, "state") == "failed") {
+    *text = "policy: not compiled by the installed fwl";
+    return "bad";
+  }
   const auto& src = Sub(rules_.body, "source");
   if (!Flag(src, "known")) {
     *text = "policy source not recorded in the bundle";
@@ -2471,6 +2479,24 @@ auto Console::System(std::string_view user, std::string_view role) const
     if (Flag(b, "degraded")) {
       fd.push_back(kv({.k = "Degraded", .v = "", .word = "yes",
                        .state = "bad", .more = Str(b, "reason")}));
+    }
+    // Whether the running bundle is the installed fwl's: said when fwd
+    // compiled it again at its start, or could not, or waits to.
+    if (const auto& rc = Sub(status_, "recompile");
+        !Str(rc, "state").empty() && Str(rc, "state") != "pending" &&
+        Str(rc, "state") != "not_applicable" &&
+        Str(rc, "state") != "current") {
+      const auto st = Str(rc, "state");
+      fd.push_back(kv(
+          {.k = "Recompile",
+           .v = st == "recompiled" ? Str(rc, "to") : std::string(),
+           .word = st == "recompiled" ? "done"
+                   : st == "source_changed" ? "source changed"
+                                            : st,
+           .state = st == "recompiled" ? "good"
+                    : st == "failed"   ? "bad"
+                                       : "warn",
+           .more = Str(rc, "message")}));
     }
     fd.push_back(kv({.k = "On failure", .v = Str(b, "failure_policy")}));
     const bool fwd = Flag(route, "ip_forward");

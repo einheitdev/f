@@ -523,13 +523,28 @@ def bundle_problems(before, fd, current):
   restarted fd that fell back to an older bundle says `degraded`.
 
   `before` is the snapshot taken before the install; `fd` is fd's
-  status now; `current` is what `current` names now."""
+  status now; `current` is what `current` names now. A bundle fwd
+  compiled again from the one that ran before, because the new version's
+  fwl wrote other objects, is that bundle: the same policy text, which
+  fwd checked before it loaded it."""
   expected = before.get("current") or before.get("bundle") or ""
   if not expected:
     return []
   problems = []
   guard = fd.get("bundle") or {}
   running = guard.get("running", "")
+  # fwd compiles the policy again at its start when the bundle was
+  # compiled by another fwl (f/recompile.h), from the same text: the
+  # bundle that ran before under a new name, which `current` and the
+  # running bundle then name. It is that only when fwd says it compiled
+  # the one that ran before.
+  again = fd.get("recompile") or {}
+  if again.get("state") == "recompiled" and again.get("to") and \
+      again.get("from") in {b for b in (before.get("current"),
+                                        before.get("bundle")) if b}:
+    if current == again["to"] and running == again["to"]:
+      current = before.get("current") or current
+      running = again["from"]
   if before.get("current") and current != before["current"]:
     problems.append(f"{current or 'nothing'} is the bundle fd loads at its "
                     f"next start, not {expected}, the one it ran before "
@@ -1493,7 +1508,12 @@ class Updater:
       "keep": keep_debs, "before": before, "window_s": window_s,
       "applied_s": int(self.sys.now()),
       "deadline_s": int(self.sys.now()) + INSTALL_GUARD_S,
-      "installed": False}
+      "installed": False,
+      # This updater's check accepts a bundle fwd compiled again from
+      # the one that ran before (bundle_problems), so the new fwd may
+      # do it at once, inside the window. Without it fwd waits for the
+      # confirm, for an updater that would roll the update back.
+      "recompile": True}
     self.set_phase(st, "applying", f"installing {target}")
     self.arm_deadline(st["pending"]["deadline_s"])
     self.record("apply", "started", f"{installed} to {target}", by,

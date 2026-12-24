@@ -3747,6 +3747,15 @@ class FLocalTransport final
     auto check = CheckSources();
     check["candidate"] = candidate_.active;
     check["what"] = "check";
+    // The policy in force, as against the files: a running bundle the
+    // installed fwl could not compile again, or that waits for it, is
+    // said here too (fd's `recompile`, f/recompile.h).
+    if (auto status = FdStatus();
+        status && status->is_object() && status->contains("recompile") &&
+        (*status)["recompile"].is_object() &&
+        (*status)["recompile"].value("attention", false)) {
+      check["recompile"] = (*status)["recompile"];
+    }
     return MakeOk(req.id, check);
   }
 

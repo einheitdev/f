@@ -184,6 +184,12 @@ class FakeFd {
     std::lock_guard<std::mutex> lk(mu_);
     return table_writes_;
   }
+  /// What fd says of compiling the running bundle again
+  /// (f/recompile.h).
+  auto SetRecompile(json r) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    recompile_ = std::move(r);
+  }
   /// An fd from before the window named its author.
   auto MakeOld() -> void { old_.store(true); }
   /// Every compile from now on fails, as for a policy the kernel's
@@ -267,6 +273,7 @@ class FakeFd {
                 {"autoreload", false}};
       f::ConfirmStatus(state_, last_, now_, &j);
       if (!old_.load()) j["control_protocol"] = f::kControlProtocol;
+      if (!recompile_.is_null()) j["recompile"] = recompile_;
       return j.dump();
     }
     if (op == 22) return tables_.dump();
@@ -359,6 +366,7 @@ class FakeFd {
   std::atomic<bool> old_{false};
   std::atomic<bool> refuse_{false};
   json tables_ = {{"tables", json::array()}};
+  json recompile_;
   std::vector<json> drops_;
   std::vector<std::pair<uint8_t, json>> table_writes_;
   std::thread thread_;
@@ -821,6 +829,21 @@ TEST_F(Pipeline, ACandidateThatDoesNotCompileIsNeverForced) {
   const auto back = Ask(tx, "ada", "rollback");
   ASSERT_TRUE(Ok(back)) << Why(back);
   EXPECT_EQ(ReadText(Source()), kPolicy);
+}
+
+TEST_F(Pipeline, CheckSaysARunningBundleTheInstalledFwlCouldNotRemake) {
+  auto& tx = Login();
+  // Nothing to say: nothing said.
+  fd_->SetRecompile({{"state", "current"}, {"attention", false}});
+  EXPECT_FALSE(Body(Ask(tx, "ada", "check_policy")).contains("recompile"));
+  fd_->SetRecompile({{"state", "failed"},
+                     {"attention", true},
+                     {"message", "v1 still runs: error: 3:1: x"}});
+  const auto check = Body(Ask(tx, "ada", "check_policy"));
+  EXPECT_TRUE(check.value("ok", false));
+  ASSERT_TRUE(check.contains("recompile"));
+  EXPECT_EQ(check["recompile"]["state"], "failed");
+  EXPECT_EQ(check["recompile"]["message"], "v1 still runs: error: 3:1: x");
 }
 
 TEST_F(Pipeline, ASessionThatChangedNothingHasNothingToCommit) {
