@@ -873,6 +873,14 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 
   manifest = {
     "version": "0.4",
+    # The compiler that wrote this bundle: fwl's release, which is f's.
+    # `version` above is the language and is the same on every bundle,
+    # so it cannot say that a newer fwl would emit other objects. fwd
+    # compares this with the fwl installed beside it when it starts,
+    # and compiles the policy again where they differ, so a fix in the
+    # emitted datapath is in force after an upgrade without a reload by
+    # hand. A bundle without it was compiled before 0.19.
+    "fwl_version": __version__,
     # The conntrack entries these objects write carry the marks fd's
     # GC chooses an idle timeout by (`opening`, `unreplied`:
     # emitter.CT_OPENING). fd gives a bundle without this key the one

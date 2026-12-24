@@ -19,6 +19,7 @@ import typing
 
 import pytest
 
+import fwl
 from fwl import analyzer, ast, cli, parser, rulemeta
 
 
@@ -357,6 +358,13 @@ class TestTheSourceIdentity:
                 TWO_ZONES.replace("dst_port == 22", "dst_port == 23"))
     assert (a["policy_source"]["sha256"]
             != b["policy_source"]["sha256"])
+
+  def test_the_bundle_names_the_compiler_that_wrote_it(self, tmp_path):
+    # fwd compiles a bundle again at its start when the fwl installed
+    # is not the one named here (f/recompile.h).
+    m = _bundle(tmp_path, TWO_ZONES)
+    assert m["fwl_version"] == fwl.__version__
+    assert m["fwl_version"] not in ("", "unknown")
 
   def test_a_bundle_built_without_a_file_says_the_source_is_unknown(
       self, tmp_path):

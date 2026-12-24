@@ -29,6 +29,9 @@ enum class ReloadError : uint8_t {
   kApplyFailed,
   /// Filesystem error.
   kIoError,
+  /// A recompile (RecompileRunning) compiled a policy text other than
+  /// the running bundle's: the source was edited since. Nothing loaded.
+  kSourceChanged,
 };
 
 struct ReloadResult {
@@ -76,6 +79,19 @@ auto ReloadFromSource(Engine& e,
                       Acceptance acceptance = Acceptance::kAccepted)
     -> std::expected<ReloadResult, Error<ReloadError>>;
 
+/// Compile the configured source again, with the fwl installed now,
+/// and load the result -- only when the policy text it compiled is the
+/// one the running bundle was compiled from (`running_sha256`, its
+/// manifest's `policy_source`). The same policy by another compiler,
+/// so it is not a policy change: no confirm window, no change rules,
+/// and it becomes the last-known-good once armed, as at a cold boot.
+///
+/// A compile that fails, a text that differs (kSourceChanged) and a
+/// load that fails all leave the running bundle attached and `current`
+/// naming it; the new bundle's directory is removed unless it loaded.
+auto RecompileRunning(Engine& e, std::string_view running_sha256)
+    -> std::expected<ReloadResult, Error<ReloadError>>;
+
 /// `version` went live: `fctl status` names it, and the last-known-good
 /// moves to it when the datapath is armed on it and it is accepted
 /// (NoteBundleLive, which this logs). Also what a confirm calls, with
@@ -109,6 +125,12 @@ auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
                  std::string_view output_dir)
     -> std::expected<std::string, Error<ReloadError>>;
+
+/// The installed compiler's release: `<fwl_path> --version`, trimmed.
+/// The error says why it could not be asked (not found, an exit other
+/// than 0, nothing printed).
+auto FwlVersion(std::string_view fwl_path)
+    -> std::expected<std::string, std::string>;
 
 /// Apply an already-built bundle directory to the engine: reads
 /// manifest.json, reconciles the pins, loads every zone program and

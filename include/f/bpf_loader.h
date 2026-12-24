@@ -498,6 +498,11 @@ struct ZoneBundleHandles {
   /// what lets a box answer "is the `.fw` on disk the one I am
   /// running" with a fact rather than a hope.
   PolicySource policy_source;
+  /// The fwl release that compiled this bundle (the manifest's
+  /// `fwl_version`), or empty for a bundle compiled before 0.19, which
+  /// did not record it. fwd's start compares it with the fwl installed
+  /// (f/recompile.h).
+  std::string compiler_version;
   /// The bundle's `table` declarations, from the same manifest read,
   /// and its aliases. What the runtime write path (f/tables.h) checks a
   /// request against: a write to a table the running bundle does not

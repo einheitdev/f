@@ -3137,6 +3137,10 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // compiled, against which a consumer weighs the digest of what is on
   // disk now.
   handles.policy_source = ParsePolicySource(manifest);
+  if (manifest.contains("fwl_version") &&
+      manifest["fwl_version"].is_string()) {
+    handles.compiler_version = manifest["fwl_version"].get<std::string>();
+  }
   // What fwd hands f-l7 with the maps (f/l7_host.h).
   if (manifest.contains("l7") && manifest["l7"].is_object()) {
     handles.l7_manifest = manifest["l7"];

@@ -7,6 +7,7 @@
 #include "f/watcher.h"
 #include "f/engine.h"
 #include "f/l7_local.h"
+#include "f/recompile.h"
 #include "f/reload.h"
 #include "f/verdicts.h"
 
@@ -31,6 +32,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <type_traits>
 
@@ -554,6 +556,67 @@ auto SetConntrack(Engine& e, const std::string& arg) -> std::string {
         "applied, but {} — it will revert on restart", *err);
   }
   return out.dump();
+}
+
+/// Whether two paths name one file, by their canonical form; an empty
+/// path names nothing.
+auto SamePath(const std::string& a, const std::string& b) -> bool {
+  if (a.empty() || b.empty()) return false;
+  std::error_code ea;
+  std::error_code eb;
+  const auto ca = std::filesystem::weakly_canonical(a, ea);
+  const auto cb = std::filesystem::weakly_canonical(b, eb);
+  return !ea && !eb ? ca == cb : a == b;
+}
+
+/// The recompile's hands on this engine (f/recompile.h).
+auto RecompileDepsFor(Engine& e) -> RecompileDeps {
+  RecompileDeps d;
+  d.facts = [&e] {
+    RecompileFacts f;
+    std::error_code ec;
+    f.source_configured =
+        !e.watcher.source_path.empty() &&
+        std::filesystem::exists(e.watcher.source_path, ec);
+    const auto& src = e.zone_bundle.policy_source;
+    f.bundle_from_source =
+        src.known && SamePath(src.path, e.watcher.source_path);
+    f.degraded = e.guard_status.degraded;
+    f.bundle_compiler = e.zone_bundle.compiler_version;
+    f.confirm_armed = e.confirm.armed;
+    if (!e.update_state_path.empty()) {
+      std::ifstream in(e.update_state_path);
+      if (in) {
+        std::stringstream ss;
+        ss << in.rdbuf();
+        f.update = UpdateHoldFrom(ss.str());
+      }
+    }
+    // fwl is asked only where its answer can matter: a Kubernetes node
+    // has no business running it here.
+    if (f.source_configured && f.bundle_from_source && !f.degraded) {
+      f.installed = FwlVersion(e.watcher.fwl_path);
+    } else {
+      f.installed = std::unexpected(std::string("not asked"));
+    }
+    return f;
+  };
+  d.running = [&e] {
+    return e.guard_status.running.empty()
+               ? CurrentVersion(e.watcher.compiled_dir)
+               : e.guard_status.running;
+  };
+  d.recompile = [&e]() -> std::expected<RecompileDone, RecompileRefused> {
+    auto r = RecompileRunning(e, e.zone_bundle.policy_source.sha256);
+    if (!r) {
+      return std::unexpected(RecompileRefused{
+          .source_changed = r.error().code == ReloadError::kSourceChanged,
+          .message = r.error().message});
+    }
+    return RecompileDone{.version = r->version};
+  };
+  d.now_s = [] { return static_cast<std::int64_t>(CurrentTimeS()); };
+  return d;
 }
 
 /// The confirm window's hands on this engine (f/policy_confirm.h).
@@ -1909,8 +1972,9 @@ auto EngineInit(Engine& e,
           "conntrack: this bundle was compiled before 0.17 and does not "
           "tell an established TCP flow from a SYN nobody answered, so "
           "an idle TCP flow keeps the old {}s timeout whatever "
-          "tcp_established says. `einheit-f reload firewall` recompiles "
-          "the policy.",
+          "tcp_established says. fd compiles the policy again with the "
+          "installed fwl once it is up (`recompile` in `fctl status`); "
+          "`einheit-f reload firewall` does it too.",
           kConnLegacyTcpS);
     }
     // Garbage collection is gated on `enabled`, which was only ever
@@ -2311,6 +2375,17 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
     }
 
+    // The running bundle compiled again by the installed fwl, when
+    // another wrote it (f/recompile.h). Here, after READY, so the box
+    // filters on the bundle it has from its first moment and the compile
+    // holds up neither the boot nor network.target; on this thread, so
+    // it never runs under a control command changing the same bundle.
+    if (e.recompile.due_s >= 0 &&
+        static_cast<std::int64_t>(CurrentTimeS()) >= e.recompile.due_s &&
+        DatapathArmed(e).armed) {
+      RecompileTick(&e.recompile, RecompileDepsFor(e));
+    }
+
     auto now_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()
@@ -2552,6 +2627,9 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // exporter needs to say "the agent's last compile was refused" without
   // reading the journal.
   j["reloads"] = ReloadStatsToJson(e.reloads);
+  // Whether the running bundle is the installed fwl's, and if it was
+  // compiled again at this start, from what and to what.
+  j["recompile"] = RecompileStatusJson(e.recompile);
   j["autoreload"] = e.watcher.running.load();
   j["autoreload_interval_s"] =
       static_cast<int64_t>(e.watcher.interval.count());
