@@ -646,6 +646,11 @@ class Agent:
                                             "tables_refused", str(exc))
       self.note_policy(cluster, False, "tables_refused", affected)
       raise
+    datapath = getattr(self.rec, "datapath_facts", None)
+    if datapath is not None:
+      # Which fwl compiled the bundle in force, and whether the agent
+      # compiled it again with its own (an upgrade's datapath fixes).
+      self.state.set("datapath", datapath())
     reason, detail = stats.get("stale_reason") or (None, "")
     in_force = stats.get("in_force", True)
     affected = self.policy_health.observe(cluster, in_force, reason, detail)

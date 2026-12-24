@@ -57,6 +57,11 @@ def test_a_healthy_node_has_no_problems():
    "no WireGuard tunnel yet to n3"),
   ({"wireguard": {"up": False, "peers": [], "expected": []}},
    "WireGuard (encryption: wireguard) is not up"),
+  ({"datapath": {"recompile": {"from": "", "to": "0.19.0",
+                               "result": "failed",
+                               "detail": "compile_failed: clang"}}},
+   "compiled by fwl from before 0.19, not this node's 0.19.0, and "
+   "compiling it again failed"),
   ({"config": {"unknown_keys": ["flow-records"]}, "version": "0.11.0"},
    "f-cni-config sets flow-records, which this agent (0.11.0) does not "
    "know: it does nothing"),
@@ -64,6 +69,12 @@ def test_a_healthy_node_has_no_problems():
 def test_each_fact_that_is_wrong_is_a_problem(over, needle):
   found = status.problems(healthy_doc(**over))
   assert len(found) == 1 and needle in found[0], found
+
+def test_a_recompiled_or_current_datapath_is_no_problem():
+  for facts in ({"recompile": None, "compiled_by": "0.19.0"},
+                {"recompile": {"from": "", "to": "0.19.0",
+                               "result": "ok", "detail": ""}}):
+    assert status.problems(healthy_doc(datapath=facts)) == []
 
 def test_an_unreachable_api_comes_first_and_says_why_no_pass():
   found = status.problems(healthy_doc(
@@ -206,6 +217,9 @@ def test_a_pass_records_the_policy_and_services(setup):  # noqa: F811
   assert facts["config"] == {"unknown_keys": []}
   # No CNI directory in this harness: said, not hidden.
   assert facts["cni"]["configured"] is False
+  # The bundle in force and the fwl that compiled it.
+  assert facts["datapath"]["bundle"] == rec.loaded["version"]
+  assert facts["datapath"]["recompile"] is None
   fd.refuse_batch = True
   with pytest.raises(reconcile.TableWriteError):
     a.once(_cluster())

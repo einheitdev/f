@@ -617,3 +617,189 @@ def test_start_attempts_counts_the_records_attempts(tmp_path):
   (tmp_path / reconcile.ATTEMPT_RECORD).write_text(
     '{"version": "v1", "attempts": "x"}')
   assert reconcile.start_attempts(d, "v1") == 0
+
+# -- A bundle another fwl compiled --------------------------------------------
+
+def _stamping(compiler, version):
+  """`compiler`, its manifest recording fwl `version` as fwl 0.19 on
+  does (or nothing, for "", as fwl before 0.19)."""
+  def run(fwl, source, bundle):
+    compiler(fwl, source, bundle)
+    if version:
+      path = os.path.join(bundle, "manifest.json")
+      with open(path, encoding="utf-8") as fh:
+        doc = json.load(fh)
+      doc["fwl_version"] = version
+      with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+  return run
+
+def _upgraded(env, old, new, compiler=None):
+  """A node whose agent with fwl `old` brought fd to the cluster, and
+  the agent of the upgrade (fwl `new`) that adopted its bundle."""
+  fd, rec, config, paths, compiled, _tmp = env
+  first = reconcile.Reconciler(fd, config, paths,
+                               compiler=_stamping(rec.compiler, old),
+                               fwl_version=lambda: old)
+  alloc_path = os.path.join(paths.state_dir, "ids.json")
+  alloc = ids.Allocator(alloc_path)
+  sync(first, alloc, cluster(3))
+  alloc.save()
+  again = reconcile.Reconciler(
+    fd, config, paths, compiler=compiler or _stamping(rec.compiler, new),
+    fwl_version=lambda: new)
+  again.adopt()
+  fd.calls.clear()
+  del compiled[:]
+  return again, ids.Allocator(alloc_path), first.loaded["version"]
+
+def test_an_adopted_bundle_of_an_older_fwl_is_compiled_again(env):
+  fd, _rec, _config, paths, compiled, _tmp = env
+  again, alloc, old = _upgraded(env, "", "0.19.0")
+  assert again.loaded["fwl_version"] == ""
+  assert again.recompile_due() == ("", "0.19.0")
+  _plan, stats = sync(again, alloc, cluster(3))
+  # The same text, compiled once more and loaded; nothing else to write.
+  assert stats["compiled"] and stats["in_force"]
+  assert stats["stale_reason"] is None
+  assert len(compiled) == 1
+  assert [c for c in fd.calls if c[0] == "load"] == [
+    ("load", again.loaded["version"])]
+  assert again.loaded["version"] != old
+  assert os.path.basename(os.path.realpath(
+    os.path.join(paths.compiled_dir, "current"))) == again.loaded["version"]
+  facts = again.datapath_facts()
+  assert facts["compiled_by"] == facts["fwl"] == "0.19.0"
+  assert facts["recompile"] == {"from": "", "to": "0.19.0", "result": "ok",
+                                "detail": ""}
+  # Once: the next pass of the same cluster compiles nothing.
+  fd.calls.clear()
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert not stats["compiled"] and len(compiled) == 1
+  # And an agent restarted on it adopts it as its own fwl's.
+  third = reconcile.Reconciler(fd, again.config, paths,
+                               compiler=again.compiler,
+                               fwl_version=lambda: "0.19.0")
+  third.adopt()
+  assert third.recompile_due() is None
+
+def test_an_adopted_bundle_of_another_release_is_compiled_again(env):
+  _fd, _rec, _config, _paths, compiled, _tmp = env
+  again, alloc, _old = _upgraded(env, "0.19.0", "0.19.1")
+  assert again.recompile_due() == ("0.19.0", "0.19.1")
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert stats["compiled"] and len(compiled) == 1
+
+def test_an_adopted_bundle_of_the_same_fwl_is_not_compiled(env):
+  fd, _rec, _config, _paths, compiled, _tmp = env
+  again, alloc, old = _upgraded(env, "0.19.0", "0.19.0")
+  assert again.recompile_due() is None
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert not stats["compiled"] and not compiled
+  assert not [c for c in fd.calls if c[0] == "load"]
+  assert again.loaded["version"] == old
+  assert again.datapath_facts()["recompile"] is None
+
+def test_an_agent_that_cannot_ask_its_fwl_compiles_nothing_again(env):
+  _fd, _rec, _config, _paths, compiled, _tmp = env
+  again, alloc, _old = _upgraded(env, "", None)
+  assert again.recompile_due() is None
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert not stats["compiled"] and not compiled
+
+def test_a_failed_recompile_keeps_the_running_bundle(env):
+  fd, rec, _config, paths, compiled, _tmp = env
+
+  def refuses(fwl, source, bundle):
+    compiled.append(source)
+    raise reconcile.CompileError("clang: out of memory")
+  again, alloc, old = _upgraded(env, "", "0.19.0", compiler=refuses)
+  _plan, stats = sync(again, alloc, cluster(3))
+  # The running bundle stays, and runs the cluster's policy as written:
+  # it is the same text.
+  assert not stats["compiled"] and stats["in_force"]
+  assert stats["stale_reason"] is None
+  assert again.loaded["version"] == old
+  assert again.failure is None and not again.failed
+  assert os.path.basename(os.path.realpath(
+    os.path.join(paths.compiled_dir, "current"))) == old
+  assert not [c for c in fd.calls if c[0] == "load"]
+  again_said = again.datapath_facts()["recompile"]
+  assert again_said["result"] == "failed"
+  assert "compile_failed" in again_said["detail"]
+  assert "out of memory" in again_said["detail"]
+  # Tried once: the next pass does not compile again.
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert len(compiled) == 1
+  # A change of the text compiles as ever, with this fwl.
+  again.compiler = _stamping(rec.compiler, "0.19.0")
+  again.config = dataclasses.replace(again.config, masquerade=False)
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert stats["compiled"] and len(compiled) == 2
+  assert again.loaded["fwl_version"] == "0.19.0"
+
+def test_a_recompile_fd_refuses_keeps_the_running_bundle(env):
+  fd, _rec, _config, _paths, _compiled, _tmp = env
+  again, alloc, old = _upgraded(env, "", "0.19.0")
+  fd.refuse_load = True
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert not stats["compiled"] and stats["in_force"]
+  assert again.loaded["version"] == old
+  said = again.datapath_facts()["recompile"]
+  assert said["result"] == "failed" and "load_failed" in said["detail"]
+  # A restarted agent tries again.
+  fd.refuse_load = False
+  third = reconcile.Reconciler(fd, again.config, again.paths,
+                               compiler=again.compiler,
+                               fwl_version=lambda: "0.19.0")
+  third.adopt()
+  _plan, stats = sync(third, alloc, cluster(3))
+  assert stats["compiled"]
+
+def test_a_recompile_is_tried_even_when_the_text_was_refused_before(env):
+  _fd, _rec, _config, _paths, compiled, _tmp = env
+  again, alloc, _old = _upgraded(env, "", "0.19.0")
+  plan = translate.translate(cluster(3), alloc, again.config)
+  again.failed = [plan.text_hash]
+  _plan, stats = sync(again, alloc, cluster(3))
+  assert stats["compiled"] and len(compiled) == 1
+  assert again.failed == [plan.text_hash]
+
+def test_a_bootstrap_records_its_own_fwl(env):
+  _fd, rec, config, paths, _compiled, _tmp = env
+  boot = reconcile.Reconciler(None, config, paths,
+                              compiler=_stamping(rec.compiler, "0.19.0"),
+                              fwl_version=lambda: "0.19.0")
+  plan = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert boot.bootstrap(plan)
+  assert boot.loaded["fwl_version"] == "0.19.0"
+  assert boot.recompile_due() is None
+
+def test_bundle_fwl_version(tmp_path):
+  assert reconcile.bundle_fwl_version(str(tmp_path)) is None
+  (tmp_path / "manifest.json").write_text('{"version": "0.4"}')
+  assert reconcile.bundle_fwl_version(str(tmp_path)) == ""
+  (tmp_path / "manifest.json").write_text(
+    '{"version": "0.4", "fwl_version": "0.19.0"}')
+  assert reconcile.bundle_fwl_version(str(tmp_path)) == "0.19.0"
+  (tmp_path / "manifest.json").write_text("[]")
+  assert reconcile.bundle_fwl_version(str(tmp_path)) is None
+
+def test_run_fwl_version(tmp_path):
+  fwl = tmp_path / "fwl"
+  fwl.write_text("#!/bin/sh\necho 0.19.0\n")
+  fwl.chmod(0o755)
+  assert reconcile.run_fwl_version(str(fwl)) == "0.19.0"
+  bad = tmp_path / "bad"
+  bad.write_text("#!/bin/sh\nexit 3\n")
+  bad.chmod(0o755)
+  assert reconcile.run_fwl_version(str(bad)) is None
+  assert reconcile.run_fwl_version(str(tmp_path / "none")) is None
+
+def test_a_compiler_handed_in_has_no_release_unless_said(env):
+  fd, rec, config, paths, _compiled, _tmp = env
+  assert rec.own_fwl() is None
+  real = reconcile.Reconciler(fd, config, paths, fwl=str(paths.state_dir))
+  assert real.compiler is reconcile.run_fwl
+  # The real compiler is asked (here a path that is no fwl: unknown).
+  assert real.own_fwl() is None
