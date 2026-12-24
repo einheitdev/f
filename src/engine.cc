@@ -569,6 +569,13 @@ auto SamePath(const std::string& a, const std::string& b) -> bool {
   return !ea && !eb ? ca == cb : a == b;
 }
 
+/// Now, in wall-clock seconds, as the recompile counts it.
+auto RecompileNowS() -> std::int64_t {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 /// The recompile's hands on this engine (f/recompile.h).
 auto RecompileDepsFor(Engine& e) -> RecompileDeps {
   RecompileDeps d;
@@ -615,7 +622,8 @@ auto RecompileDepsFor(Engine& e) -> RecompileDeps {
     }
     return RecompileDone{.version = r->version};
   };
-  d.now_s = [] { return static_cast<std::int64_t>(CurrentTimeS()); };
+  // Wall-clock seconds: `at_s` is a moment `fctl status` reports.
+  d.now_s = [] { return RecompileNowS(); };
   return d;
 }
 
@@ -2381,7 +2389,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
     // holds up neither the boot nor network.target; on this thread, so
     // it never runs under a control command changing the same bundle.
     if (e.recompile.due_s >= 0 &&
-        static_cast<std::int64_t>(CurrentTimeS()) >= e.recompile.due_s &&
+        RecompileNowS() >= e.recompile.due_s &&
         DatapathArmed(e).armed) {
       RecompileTick(&e.recompile, RecompileDepsFor(e));
     }
