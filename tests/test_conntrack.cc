@@ -438,6 +438,54 @@ TEST_F(ConntrackTeardownTest, AClosedEntrySurvivesItsGracePeriod) {
   EXPECT_TRUE(Exists(closed));
 }
 
+TEST_F(ConntrackTeardownTest, ATupleUsedAgainDuringTheSweepKeepsItsEntry) {
+  // The sweep walks the whole table before it deletes what it found
+  // stale. A client that opens its next connection from a closed
+  // one's port in between makes the entry its own (the Layer 7 park
+  // holds it PENDING there, with the new connection's base): deleting
+  // it by the walk's reading lost that, and behind a `masquerade` the
+  // connection's next segment made a fresh anchor the park passed
+  // unread (0.18.1). Each entry is read again before it is deleted.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto reused = Insert(1020, kConnTracked | kConnFinBoth, 1 * kSec);
+  auto gone = Insert(1021, kConnTracked | kConnFinBoth, 1 * kSec);
+  int calls = 0;
+  mgr.before_delete = [&] {
+    ++calls;
+    // The new connection's SYN, as the park writes it.
+    ConnValue v{};
+    v.last_seen_ns = 61 * kSec;
+    v.packets = 1;
+    v.state = kConnTracked | kConnOpening;
+    v.l7_state = 1;
+    v.l7_base = 70001;
+    EXPECT_EQ(bpf_map_update_elem(fd, &reused, &v, BPF_EXIST), 0);
+  };
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 1u);
+  // Once per map; `conntrack6` is not open here.
+  EXPECT_EQ(calls, 1);
+  ConnValue got{};
+  ASSERT_EQ(bpf_map_lookup_elem(fd, &reused, &got), 0)
+      << "the new connection's entry was deleted by the old one's age";
+  EXPECT_EQ(got.l7_base, 70001u);
+  EXPECT_FALSE(Exists(gone));
+  // Counted as what it is now: an opening TCP flow.
+  EXPECT_EQ(mgr.last_by_kind[static_cast<size_t>(ConnKind::kTcpOpening)],
+            1u);
+  EXPECT_EQ(mgr.last_by_kind[static_cast<size_t>(ConnKind::kTcpClosed)],
+            0u);
+}
+
+TEST_F(ConntrackTeardownTest, AnEntryGoneDuringTheSweepIsNotCounted) {
+  // Deleted by something else between the walk and the delete (the
+  // NAT collector, `clear conntrack`): nothing to evict.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto k = Insert(1022, kConnTracked | kConnFinBoth, 1 * kSec);
+  mgr.before_delete = [&] { bpf_map_delete_elem(fd, &k); };
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 0u);
+  EXPECT_FALSE(Exists(k));
+}
+
 TEST_F(ConntrackTeardownTest, AResetFlowIsReapedEarlyToo) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
   auto reset = Insert(1010, kConnTracked | kConnReset, 1 * kSec);

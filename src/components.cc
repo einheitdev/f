@@ -119,6 +119,20 @@ auto MapCapacity(int fd) -> uint32_t {
 /// One conntrack map's sweep: delete every entry idle past the
 /// timeout of its kind (`mgr.TimeoutFor`), scaled by `scale`
 /// thousandths. Adds the closed entries it saw to `closed_seen`.
+///
+/// The walk collects the stale keys and the deletes come after it, so
+/// each entry is read again just before it is deleted, and kept if it
+/// is no longer stale. A walk of a full table takes long enough for a
+/// client to use a stale entry's tuple again in between: a new
+/// connection's SYN makes the old entry its own (the Layer 7 park
+/// holds it there, PENDING), and deleting that by the walk's reading
+/// lost the new connection's state. A held flow behind a `masquerade`
+/// then had its next segment make a fresh anchor, with no L7 state,
+/// which the park passed unread through 0.18.1. What is left is the
+/// time between the second read and the delete, one system call: the
+/// map has no compare-and-delete, and BPF_F_LOCK needs a spin lock in
+/// the value, which `ConnValue` does not have. The park refuses what
+/// that window can still lose (`fwl_l7_orphaned` in fwl/fwl/l7park.py).
 template <typename Key>
 auto SweepConntrackMap(
     int fd, uint64_t now_ns, const ConntrackMgr& mgr, uint32_t scale,
@@ -128,6 +142,13 @@ auto SweepConntrackMap(
   Key key{}, next{};
   ConnValue val{};
   std::vector<Key> stale;
+  // Milliseconds times a million: the scale is in thousandths.
+  auto idle = [&](const Key& k, const ConnValue& v) {
+    const uint64_t limit =
+        static_cast<uint64_t>(mgr.TimeoutFor(k.proto, v.state)) * scale *
+        1'000'000ULL;
+    return now_ns > v.last_seen_ns && now_ns - v.last_seen_ns > limit;
+  };
   while (bpf_map_get_next_key(fd, &key, &next) == 0) {
     if (bpf_map_lookup_elem(fd, &next, &val) == 0) {
       // A connection both ends have finished with is not idle
@@ -142,14 +163,8 @@ auto SweepConntrackMap(
       // final ACK is still to come, and an entry deleted before it
       // arrives makes that ACK read INVALID -- a firewall dropping
       // the last packet of every clean close.
-      const bool closed = ConnClosed(val.state);
-      // Milliseconds times a million: the scale is in thousandths.
-      const uint64_t limit =
-          static_cast<uint64_t>(mgr.TimeoutFor(next.proto, val.state)) *
-          scale * 1'000'000ULL;
-      if (closed) closed_seen++;
-      if (now_ns > val.last_seen_ns &&
-          now_ns - val.last_seen_ns > limit) {
+      if (ConnClosed(val.state)) closed_seen++;
+      if (idle(next, val)) {
         stale.push_back(next);
       } else {
         ++by_kind[static_cast<size_t>(ConnKindOf(next.proto, val.state))];
@@ -157,8 +172,16 @@ auto SweepConntrackMap(
     }
     key = next;
   }
+  if (mgr.before_delete) mgr.before_delete();
   uint32_t evicted = 0;
   for (const auto& k : stale) {
+    if (bpf_map_lookup_elem(fd, &k, &val) != 0) continue;
+    if (!idle(k, val)) {
+      // Used again since the walk read it: kept, and counted as what
+      // it is now.
+      ++by_kind[static_cast<size_t>(ConnKindOf(k.proto, val.state))];
+      continue;
+    }
     if (bpf_map_delete_elem(fd, &k) == 0) {
       evicted++;
     }
