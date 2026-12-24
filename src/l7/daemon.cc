@@ -802,9 +802,11 @@ void Worker::Allow(Flow& flow, Label label, uint64_t now_ns) {
   verdict.tag = label.tag;
   // The verdict before the bytes: a server's answer may come back
   // before the last send returns, and must meet an allowed flow.
-  auto written = map == nullptr ? WriteResult::kGone
-                                : WriteVerdict(*map, KeyBytes(flow.key, &buf),
-                                               verdict);
+  auto written =
+      map == nullptr
+          ? WriteResult::kGone
+          : WriteVerdict(*map, KeyBytes(flow.key, &buf), flow.re.Base(),
+                         verdict);
   if (written != WriteResult::kWritten) {
     Bump(written == WriteResult::kGone ? c.verdict_gone : c.verdict_failed);
     Free(id);
@@ -843,7 +845,8 @@ void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
   verdict.state = State::kDeny;
   verdict.rule = rule;
   if (map != nullptr) {
-    auto written = WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);
+    auto written = WriteVerdict(*map, KeyBytes(flow.key, &buf),
+                                flow.re.Base(), verdict);
     if (written == WriteResult::kGone) {
       Bump(c.verdict_gone);
     } else if (written == WriteResult::kFailed) {
@@ -923,7 +926,8 @@ void Worker::LostHead(Flow& flow, uint64_t now_ns) {
     verdict.tag = LabelOf(*zone, kRuleBypass).value_or(Label{}).tag;
     auto written = map == nullptr
                        ? WriteResult::kGone
-                       : WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);
+                       : WriteVerdict(*map, KeyBytes(flow.key, &buf),
+                                      flow.re.Base(), verdict);
     if (written != WriteResult::kWritten) {
       Bump(written == WriteResult::kGone ? c.verdict_gone : c.verdict_failed);
       Free(id);

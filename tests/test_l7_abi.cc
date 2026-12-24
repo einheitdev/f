@@ -313,7 +313,7 @@ TEST(L7AbiTest, WriteVerdictWritesTheEntry) {
   k.src_port = kClientPort;
   auto key = KeyBytes(k);
   map.Entries()[key] = Pending();
-  EXPECT_EQ(WriteVerdict(map, key,
+  EXPECT_EQ(WriteVerdict(map, key, kBase,
                          {.state = State::kAllow, .guard = kGuard, .rule = 0}),
             WriteResult::kWritten);
   EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kAllow));
@@ -323,7 +323,7 @@ TEST(L7AbiTest, WriteVerdictWritesTheEntry) {
 TEST(L7AbiTest, WriteVerdictNeverMakesAnEntry) {
   FakeCtMap map;
   auto key = KeyBytes(ConnKey{});
-  EXPECT_EQ(WriteVerdict(map, key,
+  EXPECT_EQ(WriteVerdict(map, key, kBase,
                          {.state = State::kAllow, .guard = kGuard, .rule = 0}),
             WriteResult::kGone);
   EXPECT_TRUE(map.Entries().empty());
@@ -331,7 +331,8 @@ TEST(L7AbiTest, WriteVerdictNeverMakesAnEntry) {
   map.Entries()[key] = Pending();
   map.ReapAfterLookup();
   EXPECT_EQ(
-      WriteVerdict(map, key, {.state = State::kDeny, .guard = 0, .rule = 0}),
+      WriteVerdict(map, key, kBase,
+                   {.state = State::kDeny, .guard = 0, .rule = 0}),
       WriteResult::kGone);
   EXPECT_TRUE(map.Entries().empty());
 }
@@ -342,8 +343,84 @@ TEST(L7AbiTest, WriteVerdictReportsAFailedWrite) {
   map.Entries()[key] = Pending();
   map.FailWith(EPERM);
   EXPECT_EQ(
-      WriteVerdict(map, key, {.state = State::kDeny, .guard = 0, .rule = 0}),
+      WriteVerdict(map, key, kBase,
+                   {.state = State::kDeny, .guard = 0, .rule = 0}),
       WriteResult::kFailed);
+}
+
+TEST(L7AbiTest, WriteVerdictLeavesANewerConnectionAlone) {
+  // f-l7 decides the connection it held; the client has since opened
+  // another from the same port, and the datapath made the entry
+  // PENDING again with that one's base. Through 0.18.1 the older
+  // connection's ALLOW was written over it, and the new connection
+  // was never read.
+  FakeCtMap map;
+  auto key = KeyBytes(ConnKey{});
+  ConnValue newer = Pending();
+  newer.l7_base = kBase + kGuard;
+  newer.l7_copies = 0;
+  map.Entries()[key] = newer;
+  EXPECT_EQ(WriteVerdict(map, key, kBase,
+                         {.state = State::kAllow, .guard = kGuard, .rule = 0}),
+            WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_state,
+            static_cast<uint8_t>(State::kPending));
+  EXPECT_EQ(map.Entries()[key].l7_base, kBase + kGuard);
+  EXPECT_EQ(map.Entries()[key].l7_rule, kRuleNone);
+}
+
+TEST(L7AbiTest, WriteVerdictLeavesARefusedOrUnheldEntryAlone) {
+  FakeCtMap map;
+  auto key = KeyBytes(ConnKey{});
+  // The datapath denied it: an orphan behind a masquerade, whose
+  // anchor has no base of the held connection's. An ALLOW must not
+  // open it, whatever its base reads.
+  for (uint32_t base : {0U, kBase}) {
+    ConnValue denied = Pending();
+    denied.l7_base = base;
+    denied.l7_state = static_cast<uint8_t>(State::kDeny);
+    map.Entries()[key] = denied;
+    EXPECT_EQ(
+        WriteVerdict(map, key, kBase,
+                     {.state = State::kAllow, .guard = kGuard, .rule = 0}),
+        WriteResult::kGone);
+    EXPECT_EQ(map.Entries()[key].l7_state,
+              static_cast<uint8_t>(State::kDeny));
+  }
+  // No L7 state: an entry the park never held.
+  ConnValue none = Pending();
+  none.l7_state = static_cast<uint8_t>(State::kNone);
+  map.Entries()[key] = none;
+  EXPECT_EQ(
+      WriteVerdict(map, key, kBase,
+                   {.state = State::kDeny, .guard = 0, .rule = 0}),
+      WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kNone));
+}
+
+TEST(L7AbiTest, WriteVerdictDecidesAnAllowedConnectionAgain) {
+  // An f-l7 that started after the verdict, with the guard still on,
+  // decides the same connection again from its retransmissions.
+  FakeCtMap map;
+  auto key = KeyBytes(ConnKey{});
+  map.Entries()[key] = ApplyVerdict(
+      Pending(), {.state = State::kAllow, .guard = kGuard, .rule = 0});
+  EXPECT_EQ(WriteVerdict(map, key, kBase,
+                         {.state = State::kDeny, .guard = 0, .rule = 1}),
+            WriteResult::kWritten);
+  EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kDeny));
+}
+
+TEST(L7AbiTest, DecidableIsTheSameConnectionStillOpenToAVerdict) {
+  ConnValue v = Pending();
+  EXPECT_TRUE(Decidable(v, kBase));
+  EXPECT_FALSE(Decidable(v, kBase + 1));
+  v.l7_state = static_cast<uint8_t>(State::kAllow);
+  EXPECT_TRUE(Decidable(v, kBase));
+  for (auto s : {State::kNone, State::kDeny, State::kTerminate}) {
+    v.l7_state = static_cast<uint8_t>(s);
+    EXPECT_FALSE(Decidable(v, kBase));
+  }
 }
 
 TEST(L7AbiTest, WriteReleasedRecordsThePrefixOfAPendingFlow) {

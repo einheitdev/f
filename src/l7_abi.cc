@@ -155,12 +155,19 @@ auto TagOf(const ConnValue& v) -> uint16_t {
                                                              : 0;
 }
 
-auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
+auto Decidable(const ConnValue& v, uint32_t base) -> bool {
+  return v.l7_base == base &&
+         (v.l7_state == static_cast<uint8_t>(State::kPending) ||
+          v.l7_state == static_cast<uint8_t>(State::kAllow));
+}
+
+auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
                   const Verdict& verdict) -> WriteResult {
   ConnValue old{};
-  if (!map.Lookup(key, &old)) {
+  if (!map.Lookup(key, &old) || !Decidable(old, base)) {
     return WriteResult::kGone;
   }
+  // Nothing between the read and the write but this: see the header.
   int err = map.UpdateExisting(key, ApplyVerdict(old, verdict));
   if (err == 0) {
     return WriteResult::kWritten;
