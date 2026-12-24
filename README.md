@@ -2,7 +2,7 @@
 
 **One engine, two doors.** f is one eBPF/XDP datapath and one policy language, FWL, behind two products: a **firewall and router** you run from a browser, on a small board, a Debian server or any Linux host, and a **Kubernetes CNI** that replaces your cluster's CNI and kube-proxy. MIT licensed.
 
-[einheit.dev](https://einheit.dev) · [The firewall](https://einheit.dev/firewall/) · [The Kubernetes CNI](https://einheit.dev/kubernetes/) · [Documentation](docs/README.md) · [Release 0.18.1](https://github.com/einheitdev/f/releases/latest)
+[einheit.dev](https://einheit.dev) · [The firewall](https://einheit.dev/firewall/) · [The Kubernetes CNI](https://einheit.dev/kubernetes/) · [Documentation](docs/README.md) · [Release 0.18.2](https://github.com/einheitdev/f/releases/latest)
 
 ## The firewall and router
 
@@ -32,16 +32,16 @@ EOF
 $ sudo apt update && sudo apt install f-firewall
 ```
 
-Or the release's packages: `sudo apt install ./f-*_0.18.1-1_amd64.deb` ([which packages](docs/install.md#which-packages)). Then [host firewall in ten minutes](docs/host-firewall.md) for a server, or [the first hour](docs/first-hour.md) for a box that routes. The console is on the box's LAN address over HTTPS, and its first account is made with a one-time code the box shows on its own screen ([reaching the console](docs/install.md#5-reaching-the-console)).
+Or the release's packages: `sudo apt install ./f-*_0.18.2-1_amd64.deb` ([which packages](docs/install.md#which-packages)). Then [host firewall in ten minutes](docs/host-firewall.md) for a server, or [the first hour](docs/first-hour.md) for a box that routes. The console is on the box's LAN address over HTTPS, and its first account is made with a one-time code the box shows on its own screen ([reaching the console](docs/install.md#5-reaching-the-console)).
 
 ## The Kubernetes CNI
 
 ```
 $ curl -fsSLO \
-    https://raw.githubusercontent.com/einheitdev/f/v0.18.1/deploy/kind/kind.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.18.2/deploy/kind/kind.yaml
 $ kind create cluster --config kind.yaml        # no CNI, no kube-proxy
 $ pipx install \
-    "git+https://github.com/einheitdev/f@v0.18.1#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.18.2#subdirectory=kubectl-f"
 $ kubectl f install --platform kind
 $ kubectl f connectivity test
 ...
@@ -61,7 +61,7 @@ What it does not do that Cilium does: L7 (HTTP-aware) policy, an Ingress control
 The [quickstart](docs/quickstart-kind.md) walks through the lines above with the output you should see, then a NetworkPolicy, an FQDNPolicy and a FirewallPolicy. On your own cluster, `kubectl f install --platform gke` or `eks` ([GKE](docs/gke.md), [EKS](docs/eks.md)), or with Helm, on a cluster that keeps kube-proxy:
 
 ```
-$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.18.1 \
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.18.2 \
     --namespace kube-system
 ```
 
@@ -71,7 +71,7 @@ Without kube-proxy, and every other option: the [Kubernetes guide](docs/kubernet
 
 The [docs index](docs/README.md) has every page. The firewall: [host firewall in ten minutes](docs/host-firewall.md) · [first hour (appliance)](docs/first-hour.md) · [installing](docs/install.md) · [the console](docs/dashboard.md) · [concepts](docs/concepts.md) · [recovery](docs/recovery.md). Kubernetes: [quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [observability](docs/observability.md). Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [performance](docs/performance.md) · [conformance](docs/conformance.md) · [containers](docs/container.md) · [building and testing](docs/building.md) · [changelog](CHANGELOG.md).
 
-The latest release is [0.18.1](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as above.
+The latest release is [0.18.2](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as above.
 
 ## Contributing
 
