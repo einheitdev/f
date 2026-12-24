@@ -45,6 +45,36 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-24, the 0.18.1 release check with [releasing.md](releasing.md) and `tests/e2e/release_check.py` (`--helm`, `--proxy-image`, `-j 1`; `fs.inotify.max_user_instances` left at the default 128; the file system that holds Docker's images never had less than 31 GB free): branch `rel0181` at `d60a8b90`, which is v0.18.0 with the reused tuple leak's fix (`d0b0ce97`), its churn tests (`52f24cf8`) and the version set to 0.18.1, with images `f:0181rc` and `f-compiler:0181rc` from `ci/build.py image` of that commit. HAProxy for the `proxy to` jobs is Debian's 3.0.11 in an image of its own. The quickstart, the two upgrades and the five jobs for filtering by name ran first, the other 28 after them. All 36 jobs passed on their first run.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --routing tunnel` | 46/0 | 47/0 | 22/0 |
+| `--ipv6-only` | 46/0 | 47/0 | – |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --set nodeport-mode=dsr` | 46/0 | 47/0 | 22/0 |
+
+Skipped as below (SCTP, `[Disruptive]`, three schedulable nodes). Every spec passed on the first run. On the natively routed and the WireGuard clusters every agent ran with `F_VERIFY_INCREMENTAL=1`: 4,536 (2,349 and 2,187) incremental passes compared with a full translation, none differed. On the `nodeport-mode=dsr` cluster `kind_dsr.py` passed 5/5 after the suites.
+
+The kind scripts on the same images, with 0.18.0's counts: `kind_cni` 9/9, `kind_dualstack` 16/16, `kind_encap` 9/9, `kind_flows` 7/7, `kind_fqdn` 10/10, `kind_loadbalancer` 10/10, `kind_masq` 9/9 and with `--dual-stack` 17/17, `kind_observe` 7/7, `kind_services` 10/10, `kind_socklb` 7/7 natively and 7/7 with `--routing tunnel`, `kind_firewall` 7/7, and `kind_ops`: `kubectl f install` single-stack (8 passed, 2 skipped), dual-stack (10, 1) and with WireGuard (9, 1), and `helm install` of `deploy/helm/f` single-stack (8, 2) and dual-stack (10, 1) with the documented line for a cluster without kube-proxy, and beside kube-proxy (8, 2).
+
+**Filtering by name.** `kind_l7.py` 19/19 natively, 19/19 with `--routing tunnel` and 19/19 with WireGuard. `kind_l7_proxy.py` 14/14 natively and 14/14 through the tunnel with WireGuard. `kind_gateway.py` 8/8 natively and 8/8 through the tunnel.
+
+**f's own LoadBalancer addresses** (`kind_lbpool.py`): 10/10. Failover measured from the outside: 0.63 s after the announcer's f pod was deleted (bound 4.0 s), 2.94 s after the announcing node was killed (bound 6.5 s).
+
+**Ingress controllers** (`kind_ingress.py`): 17/17, ingress-nginx 1.15.1 and Envoy Gateway 1.10.0 as in 0.18.0's check. Under 200 requests a second from outside, the controller's rolling restart failed 18 of 15,000 requests (0.12%, bound 1%) and f's own rolling restart none of 20,000 (bound 0.1%).
+
+**Upgrade from 0.18.0** (`kind_upgrade.py --from 0.18.0`): 0.18.0's manifest and the released images, then this tree's manifest with the images above, under six streams (ClusterIP, the backend pod's address and a NodePort from a container on kind's network, both families). Natively routed: roll 29.5 s, longest gap in every stream 0.1 s, no stream dropped, all 1,794 new connections from the roll on answered, the `role=other` pod refused in all 456 probes, the half-closed connection sent again on the new release, and a Service made afterwards answered in both families. With WireGuard: roll 28.6 s, longest gap 0.11 s, no drop, 1,782 new connections answered, 480 probes refused, every node handed off and 30 s of the worker's wire carried 6,847 WireGuard datagrams of 6,966 and no stream in the clear.
+
+**The quickstart.** [quickstart-kind.md](quickstart-kind.md) as written (`kind_quickstart.py`), with this tree's kubectl-f and the images above tagged `ghcr.io/einheitdev/f:0.18.1` and `f-compiler:0.18.1`, run first: it passed on its first run, with only the version changed on the page.
+
+**The package upgrade, on KVM guests** of the official Debian 13 cloud image (`deploy/image/console_vm.py`), with `.deb`s built from `d60a8b90` (`ci/build.py package`). The box was a gateway provisioned by 0.18.0's firstboot from 0.18.0's released packages, with filtering by name on and `drop if pkt.dst_port == 25440 and tls.sni == "bad.example"` below the LAN block's `masquerade`. A second guest on its LAN opened two connections from each of 100 source ports to a server reached through the box's uplink, the first naming an allowed name and the second the refused one. On 0.18.0 the server read all 100 refused hellos, and the datapath counted each second SYN as `syn_live`. After `apt install` of the 0.18.1 packages `fwd` kept running and all 100 got through; after `systemctl restart fd` the new `fwd` loaded the bundle 0.18.0 had compiled (the same `current`) and all 100 got through, `syn_reheld` 0. After `einheit-f reload firewall` none of 100 got through, nor of 100 more from the first round's ports; the datapath counted all 200 as `syn_reheld` and none as `syn_live`, and every allowed connection was answered. The updater's path was not walked.
+
+**The churn bench** (`tests/system/test_l7_gateway.py` and `test_l7_endpoints.py`, `--only churn`, 120 s each, four client processes on 200 ports): on Linux 6.12 the gateway answered 0 of 2,454,370 refused connections and the pod's veth 0 of 4,699,952; on Linux 6.6, 0 of 1,898,583 and 0 of 2,875,511. Every allowed connection was answered and no allowed entry was left reading open.
+
+GKE and EKS were not run again: their last runs are [0.15.0's](#0150-as-released).
+
 Run 2026-12-22, the 0.18.0 release check again on the release's last commit, with [releasing.md](releasing.md) and `tests/e2e/release_check.py` (`--helm`, `--proxy-image`, `-j 1`, every job alone; `fs.inotify.max_user_instances` left at the default 128; `/var` had 30 GB free): branch `rel0180` at `4844533c`, on master `dfdeeef1` with the version set to 0.18.0, images `f:0180rc` and `f-compiler:0180rc` from `ci/build.py image` of that commit. Since the check of 2026-12-21 (on `dc9733ff`, every job passing on its first run) master gained `pkt.to_box`, firstboot's management rules written with it, `fwl upgrade-policy`, which rewrites 0.17.0's two rules on an upgrade, and the compiler's warning of an `allow` above a `masquerade` that names no destination; `4844533c` is one more fix the walks below found. HAProxy for the `proxy to` jobs is Debian's 3.0.11 in an image of its own. Since 0.17.0 master gained filtering by name (f-l7, FQDNPolicy `tls`, FirewallPolicy rules by name, `proxy to`, Gateway API `TLSRoute` passthrough), Services that keep a backend that left for its open connections, and the masquerade's new port handling. Every job passed on its first run, the quickstart included, run alone first, but `upgrade`: on its first run 0.17.0's cluster never became ready (`deployment "coredns" exceeded its progress deadline`, before any of its checks ran) while the package walks below ran on the same machine; run again alone it passed. The 36 jobs took 2 h 40 min, `upgrade`'s first run included.
 
 | cluster | NetworkPolicy | Services | DualStack |
