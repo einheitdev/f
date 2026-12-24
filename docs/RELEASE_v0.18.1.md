@@ -46,6 +46,14 @@ Rolling back to 0.18.0 brings the fault back. It is the same upgrade the other w
 
 The slot is appended, so readers of the older layout keep working. 0.18.1's `fwd` reads a 0.18.0 bundle's shorter map and gives `syn_reheld` as 0.
 
+## Checks
+
+On this release's tree, which is 0.18.0 with the fix and its tests:
+
+- **The churn bench** (`tests/system/test_l7_gateway.py --only churn` and `tests/system/test_l7_endpoints.py --only churn`). For 120 s, four client processes open short connections from 200 client ports to one server, half naming a refused name and half an allowed one, and the server closes first. Behind a masquerading gateway on Linux 6.12, 0 of 2,454,370 refused connections were answered (2,453,456 counted as `syn_reheld`), and all 2,453,508 allowed ones were. At a pod's veth on 6.12, 0 of 4,699,952 refused connections were answered, and all 4,699,941 allowed ones were. On Linux 6.6 the gateway answered 0 of 1,898,583 refused connections (1,899,514 `syn_reheld`) and the veth 0 of 2,875,511, with every allowed connection answered. In none of the four runs was an allowed entry left reading open. Before the fix, the gateway's run answered 410,311 of 410,415 refused connections in 30 s.
+- **fwl's unit tests and its whole `.pkt` corpus as root**, so that every case also runs as BPF in the kernel: 9,609 passed. Among them are the new corpus cases (a reused tuple behind a masquerade, a new ISN on a live allowed entry) and the park's tests, which include a server FIN raced against the client's segments on two CPUs.
+- **CI's test step** (`ci/build.py test`): 3,592 C++ tests and every Python suite passed.
+
 ## Install
 
 - **Debian 13:** download the six `.deb`s and `SHA256SUMS`, check them and `sudo apt install ./f-*_0.18.1-1_amd64.deb` for all of f, or `./f-firewall-core_0.18.1-1_amd64.deb` alone for the firewall; then [host-firewall.md](host-firewall.md) or [install.md](install.md).
