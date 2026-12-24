@@ -13,7 +13,7 @@
 /// So fwd, once it is up and filtering on that bundle, asks the
 /// installed fwl its version (`fwl --version`), compares it with the
 /// one the bundle records (the manifest's `fwl_version`; a bundle from
-/// before 0.19 records none) and, where they differ, compiles the same
+/// before 0.18.2 records none) and, where they differ, compiles the same
 /// source again and hot-swaps it in (RecompileRunning, f/reload.h).
 ///
 /// What it never does:
@@ -30,7 +30,7 @@
 ///    is not fd.yaml's `watch.source`.
 ///  - run inside a policy confirm window, nor while an update waits to
 ///    be confirmed by an updater that would take the new bundle for a
-///    broken update (f-update before 0.19 checks that `current` is the
+///    broken update (f-update before 0.18.2 checks that `current` is the
 ///    bundle it was before). It waits, and looks again every few
 ///    seconds; an updater that sets `pending.recompile` in its state
 ///    accepts the recompile, and it goes ahead.

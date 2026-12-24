@@ -58,7 +58,7 @@ auto DecideRecompile(const RecompileFacts& facts) -> RecompileDecision {
                         "one installed", installed)};
   }
   const std::string by = facts.bundle_compiler.empty()
-                             ? std::string("an fwl before 0.19")
+                             ? std::string("an fwl before 0.18.2")
                              : "fwl " + facts.bundle_compiler;
   if (facts.confirm_armed) {
     return {RecompileAction::kDefer, "deferred",
@@ -144,7 +144,7 @@ auto RecompileTick(RecompileStatus* status, const RecompileDeps& deps)
         "{} (compiled by {}) was compiled again by fwl {} as {}, from the "
         "same policy text, and is live",
         status->from,
-        facts.bundle_compiler.empty() ? std::string("an fwl before 0.19")
+        facts.bundle_compiler.empty() ? std::string("an fwl before 0.18.2")
                                       : "fwl " + facts.bundle_compiler,
         status->installed, r->version);
     spdlog::warn("recompile: {}", status->message);
@@ -153,7 +153,7 @@ auto RecompileTick(RecompileStatus* status, const RecompileDeps& deps)
   status->state = r.error().source_changed ? "source_changed" : "failed";
   status->message = std::format(
       "{} still runs, compiled by {}: {}", status->from,
-      facts.bundle_compiler.empty() ? std::string("an fwl before 0.19")
+      facts.bundle_compiler.empty() ? std::string("an fwl before 0.18.2")
                                     : "fwl " + facts.bundle_compiler,
       r.error().message);
   if (r.error().source_changed) {

@@ -60,7 +60,7 @@ def test_a_healthy_node_has_no_problems():
   ({"datapath": {"recompile": {"from": "", "to": "0.19.0",
                                "result": "failed",
                                "detail": "compile_failed: clang"}}},
-   "compiled by fwl from before 0.19, not this node's 0.19.0, and "
+   "compiled by fwl from before 0.18.2, not this node's 0.19.0, and "
    "compiling it again failed"),
   ({"config": {"unknown_keys": ["flow-records"]}, "version": "0.11.0"},
    "f-cni-config sets flow-records, which this agent (0.11.0) does not "
