@@ -86,11 +86,20 @@ auto ReloadFromSource(Engine& e,
 /// so it is not a policy change: no confirm window, no change rules,
 /// and it becomes the last-known-good once armed, as at a cold boot.
 ///
+/// The new bundle names the one it was compiled again from,
+/// `running_version`, in its kRecompiledFromFile: what f-update's check
+/// after an install follows back to the bundle that ran before it.
+///
 /// A compile that fails, a text that differs (kSourceChanged) and a
 /// load that fails all leave the running bundle attached and `current`
 /// naming it; the new bundle's directory is removed unless it loaded.
-auto RecompileRunning(Engine& e, std::string_view running_sha256)
+auto RecompileRunning(Engine& e, std::string_view running_sha256,
+                      std::string_view running_version = {})
     -> std::expected<ReloadResult, Error<ReloadError>>;
+
+/// In a bundle RecompileRunning wrote: the version of the bundle it was
+/// compiled again from, one line.
+inline constexpr std::string_view kRecompiledFromFile = "recompiled-from";
 
 /// `version` went live: `fctl status` names it, and the last-known-good
 /// moves to it when the datapath is armed on it and it is accepted

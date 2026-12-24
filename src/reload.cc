@@ -748,7 +748,8 @@ namespace {
 /// `expect_sha256`, the new bundle is installed only when the policy
 /// text it records is that one; a recompile cleans up after itself.
 auto CompileAndInstall(Engine& e, Acceptance acceptance,
-                       std::optional<std::string> expect_sha256)
+                       std::optional<std::string> expect_sha256,
+                       std::string_view recompiled_from = {})
     -> std::expected<ReloadResult, Error<ReloadError>> {
   if (e.watcher.source_path.empty()
       || e.watcher.compiled_dir.empty()) {
@@ -828,6 +829,22 @@ auto CompileAndInstall(Engine& e, Acceptance acceptance,
                                   : std::string("unknown"),
                       expect_sha256->substr(0, 12)));
     }
+    // Which bundle this one is, compiled again: written before it can
+    // go live, so a bundle in force never lacks it. f-update's check
+    // follows it back to the bundle that ran before an update, across
+    // fwd's restarts (kRecompiledFromFile).
+    if (!recompiled_from.empty()) {
+      std::ofstream out(bundle_dir / kRecompiledFromFile,
+                        std::ios::out | std::ios::trunc);
+      out << recompiled_from << "\n";
+      if (!out.flush()) {
+        discard();
+        return MakeError(ReloadError::kIoError,
+                         std::format("cannot write {}",
+                                     (bundle_dir / kRecompiledFromFile)
+                                         .string()));
+      }
+    }
   }
 
   const auto t1 = Clock::now();
@@ -848,7 +865,8 @@ auto ReloadFromSource(Engine& e, Acceptance acceptance)
   return CompileAndInstall(e, acceptance, std::nullopt);
 }
 
-auto RecompileRunning(Engine& e, std::string_view running_sha256)
+auto RecompileRunning(Engine& e, std::string_view running_sha256,
+                      std::string_view running_version)
     -> std::expected<ReloadResult, Error<ReloadError>> {
   if (running_sha256.empty()) {
     return MakeError(ReloadError::kSourceChanged,
@@ -856,7 +874,7 @@ auto RecompileRunning(Engine& e, std::string_view running_sha256)
                      "recompile could not show it compiled the same one");
   }
   return CompileAndInstall(e, Acceptance::kAccepted,
-                           std::string(running_sha256));
+                           std::string(running_sha256), running_version);
 }
 
 }  // namespace f

@@ -635,24 +635,27 @@ def test_bundle_expectation_is_what_current_named_before():
 def test_a_bundle_fd_compiled_again_from_the_one_before_is_that_one():
   # The new fwd's start compiled the policy again with the new fwl
   # (f/recompile.h): `current` and the running bundle name the new
-  # directory, and fwd says which one it was compiled from.
+  # directory, whose `recompiled-from` names the one that ran.
   before = {"current": "20261209T104344Z", "bundle": "20261209T104344Z"}
-  again = {"state": "recompiled", "from": "20261209T104344Z",
-           "to": "20261224T150000Z"}
-  fd = {"bundle": {"running": "20261224T150000Z"}, "recompile": again}
-  assert fu.bundle_problems(before, fd, "20261224T150000Z") == []
-  # Compiled from another bundle than the one that ran: not accepted.
-  other = {**fd, "recompile": {**again, "from": "20261201T000000Z"}}
-  assert fu.bundle_problems(before, other, "20261224T150000Z")
-  # A recompile that failed leaves the bundle that ran, as before.
-  failed = {"bundle": {"running": "20261209T104344Z"},
-            "recompile": {"state": "failed", "from": "20261209T104344Z"}}
-  assert fu.bundle_problems(before, failed, "20261209T104344Z") == []
-  # `current` moved on again after the recompile: not the policy.
-  assert fu.bundle_problems(before, fd, "20261224T160000Z")
-  # Without fwd's word for it, a new name is a new policy.
-  plain = {"bundle": {"running": "20261224T150000Z"}}
-  assert fu.bundle_problems(before, plain, "20261224T150000Z")
+  origins = {"20261224T150000Z": "20261209T104344Z",
+             # Compiled again twice (the rollback restarts fwd twice).
+             "20261224T160000Z": "20261224T150000Z",
+             "20261224T170000Z": "20261201T000000Z"}
+
+  def fd(running):
+    return {"bundle": {"running": running}}
+  origin = lambda v: origins.get(v, "")  # noqa: E731
+  for again in ("20261224T150000Z", "20261224T160000Z"):
+    assert fu.bundle_problems(before, fd(again), again, origin) == []
+  # Compiled again from another bundle than the one that ran: not it.
+  assert fu.bundle_problems(before, fd("20261224T170000Z"),
+                            "20261224T170000Z", origin)
+  # Without the record, a new name is a new policy.
+  assert fu.bundle_problems(before, fd("20261224T150000Z"),
+                            "20261224T150000Z")
+  # A loop in the records ends.
+  loop = {"a": "b", "b": "a"}
+  assert fu.bundle_problems(before, fd("a"), "a", lambda v: loop.get(v, ""))
 
 def test_apply_tells_fd_its_check_accepts_a_recompile(box):
   _, up, root = box
