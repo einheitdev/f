@@ -1,0 +1,29 @@
+name: "a masquerading gateway: a flow tracked before the park passes as untracked"
+# The edge of the orphan rule: an anchor that was there before this
+# segment (a flow the masquerade tracked before a policy put a rule by
+# name on its port) counts a second packet when the segment reaches the
+# park, and goes on as it always has, unread but not cut at a reload.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+    mappings:
+      - { proto: tcp, src_ip: "203.0.113.9", dst_ip: "198.51.100.9", src_port: 443, dst_port: 40092, new_ip: "10.0.0.2", new_port: 40092, nat_type: dnat }
+  conntrack:
+    - { src_ip: "198.51.100.9", dst_ip: "203.0.113.9", src_port: 40092, dst_port: 443, proto: tcp }
+ingress_zone: lan
+sequence:
+  - name: "a segment of the flow: its anchor was there, untracked"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40092, dst_port=443, ack=true, seq=3001, payload_hex="78")
+    expected:
+      bpf_action: redirect
+      l7: { stats: { untracked: 1 }, state: none }

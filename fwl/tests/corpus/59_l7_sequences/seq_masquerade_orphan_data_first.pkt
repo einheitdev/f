@@ -1,0 +1,39 @@
+name: "a masquerading gateway: data of a flow whose entry is gone is dropped, and so is its retransmission"
+# As a segment with no entry is where no rewrite comes first
+# (58_l7/drop_data_of_a_flow_never_seen_is_an_orphan.pkt): here the
+# masquerade before the park makes the flow's anchor on the data
+# segment itself, so the park meets an entry with no L7 state that this
+# segment made. Its hello is dropped as an orphan, and its
+# retransmission, which the anchor counts as a second packet, is
+# dropped too. Through 0.18.1 both passed unread (`untracked`).
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+ingress_zone: lan
+sequence:
+  - name: "a hello with no entry behind it: an orphan"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40091, sni="www.tiktok.com", seq=2001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { orphan: 1 }, state: deny, rule: none }
+  - name: "its retransmission: still refused"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40091, sni="www.tiktok.com", seq=2001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "the server's answer to it, to the gateway's address: dropped"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.9", dst_ip="198.51.100.9", src_port=443, dst_port=40091, ack=true, seq=9000, ack_seq=2300)
+    expected:
+      bpf_action: drop
+      l7: { stats: { reply_deny_drop: 1 }, state: deny }
