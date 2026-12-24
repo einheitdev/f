@@ -45,10 +45,12 @@ class _XdpMd(ctypes.Structure):
   ]
 
 
-def _test_run_xdp(prog_fd: int, packet: bytes) -> tuple[int, bytes, int]:
+def _test_run_xdp(prog_fd: int, packet: bytes,
+                  repeat: int = 1) -> tuple[int, bytes, int]:
   """BPF_PROG_TEST_RUN of an XDP program: its return value, what it
   left from its metadata on, and how many bytes of that are metadata
-  (`ctx_out.data`: the run's output starts at `data_meta`)."""
+  (`ctx_out.data`: the run's output starts at `data_meta`). `repeat`
+  runs it so many times over in the one call, on this thread's CPU."""
   libc = ctypes.CDLL("libc.so.6", use_errno=True)
   libc.syscall.restype = ctypes.c_long
   data_in = (ctypes.c_ubyte * len(packet)).from_buffer_copy(packet)
@@ -58,7 +60,7 @@ def _test_run_xdp(prog_fd: int, packet: bytes) -> tuple[int, bytes, int]:
   attr = bpf_runner._BpfAttrTestRun(
     prog_fd=prog_fd, retval=0, data_size_in=len(packet),
     data_size_out=len(data_out), data_in=ctypes.addressof(data_in),
-    data_out=ctypes.addressof(data_out), repeat=1, duration=0,
+    data_out=ctypes.addressof(data_out), repeat=repeat, duration=0,
     ctx_size_in=ctypes.sizeof(md_in), ctx_size_out=ctypes.sizeof(md_out),
     ctx_in=ctypes.addressof(md_in), ctx_out=ctypes.addressof(md_out),
     flags=0, cpu=0, batch_size=0)
@@ -357,6 +359,13 @@ class L7Bench:
       if m:
         return self._lib.bpf_map__fd(m)
     raise KeyError(f"no map {name!r} in the objects")
+
+  def run_many(self, packet: bytes, repeat: int, obj: int = 0) -> int:
+    """`packet` through object `obj` `repeat` times in one test run, on
+    the calling thread's CPU, its maps shared with every other run (a
+    second thread on another CPU races it). The last run's return
+    value; nothing else is read."""
+    return _test_run_xdp(self._progs[obj][0], packet, repeat)[0]
 
   def run(self, packet: bytes, obj: int = 0) -> tuple[XdpAction, bytes]:
     """Object `obj`'s verdict on `packet`, and the packet as it left;

@@ -1,0 +1,63 @@
+name: "a masquerading gateway: a new connection on an allowed flow's tuple is held and read again"
+# The park keys the flow by the tuple `masquerade` left, which is the
+# NAT's own anchor in conntrack: an allowed connection closes from both
+# ends, and the client opens its next one from the same port at once.
+# The masquerade's SYN on the closed anchor starts the anchor again
+# (`fwl_ct_anchor_seen`, so its mapping is not freed under the new
+# connection), which leaves the entry reading open and allowed when the
+# park meets the SYN. Its sequence number is not the allowed
+# connection's: it is a new connection, held and decided by its own
+# name (`syn_reheld`), here a refused one. Through 0.18.0 it was given
+# the earlier connection's verdict (`syn_live`) and its hello reached
+# the server.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+ingress_zone: lan
+sequence:
+  - name: "the first connection's SYN, translated and held"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names an allowed site: f-l7 allows it by the redirect"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 2 }
+  - name: "the client's FIN, past the hello"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, dst_port=443, fin=true, ack=true, seq=3000, ack_seq=6000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { decided: 1 }, state: allow, rule: 2 }
+  - name: "the server's FIN, to the gateway's address, acknowledging everything"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.9", dst_ip="198.51.100.9", src_port=443, dst_port=40081, fin=true, ack=true, seq=6000, ack_seq=3001)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { guard_clear: 1 }, state: allow, rule: 2 }
+  - name: "the next connection's SYN from the same port: a new ISN, held again"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, dst_port=443, syn=true, seq=90000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn_reheld: 1 }, state: pending }
+  - name: "its hello names the refused site: denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, sni="www.tiktok.com", seq=90001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "and its next segment is dropped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40081, dst_port=443, ack=true, seq=90300)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }

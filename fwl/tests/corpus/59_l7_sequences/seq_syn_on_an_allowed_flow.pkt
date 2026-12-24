@@ -1,0 +1,67 @@
+name: "a SYN on an allowed flow's tuple: its own SYN again passes, any other is a new connection, held"
+# A verdict by name is one connection's. The allowed connection's own
+# SYN again (a retransmission: the sequence number its entry was held
+# from, neither end closed) is passed and the flow stays allowed. A SYN
+# with another sequence number is a new connection on the tuple, even
+# where the entry was never marked closed (a close mark lost, here no
+# FIN seen at all): it is held from its SYN and decided by its own
+# hello, here a refused name. Through 0.18.0 it was given the earlier
+# connection's verdict (`syn_live`).
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "the SYN: pending"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names an allowed site: f-l7 allows it by the redirect"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "its SYN again, retransmitted: the same connection, still allowed"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn_live: 1 }, state: allow, rule: 1 }
+  - name: "a SYN with another ISN on the entry no FIN closed: a new connection, held"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, dst_port=443, syn=true, seq=50000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn_reheld: 1 }, state: pending }
+  - name: "its hello names the refused site: denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, sni="www.tiktok.com", seq=50001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "a SYN with the allowed connection's ISN, on the denied entry: held again too"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40082, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "another allowed connection: the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40083, dst_port=443, syn=true, seq=7000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: allowed"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40083, sni="www.example.com", seq=7001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the client's FIN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40083, dst_port=443, fin=true, ack=true, seq=9000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
+  - name: "a SYN with its ISN after that FIN is no retransmission: held"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40083, dst_port=443, syn=true, seq=7000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn_reheld: 1 }, state: pending }

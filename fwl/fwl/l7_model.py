@@ -117,6 +117,17 @@ def closed(state: int) -> bool:
   return (state & 0x30) == 0x30 or bool(state & 0x04)
 
 
+def syn_again(entry: CtValue, seg: Segment) -> bool:
+  """`fwl_l7_syn_again`: a SYN that is the allowed flow's own SYN
+  retransmitted, its sequence number the one the entry was held from
+  and neither end's FIN nor a RST marked. Any other SYN on an allowed
+  entry starts a connection of its own, whatever the close marks say,
+  and is held as any: a verdict is one connection's."""
+  return (entry.l7_state == l7_abi.L7_ALLOW
+          and entry.l7_base == (seg.seq + 1) & 0xFFFFFFFF
+          and not entry.state & 0x34)
+
+
 def quic_guarded(payload: bytes) -> bool:
   """`fwl_l7_quic_guarded`: whether a datagram of an allowed flow goes
   to f-l7 all the same. A QUIC long header (the first byte's top bit)
@@ -193,22 +204,20 @@ def park_udp(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
 def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
               fail_open: bool, zone_id: int = 0,
               tail: int = 0) -> tuple[Outcome, CtValue | None] | None:
-  """`fwl_l7_terminate`: a TCP segment to a port the block terminates
-  for `proxy to` (LAYER7_REDESIGN.md § 12). None where the park goes on
-  as for any held segment: a SYN on a live allowed flow's tuple, a SYN
-  while f-l7 is gone in a zone that bypasses, a segment of a flow
+  """`fwl_l7_terminate`: a TCP segment to a port the block terminates for
+  `proxy to` (LAYER7_REDESIGN.md § 12). None where the park goes on as
+  for any held segment: an allowed flow's own SYN again (`syn_again`), a
+  SYN while f-l7 is gone in a zone that bypasses, a segment of a flow
   decided otherwise. Every other segment goes up to the box's stack
   (`up` TERMINATE, the program's XDP_PASS), a SYN making or resetting
-  the entry TERMINATE, but a SYN while f-l7 is gone in a zone that
-  fails closed, which is dropped. A TERMINATE entry's `l7_base` is the
-  zone's id, which f-l7 reads to know whose rules decide, and its
-  `l7_copies` the datapath tail's pick for the SYN (`tail`, 0 without
-  a tail), which f-l7 decides by where the rules before the tail do
-  not."""
+  the entry TERMINATE, but a SYN while f-l7 is gone in a zone that fails
+  closed, which is dropped. A TERMINATE entry's `l7_base` is the zone's
+  id, which f-l7 reads to know whose rules decide, and its `l7_copies`
+  the datapath tail's pick for the SYN (`tail`, 0 without a tail), which
+  f-l7 decides by where the rules before the tail do not."""
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
-    if (entry is not None and entry.l7_state == l7_abi.L7_ALLOW
-        and not closed(entry.state)):
+    if entry is not None and syn_again(entry, seg):
       return None
     if stale(now, heartbeat):
       if fail_open:
@@ -291,12 +300,16 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     base = (seg.seq + 1) & 0xFFFFFFFF
     if entry is not None:
       e = r(entry, last_seen_ns=now)
-      if e.l7_state == l7_abi.L7_ALLOW and not closed(e.state):
+      if syn_again(e, seg):
         return Outcome(False, stat="syn_live", up=up), e
+      # A new connection; on an allowed entry not marked closed it is
+      # counted apart.
+      reheld = e.l7_state == l7_abi.L7_ALLOW and not closed(e.state)
       state = e.state
       if e.l7_state != l7_abi.L7_PENDING or closed(e.state):
         state = 0x81
-      return Outcome(False, stat="syn", up=up), r(
+      return Outcome(False, stat="syn_reheld" if reheld else "syn",
+                     up=up), r(
         e, state=state, l7_base=base, l7_guard=0, l7_released=0,
         l7_copies=0, l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_PENDING)
     return Outcome(False, stat="syn", up=up), CtValue(

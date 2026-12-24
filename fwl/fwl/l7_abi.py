@@ -155,7 +155,8 @@ CFG_SLOTS = 4
 STATS = (
   # A SYN made or reset an entry PENDING.
   "syn",
-  # A SYN on a live allowed flow's tuple: not a new connection.
+  # The SYN of an allowed flow again (a retransmission: its ISN, and
+  # neither end has closed or reset): not a new connection, passed.
   "syn_live",
   # A Fast Open SYN carrying data, dropped: the companion could not be
   # told (no XDP metadata), or the forward cannot be handed to it (a
@@ -261,6 +262,12 @@ STATS = (
   # it: a reload moved or took out the rule f-l7 decided it by),
   # dropped until f-l7 writes the entry again.
   "rule_moved",
+  # A SYN with another sequence number on an allowed flow's tuple whose
+  # entry did not read closed: a new connection on the tuple (a close
+  # mark lost, or reset by a NAT anchor on the same key), held and read
+  # as any new connection, never given the old one's verdict. Counted
+  # here instead of `syn`.
+  "syn_reheld",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 

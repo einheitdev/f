@@ -535,11 +535,19 @@ class TestTheModel:
 
   def test_what_it_leaves_to_the_park(self):
     live = l7_abi.CtValue(last_seen_ns=1, packets=1, state=0x01,
-                          l7_state=l7_abi.L7_ALLOW)
-    assert l7_model.terminate(live, _seg(self.SYN), self.NOW, self.FRESH,
-                              False) is None
+                          l7_state=l7_abi.L7_ALLOW, l7_base=1001)
+    # The allowed connection's own SYN again, and its segments.
+    assert l7_model.terminate(live, _seg(self.SYN, seq=1000), self.NOW,
+                              self.FRESH, False) is None
     assert l7_model.terminate(live, _seg(self.ACK), self.NOW, self.FRESH,
                               False) is None
+
+  def test_another_connections_syn_on_an_allowed_tuple_is_terminated(self):
+    live = l7_abi.CtValue(last_seen_ns=1, packets=1, state=0x01,
+                          l7_state=l7_abi.L7_ALLOW, l7_base=1001)
+    out, e = l7_model.terminate(live, _seg(self.SYN, seq=5000), self.NOW,
+                                self.FRESH, False)
+    assert out.stat == "terminate" and e.l7_state == l7_abi.L7_TERMINATE
 
   def test_the_far_side_goes_up(self):
     e = l7_abi.CtValue(last_seen_ns=1, packets=1, state=0x81,

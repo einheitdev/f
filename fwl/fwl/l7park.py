@@ -410,19 +410,29 @@ static __always_inline struct fwl_conn_value *fwl_l7_ct(
   return bpf_map_lookup_elem(&conntrack6, &k6);
 }
 
-// The `state` marks of a segment from the side that opened the flow,
-// as `fwl_ct_anchor_marks` makes them on a NAT anchor: `opening` ends
-// with its first segment without SYN, its FIN and a RST are marked.
-static __always_inline __u8 fwl_l7_marks(__u8 state, __u8 tcp_fl) {
-  if (!(tcp_fl & 0x02)) state &= ~0x80;
-  if (tcp_fl & 0x01) state |= 0x10;
-  if (tcp_fl & 0x04) state |= 0x04;
-  return state;
-}
+// The `state` marks of a segment from the side that opened the flow
+// are `fwl_ct_mark_opener`'s, as on a NAT anchor: `opening` ends with
+// its first segment without SYN, its FIN and a RST are marked, each
+// atomically, since the other side's marks are written on another CPU
+// at the same moment (`fwl_ct_mark_answer`, `fwl_l7_reply`).
 
 // Closed: both FINs, or a RST. A SYN on such a tuple is a new flow.
 static __always_inline int fwl_l7_closed(__u8 state) {
   return (state & 0x30) == 0x30 || (state & 0x04);
+}
+
+// A SYN that is the allowed flow's own SYN again, a retransmission of
+// it: its sequence number is the one the entry was held from (`l7_base`
+// is the client's ISN + 1), and neither end has closed or reset the
+// connection. Any other SYN on an allowed entry starts a connection of
+// its own, whatever the entry's close marks say (a mark lost, or reset
+// by a NAT anchor on the same key, `fwl_ct_anchor_seen`), and is held
+// and read as any new connection: a verdict by name is one
+// connection's, never the next one's on the tuple.
+static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
+                                            const struct fwl_l7_pkt *p) {
+  return v->l7_state == FWL_L7_ALLOW && v->l7_base == p->seq + 1 &&
+         !(v->state & 0x34);
 }
 
 // The `l7_base` of a UDP flow: no sequence numbers, so a stamp of the
@@ -789,31 +799,31 @@ static __always_inline int fwl_l7_up(struct xdp_md *ctx,
 
 // A TCP segment to a port the block terminates (`proxy to`): the
 // connection ends in f-l7, which decides it on the bytes it reads and
-// hands it to the upstream, connects onward to the original
-// destination itself, or resets it. A SYN makes or resets the flow's
-// entry TERMINATE and goes up to the box's stack, as does every later
-// segment of the flow, and one of a flow conntrack lost (the stack
-// finds its socket by the 4-tuple, or drops it). f-l7 gone: the SYN is
-// dropped (closed), or parked as before so that the fail mode lets it
-// through uninspected (bypass); the box's own stack resets what f-l7's
-// sockets held. A SYN on a live allowed flow's tuple, and a segment of
-// a flow decided otherwise before the policy terminated its port, go
-// on as they were. A TERMINATE entry's `l7_base` is the zone's id
-// (`zone_id`), which no sequence number is placed against: f-l7 reads
-// there whose rules decide the connection it accepts. Its `l7_copies`,
-// which a terminated flow never uses, is the datapath tail's pick for
-// the SYN (`tail`, as a copy event carries it; 0 for a block without a
-// tail): f-l7 decides a connection the rules before the tail leave
-// undecided by it, as for a parked one. Returns the XDP action, or
-// FWL_L7_GO for the park.
+// hands it to the upstream, connects onward to the original destination
+// itself, or resets it. A SYN makes or resets the flow's entry
+// TERMINATE and goes up to the box's stack, as does every later segment
+// of the flow, and one of a flow conntrack lost (the stack finds its
+// socket by the 4-tuple, or drops it). f-l7 gone: the SYN is dropped
+// (closed), or parked as before so that the fail mode lets it through
+// uninspected (bypass); the box's own stack resets what f-l7's sockets
+// held. An allowed flow's own SYN again (`fwl_l7_syn_again`), and a
+// segment of a flow decided otherwise before the policy terminated its
+// port, go on as they were; any other SYN on an allowed flow's tuple is
+// a new connection, terminated as any. A TERMINATE entry's `l7_base` is
+// the zone's id (`zone_id`), which no sequence number is placed
+// against: f-l7 reads there whose rules decide the connection it
+// accepts. Its `l7_copies`, which a terminated flow never uses, is the
+// datapath tail's pick for the SYN (`tail`, as a copy event carries it;
+// 0 for a block without a tail): f-l7 decides a connection the rules
+// before the tail leave undecided by it, as for a parked one. Returns
+// the XDP action, or FWL_L7_GO for the park.
 static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
                                             struct fwl_l7_pkt *p,
                                             struct fwl_conn_value *v,
                                             __u32 zone_id, int fail_open,
                                             __u32 tail, __u64 now) {
   if ((p->flags & 0x12) == 0x02) {
-    if (v && v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state))
-      return FWL_L7_GO;
+    if (v && fwl_l7_syn_again(v, p)) return FWL_L7_GO;
     if (fwl_l7_stale(now)) {
       if (fail_open) return FWL_L7_GO;
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
@@ -840,7 +850,7 @@ static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
   if (v && v->l7_state != FWL_L7_TERMINATE) return FWL_L7_GO;
   if (v) {
     v->last_seen_ns = now;
-    v->state = fwl_l7_marks(v->state, p->flags);
+    fwl_ct_mark_opener(v, p->flags);
   }
   fwl_l7_bump(FWL_L7_ST_TERMINATED);
   return fwl_l7_up(ctx, p);
@@ -890,12 +900,11 @@ static __always_inline int fwl_l7_term_wire(struct xdp_md *ctx,
   if ((p.flags & 0x12) != 0x02) {
     if (!v || v->l7_state != FWL_L7_TERMINATE) return FWL_L7_GO;
     v->last_seen_ns = now;
-    v->state = fwl_l7_marks(v->state, p.flags);
+    fwl_ct_mark_opener(v, p.flags);
     fwl_l7_bump(FWL_L7_ST_TERMINATED);
     return FWL_L7_UP;
   }
-  if (v && v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state))
-    return FWL_L7_GO;
+  if (v && fwl_l7_syn_again(v, &p)) return FWL_L7_GO;
   if (fwl_l7_stale(now)) {
     if (fail_open) return FWL_L7_GO;
     fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
@@ -1164,12 +1173,15 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     if (p.paylen) fwl_l7_mark_tfo();
     if (v) {
       v->last_seen_ns = now;
-      if (v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state)) {
-        // A live allowed flow's tuple: not a new connection, and the
-        // server answers it with a challenge ACK.
+      if (fwl_l7_syn_again(v, &p)) {
+        // The allowed connection's own SYN again (the server answers
+        // it with a challenge ACK): not a new connection.
         fwl_l7_bump(FWL_L7_ST_SYN_LIVE);
         return FWL_L7_GO;
       }
+      // A new connection, held from this SYN on; on an allowed entry
+      // its close marks did not say so (`syn_reheld`).
+      int reheld = v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state);
       if (v->l7_state != FWL_L7_PENDING || fwl_l7_closed(v->state))
         v->state = 0x81;
       v->l7_base = p.seq + 1;
@@ -1178,7 +1190,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
       v->l7_copies = 0;
       v->l7_rule = FWL_L7_RULE_NONE;
       v->l7_state = FWL_L7_PENDING;
-      fwl_l7_bump(FWL_L7_ST_SYN);
+      fwl_l7_bump(reheld ? FWL_L7_ST_SYN_REHELD : FWL_L7_ST_SYN);
       return FWL_L7_GO;
     }
     if (!fwl_l7_ct_new(&p, now)) {
@@ -1202,7 +1214,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return FWL_L7_GO;
   }
   v->last_seen_ns = now;
-  v->state = fwl_l7_marks(v->state, p.flags);
+  fwl_ct_mark_opener(v, p.flags);
   if (v->l7_state == FWL_L7_DENY) {
     fwl_l7_bump(FWL_L7_ST_DENY_DROP);
     return XDP_DROP;
@@ -1368,8 +1380,7 @@ static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
   struct fwl_conn_value *v = fwl_l7_ct(&p, 1);
   if (!v || v->l7_state == FWL_L7_NONE) return 0;
   v->last_seen_ns = bpf_ktime_get_ns();
-  if (p.flags & 0x01) v->state |= 0x20;
-  if (p.flags & 0x04) v->state |= 0x04;
+  fwl_ct_mark_answer(v, p.flags);
   if (v->l7_state == FWL_L7_DENY) {
     fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);
     return 1;

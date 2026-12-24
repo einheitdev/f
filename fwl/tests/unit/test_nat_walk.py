@@ -260,8 +260,8 @@ class TestADatapathWithTheDefect:
 
   def test_one_that_never_reopens(self, monkeypatch):
     _plant_c(monkeypatch,
-             "    return 0x81;\n  return fwl_ct_anchor_marks(",
-             "    ;\n  return fwl_ct_anchor_marks(")
+             "    v->state = 0x81;\n    return;\n  }\n  fwl_ct_mark_opener(",
+             "    ;\n  }\n  fwl_ct_mark_opener(")
     assert _statuses(_REPLY)["bpf"] == "fail"
 
 class TestTheObject:

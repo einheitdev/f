@@ -125,8 +125,8 @@ class TestOneLayout:
 
   def test_the_fin_marks_are_their_own_bits(self):
     src = Path(emitter.__file__).read_text()
-    assert src.count("_ct_v->state |= _ct_rev ? 0x20 : 0x10;") == 1
-    assert src.count("_ct6_v->state |= _ct6_rev ? 0x20 : 0x10;") == 1
+    assert src.count("fwl_ct_mark(_ct_v, _ct_rev ? 0x20 : 0x10);") == 1
+    assert src.count("fwl_ct_mark(_ct6_v, _ct6_rev ? 0x20 : 0x10);") == 1
     assert "? 0x02 : 0x01" not in src
 
 class TestTheCaseFormat:
@@ -243,7 +243,7 @@ class TestTheCorpus:
   @pytest.mark.parametrize("path", _FIN_CASES, ids=lambda p: p.stem)
   def test_a_datapath_with_the_old_layout_goes_red(self, monkeypatch,
                                                    path):
-    _plant_c(monkeypatch, "? 0x20 : 0x10;", "? 0x02 : 0x01;")
+    _plant_c(monkeypatch, "? 0x20 : 0x10);", "? 0x02 : 0x01);")
     statuses = _statuses(path)
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
@@ -252,7 +252,7 @@ class TestTheCorpus:
   @pytest.mark.parametrize("path", _FIN_CASES, ids=lambda p: p.stem)
   def test_a_datapath_with_the_directions_swapped_goes_red(
       self, monkeypatch, path):
-    _plant_c(monkeypatch, "? 0x20 : 0x10;", "? 0x10 : 0x20;")
+    _plant_c(monkeypatch, "? 0x20 : 0x10);", "? 0x10 : 0x20);")
     statuses = _statuses(path)
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
@@ -272,7 +272,8 @@ class TestTheCorpus:
   @_SKIP_NO_BPF
   @pytest.mark.parametrize("path", _RST_CASES, ids=lambda p: p.stem)
   def test_a_datapath_blind_to_a_reset_goes_red(self, monkeypatch, path):
-    _plant_c(monkeypatch, "state |= 0x04;", "state |= 0;")
+    _plant_c(monkeypatch, "0x04) fwl_ct_mark(v, 0x04);", "0x04);")
+    _plant_c(monkeypatch, "_v, 0x04);", "_v, 0);")
     statuses = _statuses(path)
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses

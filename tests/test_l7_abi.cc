@@ -77,7 +77,10 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[40], "sealed");
   // A decided flow's entry naming another way than its index's entry
   // (f/l7/decided.h), after every older slot.
-  EXPECT_EQ(kStatNames.back(), "rule_moved");
+  EXPECT_EQ(kStatNames[41], "rule_moved");
+  // A new connection on an allowed flow's tuple, held again, after
+  // every older slot.
+  EXPECT_EQ(kStatNames.back(), "syn_reheld");
   EXPECT_EQ(kRefusalReasons.at(7), "no_inject");
   EXPECT_EQ(kCfgLinkMark, 2U);
   EXPECT_EQ(kCfgTerminateMark, 3U);
