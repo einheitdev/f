@@ -234,6 +234,11 @@ Scenarios, each with its control (`--only` picks):
             the second's later segments keep the port it was moved to:
             none reset. Twice, the uplink's rules reading conntrack and
             reading none (only the de-NAT sees the server's FIN).
+  orphan    a held connection's conntrack entry deleted before its hello
+            (fwd's control socket, as the collector deletes it): its next
+            segment makes a new masquerade anchor, and the park drops
+            the hello as an orphan; the server never reads a refused
+            one. The control: with the entry kept, it is reset.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -5221,6 +5226,92 @@ def scenario_churn(b):
   gateway's park (`run_churn`)."""
   run_churn(b, SERVER4)
 
+# A client that opens a connection, says its port, waits for a line on
+# stdin, then sends a ClientHello naming argv[4] and says what came back.
+ORPHAN_CLIENT = """\
+import socket, sys
+sys.path.insert(0, sys.argv[1])
+import l7_peers
+s = socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=5)
+print(s.getsockname()[1], flush=True)
+sys.stdin.readline()
+hello, *_ = l7_peers.client_hello(sys.argv[4])
+s.sendall(hello)
+s.settimeout(4)
+try:
+  print("answered" if s.recv(1) else "closed", flush=True)
+except socket.timeout:
+  print("timeout", flush=True)
+except OSError:
+  print("reset", flush=True)
+"""
+
+def orphan_try(b, name, forget):
+  """One held connection to the churn port: its handshake through, its
+  conntrack entry deleted at fwd's control socket when `forget` (what
+  the collector does to a held flow it reaps), then a hello naming
+  `name`. What the client got back, and how many entries went."""
+  p = b.client.popen([sys.executable, "-c", ORPHAN_CLIENT,
+                      os.path.dirname(PEERS), SERVER4, str(CHURN_PORT),
+                      name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     text=True)
+  port = int(p.stdout.readline() or 0)
+  gone = 0
+  if forget and port:
+    # Keyed as the masquerade left it (the client's port is kept when it
+    # is free); either way round, and the client's own tuple too.
+    for src in (WAN1, "10.0.0.2"):
+      r = b.control(35, json.dumps({
+          "proto": "tcp", "src": src, "src_port": port, "dst": SERVER4,
+          "dst_port": CHURN_PORT}).encode())
+      gone += r.get("deleted", 0)
+  p.stdin.write("go\n")
+  p.stdin.flush()
+  got = (p.stdout.readline() or "").strip()
+  p.wait()
+  return got, gone
+
+def scenario_orphan(b):
+  """A held connection whose conntrack entry went before it was decided:
+  behind the gateway's masquerade its next segment makes a new anchor
+  with no Layer 7 state, which the park must take for an orphan, not
+  for a connection from before it (`untracked`, 0.18.1: the hello went
+  to the server unread). The control: the same refused hello with the
+  entry kept is denied."""
+  print("orphan: a held connection's entry deleted before its hello")
+  counts = os.path.join(b.work, "orphan-counts")
+  srv = b.server.popen(
+      [sys.executable, CHURN, "server", str(CHURN_PORT), "x.bad.example",
+       counts, "--procs", "1"], stdout=subprocess.PIPE, text=True)
+  srv.stdout.readline()
+  park0 = b.park_stats()
+  kept, _ = orphan_try(b, "x.bad.example", forget=False)
+  check("the control: a refused hello on a kept entry is reset",
+        kept == "reset", kept)
+  results = [orphan_try(b, "x.bad.example", forget=True) for _ in range(5)]
+  allowed = orphan_try(b, "www.ok.example", forget=True)
+  time.sleep(1.5)
+  park1 = b.park_stats()
+  srv.terminate()
+  srv.wait()
+  seen = churn.server_counts(counts)
+  park = {k: park1[k] - park0.get(k, 0) for k in park1
+          if park1[k] != park0.get(k, 0)}
+  print(f"  refused, entry deleted: {results}")
+  print(f"  allowed, entry deleted: {allowed}")
+  print(f"  park: {park}  server read: {seen}")
+  check("each entry was there to delete",
+        all(g > 0 for _, g in results) and allowed[1] > 0,
+        (results, allowed))
+  check("no refused hello is answered once its entry went",
+        all(got in ("timeout", "reset", "closed") for got, _ in results),
+        results)
+  check("the server never read a refused hello", seen["bad_read"] == 0,
+        seen)
+  check("the park counted each lost connection's hello an orphan",
+        park.get("orphan", 0) >= 6 and park.get("untracked", 0) == 0,
+        park)
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -5258,6 +5349,7 @@ SCENARIOS = {
     "decided": scenario_decided,
     "natmove": scenario_natmove,
     "churn": scenario_churn,
+    "orphan": scenario_orphan,
 }
 EXTRA = {"debug": scenario_debug}
 
