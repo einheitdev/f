@@ -117,6 +117,14 @@ def closed(state: int) -> bool:
   return (state & 0x30) == 0x30 or bool(state & 0x04)
 
 
+def orphaned(entry: CtValue) -> bool:
+  """An entry without an L7 state that the held segment, not a SYN,
+  made itself (`fwl_l7_orphaned`): a rewrite before the park made its
+  anchor for a flow conntrack lost while it was held. Its one packet is
+  this one, and no SYN made it (`opening`)."""
+  return entry.packets == 1 and not entry.state & 0x80
+
+
 def syn_again(entry: CtValue, seg: Segment) -> bool:
   """`fwl_l7_syn_again`: a SYN that is the allowed flow's own SYN
   retransmitted, its sequence number the one the entry was held from
@@ -320,6 +328,9 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       return Outcome(True, stat="orphan"), None
     return Outcome(False), None
   if entry.l7_state == l7_abi.L7_NONE:
+    if orphaned(entry):
+      return Outcome(True, stat="orphan"), r(
+        entry, l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_DENY)
     return Outcome(False, stat="untracked"), entry
   e = r(entry, last_seen_ns=now, state=marks(entry.state, seg.flags))
   if e.l7_state == l7_abi.L7_DENY:

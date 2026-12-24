@@ -1,0 +1,47 @@
+name: "a masquerading gateway: a held flow whose entry is gone is an orphan, never passed unread"
+# The park keys the flow by the tuple `masquerade` left, which is the
+# NAT's own anchor in conntrack. A held connection whose entry went
+# (reaped, evicted, or deleted by the collector's sweep as its tuple was
+# used again) meets the masquerade first: its next segment makes a new
+# anchor, with no L7 state, before the park sees it. That anchor counts
+# one packet, this one, and no SYN made it: an orphan, as a segment with
+# no entry is where no rewrite comes first. It is dropped and the entry
+# refused from then on, so the hello after it, which counts a second
+# packet, is not taken for a flow from before the park either. Through
+# 0.18.1 both passed as `untracked`, and the refused name reached the
+# server unread. A new connection on the tuple is held again.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+ingress_zone: lan
+sequence:
+  - name: "the held flow's ACK, its entry gone: a new anchor, an orphan"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40090, dst_port=443, ack=true, seq=1001, ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { orphan: 1 }, state: deny, rule: none }
+  - name: "its hello, naming the refused site: dropped, never read as untracked"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40090, sni="www.tiktok.com", seq=1001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "the next connection's SYN from the same port: held again"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40090, dst_port=443, syn=true, seq=70000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names an allowed site: allowed by the redirect"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40090, sni="www.example.com", seq=70001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 2 }

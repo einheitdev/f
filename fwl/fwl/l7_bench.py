@@ -468,6 +468,14 @@ class L7Bench:
     if self._update(name, key, value.pack()) != 0:
       raise OSError(ctypes.get_errno(), f"update of {name} failed")
 
+  def ct_delete(self, src: str, dst: str, sport: int, dport: int,
+                proto: int = 6) -> bool:
+    """Delete the flow's conntrack entry, as `fd`'s collector does;
+    False if there was none."""
+    name, key = ct_key(src, dst, sport, dport, proto)
+    k = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    return self._lib.bpf_map_delete_elem(self._map_fd(name), k) == 0
+
   def verdict(self, src: str, dst: str, sport: int, dport: int,
               state: int, guard: int = 0, rule: int = 0,
               proto: int = 6, tag: int = 0) -> bool:

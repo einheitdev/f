@@ -627,13 +627,22 @@ class ConntrackTable:
     # Layer 7: each entry's park half (`l7_abi.CtValue`'s L7 fields),
     # for the entries that have one. An entry without is L7_NONE.
     self.l7: dict[tuple, l7_abi.CtValue] = {}
+    # The TCP anchors a segment without SYN made and nothing has seen
+    # since: their one packet is the one being evaluated
+    # (`l7park.fwl_l7_orphaned` reads that off the entry's count).
+    self._fresh: set[tuple] = set()
 
   def l7_value(self, key: tuple) -> "l7_abi.CtValue | None":
-    """The entry `key` as the park reads it, or None when absent."""
+    """The entry `key` as the park reads it, or None when absent. Its
+    `packets` is 1 for an anchor the packet being evaluated made
+    without SYN; otherwise as the park left it (0 for an entry it has
+    no L7 half of: the count is not modelled past that one fact)."""
     if key not in self._fwd:
       return None
     v = self.l7.get(key) or l7_abi.CtValue(l7_rule=0)
-    return dataclasses.replace(v, state=self._fwd[key])
+    return dataclasses.replace(
+      v, state=self._fwd[key],
+      packets=1 if key in self._fresh else v.packets)
 
   def l7_put(self, key: tuple, value: "l7_abi.CtValue") -> None:
     """Write the entry `key` as the park leaves it."""
@@ -664,6 +673,8 @@ class ConntrackTable:
       hook == ast.HOOK_TC_EGRESS and self._fwd[key] & CT_UNDELIVERED)
     hit = key if fwd else rev if rev in self._fwd else None
     if hit is not None:
+      # The probe counts a packet on the entry it hits.
+      self._fresh.discard(hit)
       if mark and not fwd:
         self._fwd[hit] &= ~CT_UNREPLIED
       if mark and proto == "tcp":
@@ -766,6 +777,10 @@ class ConntrackTable:
       self._fwd[key] = CT_TRACKED
       if tcp and segment and packet.get("syn", False):
         self._fwd[key] |= CT_OPENING
+      elif tcp:
+        self._fresh.add(key)
+    else:
+      self._fresh.discard(key)
     if not tcp or not segment:
       return
     state = self._fwd[key]

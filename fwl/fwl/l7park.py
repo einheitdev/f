@@ -435,6 +435,20 @@ static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
          !(v->state & 0x34);
 }
 
+// An entry without an L7 state that the segment the park holds made
+// itself, without a SYN: a rewrite before the park (`masquerade`,
+// `snat`, a port forward) makes its anchor on any segment, and a
+// segment without SYN makes one only for a flow conntrack lost: one
+// held while its entry was reaped, evicted or deleted (the collector's
+// sweep as its tuple was used again). It is an orphan, as a segment
+// with no entry is where no rewrite comes first, and is never passed
+// unread as a flow from before the park: one of those has counted more
+// than this packet, or was made by its SYN (`opening`, which only the
+// opener's next segment clears, and that one counts a second packet).
+static __always_inline int fwl_l7_orphaned(const struct fwl_conn_value *v) {
+  return v->packets == 1 && !(v->state & 0x80);
+}
+
 // The `l7_base` of a UDP flow: no sequence numbers, so a stamp of the
 // time its entry turned PENDING, which tells f-l7 a new flow on a tuple
 // from the one it held before. Never 0.
@@ -1210,6 +1224,14 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return FWL_L7_GO;
   }
   if (v->l7_state == FWL_L7_NONE) {
+    if (fwl_l7_orphaned(v)) {
+      // Refused from now on: the segments after this one count more
+      // packets, and would read as a flow from before the park.
+      v->l7_rule = FWL_L7_RULE_NONE;
+      v->l7_state = FWL_L7_DENY;
+      fwl_l7_bump(FWL_L7_ST_ORPHAN);
+      return XDP_DROP;
+    }
     fwl_l7_bump(FWL_L7_ST_UNTRACKED);
     return FWL_L7_GO;
   }

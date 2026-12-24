@@ -226,6 +226,33 @@ class TestTheModel:
     assert (e.l7_state, e.l7_base, e.state) == (l7_abi.L7_PENDING, 100,
                                                 0x81)
 
+  def test_an_orphan_is_an_entry_this_segment_made_without_syn(self):
+    """`orphaned`: one packet counted and not `opening`. An entry from
+    before the park has counted more, or its SYN made it (`opening`
+    until the opener's next segment, which counts a second), or it was
+    written whole (no packets counted, as a test seeds one)."""
+    v = l7_abi.CtValue
+    assert l7_model.orphaned(v(packets=1, state=0x01))
+    assert l7_model.orphaned(v(packets=1, state=0x11))
+    assert not l7_model.orphaned(v(packets=1, state=0x81))
+    assert not l7_model.orphaned(v(packets=2, state=0x01))
+    assert not l7_model.orphaned(v(packets=0, state=0x01))
+
+  def test_an_orphan_is_dropped_and_refused(self):
+    seg = l7_model.Segment(l7_model.ACK, seq=7, paylen=5)
+    out, e = l7_model.park(l7_abi.CtValue(packets=1, state=0x01), seg,
+                           5, 5, False)
+    assert out == l7_model.Outcome(True, stat="orphan")
+    assert (e.l7_state, e.l7_rule) == (l7_abi.L7_DENY, l7_abi.RULE_NONE)
+    # Counted once more, it is the denied flow it was made.
+    out, _ = l7_model.park(dataclasses.replace(e, packets=2), seg, 5, 5,
+                           False)
+    assert out == l7_model.Outcome(True, stat="deny_drop")
+    # Not an orphan: untracked, as before.
+    out, _ = l7_model.park(l7_abi.CtValue(packets=2, state=0x01), seg, 5,
+                           5, False)
+    assert out == l7_model.Outcome(False, stat="untracked")
+
   def test_the_base_wraps(self):
     _, e = l7_model.park(None, l7_model.Segment(l7_model.SYN,
                                                 seq=0xFFFFFFFF), 5, 5,
@@ -1052,6 +1079,52 @@ class TestTranslations:
       # A reply is checked on its tuple as it arrives, before de-NAT.
       f.reply("A", seq=9, ack=2, action=XdpAction.DROP,
               stat="reply_deny_drop")
+
+  @pytest.mark.parametrize("first", ["PA", "A"])
+  def test_masquerade_a_held_flow_whose_entry_went(self, first):
+    """A held flow's entry deleted (the collector's sweep): its next
+    segment makes the masquerade's anchor again, with no L7 state,
+    before the park meets it. That is an orphan, dropped, and the
+    entry is refused from then on: the segments after it, which the
+    anchor counts, are never passed unread as `untracked` (0.18.1
+    passed them all). A new SYN on the tuple is held again."""
+    import socket
+    import struct
+    with l7_bench.L7Bench(emitter.emit(with_park(MASQ, "lan", 1))) as b:
+      b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                socket.inet_aton(WAN4))
+      key = (WAN4, S4, 40051, 443)
+      f = Flow(b, C4, S4, 40051, 443, key=key,
+               reply_from=(S4, WAN4, 443, 40051))
+      f.beat()
+      f.send("S", seq=1, stat="syn")
+      f.send("PA", seq=2, payload=HELLO, stat="copy")
+      assert b.ct(*key).l7_state == l7_abi.L7_PENDING
+      assert b.ct_delete(*key)
+
+      def run(flags, payload=b""):
+        s0 = b.stats()
+        got, _ = b.run(l7_bench.frame(C4, S4, 40051, 443, seq=2, ack=9,
+                                      flags=flags, payload=payload))
+        moved = {k: v - s0[k] for k, v in b.stats().items() if v != s0[k]}
+        return got, moved, b.ct(*key)
+
+      got, moved, e = run(first, HELLO if first == "PA" else b"")
+      assert (got, moved) == (XdpAction.DROP, {"orphan": 1})
+      assert (e.l7_state, e.l7_rule, e.packets) == (
+        l7_abi.L7_DENY, l7_abi.RULE_NONE, 1)
+      # The model agrees, on the entry as the park met it.
+      out, model = l7_model.park(
+        dataclasses.replace(e, l7_state=l7_abi.L7_NONE, l7_rule=0),
+        _seg(first, 2, 9, HELLO if first == "PA" else b""),
+        l7_bench_now(), f.heartbeat, False)
+      assert (out.drop, out.stat, model.l7_state) == (
+        True, "orphan", l7_abi.L7_DENY)
+      got, moved, e = run("PA", HELLO)
+      assert (got, moved) == (XdpAction.DROP, {"deny_drop": 1})
+      assert e.packets == 2 and not b.events()
+      f.send("S", seq=500, stat="syn")
+      assert b.ct(*key).l7_base == 501
 
   def test_port_forward(self):
     src = emitter.emit(with_park(PORT_FORWARD, "wan", 1,
