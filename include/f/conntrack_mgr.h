@@ -6,6 +6,7 @@
 
 #include <array>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -248,6 +249,10 @@ struct ConntrackMgr : Component {
   std::array<uint32_t, kConnKinds.size()> last_by_kind{};
   /// False until a sweep has run: no count is not a count of zero.
   bool swept = false;
+  /// Called by each map's sweep between its walk and its deletes; a
+  /// test's stand-in for the datapath using a stale entry's tuple
+  /// again at that moment. Unset in fwd.
+  std::function<void()> before_delete;
 
   auto GetState() const -> nlohmann::json override;
   /// `last_by_kind` by kind name, or null before the first sweep.
