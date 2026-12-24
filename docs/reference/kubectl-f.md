@@ -42,16 +42,16 @@ Every command also takes the cluster options, before or after its name.
 kubectl f install
 ```
 
-Install f as the cluster's CNI: decide the settings from the platform and the cluster, apply f's objects (a DaemonSet in kube-system, its RBAC, two CRDs and the settings, f-cni-config) with them, and wait until every node runs it. Creates and changes no cloud resource: what only the cloud can do is printed. Every setting: https://github.com/einheitdev/f/blob/v0.18.0/docs/kubernetes.md#settings-f-cni-config
+Install f as the cluster's CNI: decide the settings from the platform and the cluster, apply f's objects (a DaemonSet in kube-system, its RBAC, two CRDs and the settings, f-cni-config) with them, and wait until every node runs it. Creates and changes no cloud resource: what only the cloud can do is printed. Every setting: https://github.com/einheitdev/f/blob/v0.18.1/docs/kubernetes.md#settings-f-cni-config
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--platform` `{kind,gke,eks}` |  |  |
 | `--encryption` `{wireguard}` |  | pods' traffic between nodes through WireGuard |
-| `--l7` |  | run f-l7 beside fd on every node, which reads the name a TLS connection says: what FQDNPolicy's tls.requireSNIMatch and tls.sniSuffices need (https://github.com/einheitdev/f/blob/v0.18.0/docs/kubernetes.md#names-in-tls) |
+| `--l7` |  | run f-l7 beside fd on every node, which reads the name a TLS connection says: what FQDNPolicy's tls.requireSNIMatch and tls.sniSuffices need (https://github.com/einheitdev/f/blob/v0.18.1/docs/kubernetes.md#names-in-tls) |
 | `--set` `KEY=VALUE` |  | an f-cni-config setting (repeatable), e.g. --set drop-events=on |
-| `--image` `IMAGE` |  | the image of f's datapath, which every node runs (default ghcr.io/einheitdev/f:0.18.0) |
-| `--compiler-image` `COMPILER_IMAGE` |  | the image of f's node agent and policy compiler, which every node runs beside the datapath (default ghcr.io/einheitdev/f-compiler:0.18.0) |
+| `--image` `IMAGE` |  | the image of f's datapath, which every node runs (default ghcr.io/einheitdev/f:0.18.1) |
+| `--compiler-image` `COMPILER_IMAGE` |  | the image of f's node agent and policy compiler, which every node runs beside the datapath (default ghcr.io/einheitdev/f-compiler:0.18.1) |
 | `--pod-cidr-pool` `POD_CIDR_POOL` |  | EKS: the range nodes' pod CIDRs come from (default 10.244.0.0/16) |
 | `--dry-run` |  | print the objects, the equivalent helm command and the cloud's steps; change nothing |
 | `--force` |  | install despite the checks' errors |
@@ -80,7 +80,7 @@ Every node: whether it is Ready, its f pod, the agent's version, NetworkPolicies
 kubectl f uninstall
 ```
 
-Remove what kubectl f install applied: the DaemonSet first, waiting until every node's f pod has removed the node's CNI configuration and routes, then f-cni-config, the RBAC, the identity numbering and the CRDs (it says how many policies go with them). Refuses an install made with Helm and prints the helm uninstall command. Without kube-proxy, Services and DNS stop at once. What stays on the nodes: https://github.com/einheitdev/f/blob/v0.18.0/docs/kubernetes.md#switching-cnis
+Remove what kubectl f install applied: the DaemonSet first, waiting until every node's f pod has removed the node's CNI configuration and routes, then f-cni-config, the RBAC, the identity numbering and the CRDs (it says how many policies go with them). Refuses an install made with Helm and prints the helm uninstall command. Without kube-proxy, Services and DNS stop at once. What stays on the nodes: https://github.com/einheitdev/f/blob/v0.18.1/docs/kubernetes.md#switching-cnis
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -254,5 +254,5 @@ The check is f-agent's own (f_agent/firewall.py `check`): the spec, the program 
 |---|---|---|
 | `--no-bpf` |  | the specification and interpreter oracles only, as the agent runs them |
 | `--json` |  | JSON output |
-| `--image` `IMAGE` |  | run the check in this compiler image (default: in this process where f-agent is installed, else ghcr.io/einheitdev/f-compiler:0.18.0) |
+| `--image` `IMAGE` |  | run the check in this compiler image (default: in this process where f-agent is installed, else ghcr.io/einheitdev/f-compiler:0.18.1) |
 | `--engine` `{docker,podman}` |  | the container engine for --image (default: the first on PATH) |
