@@ -2849,6 +2849,24 @@ struct fwl_svc_life {{
   __u8 pad2[4];
 }};
 
+// What a packet shows, added to a lifetime's `state` atomically: each
+// end's packets add theirs on the CPU that sees them, at the same
+// moment, and a plain `|=` would lose the other's. On the aligned 64
+// bits from `state` on, BPF having no atomic on a byte; the bytes after
+// it are ORed with 0.
+_Static_assert(__builtin_offsetof(struct fwl_svc_life, state) % 8 == 0,
+               "the state byte begins an aligned 64-bit word");
+static __always_inline void fwl_svc_mark(struct fwl_svc_life *l,
+                                         __u8 shows) {{
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  __u64 bits = (__u64)shows << 56;
+#else
+  __u64 bits = shows;
+#endif
+  if ((l->state & shows) != shows)
+    __sync_fetch_and_or((__u64 *)&l->state, bits);
+}}
+
 // A direct flow given another source port (fwl_svc_direct): the port,
 // network order, under the flow as the client sent it.
 struct fwl_svc_port_val {{
@@ -3055,7 +3073,7 @@ static __always_inline void fwl_svc_touch(void *map, const void *key,
                                           __u8 shows, __u64 now) {{
   if (l) {{
     l->seen = now;
-    l->state |= shows;
+    fwl_svc_mark(l, shows);
     return;
   }}
   struct fwl_svc_life nl = {{ .seen = now, .state = shows }};
@@ -3305,7 +3323,7 @@ static __always_inline int fwl_svc_keep(struct __sk_buff *ctx,
   if (l && !fwl_svc_syn(tcp) &&
       fwl_svc_live(f->proto, l->seen, l->state, now)) {{
     l->seen = now;
-    l->state |= shows;
+    fwl_svc_mark(l, shows);
   }} else {{
     struct fwl_svc_rev_val rv = {{
       .addr = f->daddr, .port = f->dport, .flags = FWL_SVC_REV_DIRECT,
@@ -4065,7 +4083,7 @@ static __always_inline int fwl_svc6_keep(struct __sk_buff *ctx,
   if (l && !fwl_svc_syn(tcp) &&
       fwl_svc_live(f->proto, l->seen, l->state, now)) {{
     l->seen = now;
-    l->state |= shows;
+    fwl_svc_mark(l, shows);
   }} else {{
     struct fwl_svc6_rev_val rv = {{}};
     fwl_svc6_cpy(rv.addr, f->daddr);
@@ -5720,18 +5738,24 @@ static __always_inline __u8 fwl_masq_marks(__u8 state, __u8 proto,
   return state;
 }}
 
-// An anchor's `state` after the pod's segment with flags `tcp_fl`: its
-// marks (`fwl_masq_marks`), but a SYN alone on an anchor that reads
-// closed is a new connection on the tuple (the pod reused its port
-// while the old one's anchor waited for the collector), and the anchor
-// starts again as a SYN's does: left closed, a quiet new connection's
-// anchor, and then its mapping and port, would go in seconds.
-static __always_inline __u8 fwl_masq_seen(__u8 state, __u8 proto,
-                                          __u8 tcp_fl) {{
-  if (proto == IPPROTO_TCP && (tcp_fl & 0x12) == 0x02 &&
-      ((state & 0x30) == 0x30 || (state & 0x04)))
-    return 0x81;
-  return fwl_masq_marks(state, proto, tcp_fl, 0);
+// An anchor after the pod's segment with flags `tcp_fl`: its marks
+// (`fwl_masq_marks`), each set atomically (`fwl_ct_mark_opener`: the
+// server's are set on another CPU at once), but a SYN alone on an
+// anchor that reads closed is a new connection on the tuple (the pod
+// reused its port while the old one's anchor waited for the
+// collector), and the anchor starts again as a SYN's does: left
+// closed, a quiet new connection's anchor, and then its mapping and
+// port, would go in seconds.
+static __always_inline void fwl_masq_seen(struct fwl_conn_value *cv,
+                                          __u8 proto, __u8 tcp_fl) {{
+  if (proto != IPPROTO_TCP) return;
+  __u8 state = cv->state;
+  if ((tcp_fl & 0x12) == 0x02 &&
+      ((state & 0x30) == 0x30 || (state & 0x04))) {{
+    cv->state = 0x81;
+    return;
+  }}
+  fwl_ct_mark_opener(cv, tcp_fl);
 }}
 
 // Untagged IPv4 with no options: TCP and UDP with their ports, ICMP
@@ -5950,7 +5974,7 @@ __attribute__((noinline)) int fwl_masq_anchor(struct __sk_buff *ctx,
   if (cv) {{
     cv->last_seen_ns = now;
     cv->packets += 1;
-    if (l4) cv->state = fwl_masq_seen(cv->state, proto, fl);
+    if (l4) fwl_masq_seen(cv, proto, fl);
     return 0;
   }}
   struct fwl_conn_value nv = {{
@@ -6160,7 +6184,7 @@ __attribute__((noinline)) int fwl_masq_mark_reply(struct __sk_buff *ctx,
     .proto = IPPROTO_TCP,
   }};
   struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack, &ak);
-  if (a) a->state = fwl_masq_marks(a->state, IPPROTO_TCP, fl, 1);
+  if (a) fwl_ct_mark_answer(a, fl);
   return 0;
 }}
 
@@ -6895,7 +6919,7 @@ __attribute__((noinline)) int fwl_masq6_anchor(struct __sk_buff *ctx,
   if (cv) {{
     cv->last_seen_ns = now;
     cv->packets += 1;
-    if (l4) cv->state = fwl_masq_seen(cv->state, proto, fl);
+    if (l4) fwl_masq_seen(cv, proto, fl);
     return 0;
   }}
   struct fwl_conn_value nv = {{
@@ -7079,7 +7103,7 @@ __attribute__((noinline)) int fwl_masq6_mark_reply(struct __sk_buff *ctx,
   ak.dst_port = k->src_port;
   ak.proto = IPPROTO_TCP;
   struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack6, &ak);
-  if (a) a->state = fwl_masq_marks(a->state, IPPROTO_TCP, fl, 1);
+  if (a) fwl_ct_mark_answer(a, fl);
   return 0;
 }}
 
@@ -7985,6 +8009,54 @@ struct {
   __type(key, struct fwl_conn_key);
   __type(value, struct fwl_conn_value);
 } conntrack SEC(".maps");
+
+// The marks in an entry's `state` byte are written from both ends of
+// the flow at once: the opener's segments on the CPU that sends them,
+// the other side's on the CPU that receives them. A plain `|=` or `&=`
+// reads the byte, changes it and writes it back, and a mark the other
+// CPU set in between is lost: a FIN lost so leaves a closed flow
+// reading open. These set and clear marks atomically, on the aligned
+// 64 bits from `state` on (`state`, `l7_state`, `l7_guard`,
+// `l7_copies`, `l7_rule`, `l7_released`), BPF having no atomic on a
+// byte; the other seven bytes are left as they are (an OR of 0, an AND
+// of all ones). A mark already as it should be costs no atomic.
+_Static_assert(__builtin_offsetof(struct fwl_conn_value, state) % 8 == 0,
+               "the state byte begins an aligned 64-bit word");
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define FWL_CT_STATE_SHIFT 56
+#else
+#define FWL_CT_STATE_SHIFT 0
+#endif
+static __always_inline void fwl_ct_mark(struct fwl_conn_value *v,
+                                        __u8 bits) {
+  if ((v->state & bits) != bits)
+    __sync_fetch_and_or((__u64 *)&v->state,
+                        (__u64)bits << FWL_CT_STATE_SHIFT);
+}
+
+static __always_inline void fwl_ct_unmark(struct fwl_conn_value *v,
+                                          __u8 bits) {
+  if (v->state & bits)
+    __sync_fetch_and_and((__u64 *)&v->state,
+                         ~((__u64)bits << FWL_CT_STATE_SHIFT));
+}
+
+// The marks the opener's segment with flags `tcp_fl` leaves on a TCP
+// entry, each atomic (`fwl_ct_mark`): `opening` (0x80) ends with its
+// first segment without SYN, its FIN (0x10) and a RST (0x04) are set.
+static __always_inline void fwl_ct_mark_opener(struct fwl_conn_value *v,
+                                               __u8 tcp_fl) {
+  if (!(tcp_fl & 0x02)) fwl_ct_unmark(v, 0x80);
+  if (tcp_fl & 0x01) fwl_ct_mark(v, 0x10);
+  if (tcp_fl & 0x04) fwl_ct_mark(v, 0x04);
+}
+
+// The marks the other side's segment leaves: its FIN (0x20), a RST.
+static __always_inline void fwl_ct_mark_answer(struct fwl_conn_value *v,
+                                               __u8 tcp_fl) {
+  if (tcp_fl & 0x01) fwl_ct_mark(v, 0x20);
+  if (tcp_fl & 0x04) fwl_ct_mark(v, 0x04);
+}
 """
 
 
@@ -8617,19 +8689,27 @@ static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
   return fwl_ct_anchor_marks(state, proto, tcp_fl);
 }
 
-// An anchor's `state` after the opener's segment with flags `tcp_fl`:
-// its marks (`fwl_ct_anchor_marks`), but a SYN alone on an anchor that
-// reads closed (a FIN each way, or a RST) is a new connection on the
-// tuple, the client's port used again before the collector took the
-// old one's anchor, and the anchor starts again as a SYN's does: left
-// closed, a quiet new connection's anchor, and then its mapping and
-// port, would go in seconds.
-static __always_inline __u8 fwl_ct_anchor_seen(__u8 state, __u8 proto,
-                                               __u8 tcp_fl) {
-  if (proto == IPPROTO_TCP && (tcp_fl & 0x12) == 0x02 &&
-      ((state & 0x30) == 0x30 || (state & 0x04)))
-    return 0x81;
-  return fwl_ct_anchor_marks(state, proto, tcp_fl);
+// An anchor after the opener's segment with flags `tcp_fl`: its marks
+// (`fwl_ct_anchor_marks`), each set atomically (`fwl_ct_mark_opener`:
+// the other side's are set on another CPU at once), but a SYN alone on
+// an anchor that reads closed (a FIN each way, or a RST) is a new
+// connection on the tuple, the client's port used again before the
+// collector took the old one's anchor, and the anchor starts again as
+// a SYN's does: left closed, a quiet new connection's anchor, and then
+// its mapping and port, would go in seconds. That reset is the
+// anchor's alone: where the Layer 7 park keeps a verdict on the same
+// key, the park reads the SYN itself, and the new connection is never
+// given the old one's verdict.
+static __always_inline void fwl_ct_anchor_seen(struct fwl_conn_value *v,
+                                               __u8 proto, __u8 tcp_fl) {
+  if (proto != IPPROTO_TCP) return;
+  __u8 state = v->state;
+  if ((tcp_fl & 0x12) == 0x02 &&
+      ((state & 0x30) == 0x30 || (state & 0x04))) {
+    v->state = 0x81;
+    return;
+  }
+  fwl_ct_mark_opener(v, tcp_fl);
 }
 
 // SNAT/masquerade egress: rewrite source -> new_saddr, fix L3 + L4
@@ -8704,7 +8784,7 @@ static __always_inline int fwl_snat_egress(
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
     // this is where its marks are made (fwl_ct_anchor_seen).
-    _ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);
+    fwl_ct_anchor_seen(_ct_ev, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
       .last_seen_ns = now, .packets = 1,
@@ -8806,7 +8886,7 @@ static __always_inline int fwl_dnat_ingress(
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
     // this is where its marks are made (fwl_ct_anchor_seen).
-    _ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);
+    fwl_ct_anchor_seen(_ct_ev, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
       .last_seen_ns = now, .packets = 1,
@@ -9048,8 +9128,7 @@ __attribute__((noinline)) int fwl_nat_mark_reply(struct xdp_md *ctx,
   };
   struct fwl_conn_value *a = bpf_map_lookup_elem(&conntrack, &ak);
   if (!a) return 0;
-  if (fl & 0x01) a->state |= 0x20;
-  if (fl & 0x04) a->state |= 0x04;
+  fwl_ct_mark_answer(a, fl);
   return 0;
 }
 
@@ -10428,10 +10507,14 @@ def _emit_parse_prelude(
           // without SYN from the side that opened a TCP flow ends
           // `opening` (0x80) -- it sends one only once the other side
           // has answered its SYN.
+          //
+          // Every mark here is set or cleared atomically
+          // (`fwl_ct_mark`): the other side's packets mark the same
+          // entry on another CPU at the same moment.
           if (_ct_rev)
-            _ct_v->state &= ~0x40;
+            fwl_ct_unmark(_ct_v, 0x40);
           else if (proto == IPPROTO_TCP && !tcp_syn)
-            _ct_v->state &= ~0x80;
+            fwl_ct_unmark(_ct_v, 0x80);
           // Teardown. `ct_state` is set to ESTABLISHED first and on
           // purpose: a RST and a FIN belong to the conversation they
           // end, so a rule admitting established traffic must admit
@@ -10443,7 +10526,7 @@ def _emit_parse_prelude(
               // the daemon's GC reads to reap the entry in seconds
               // instead of holding it for the full idle timeout. Not
               // 0x01/0x02: 0x01 is set on every entry when it is made.
-              _ct_v->state |= _ct_rev ? 0x20 : 0x10;
+              fwl_ct_mark(_ct_v, _ct_rev ? 0x20 : 0x10);
             }
             if (tcp_rst) {
               // Marked, NOT deleted, and the difference is a
@@ -10466,7 +10549,7 @@ def _emit_parse_prelude(
               // idle, so a connection that is still running survives
               // and a connection that really was reset goes in
               // seconds.
-              _ct_v->state |= 0x04;
+              fwl_ct_mark(_ct_v, 0x04);
             }
           }
         } else if (proto == IPPROTO_ICMP) {
@@ -10619,15 +10702,15 @@ def _emit_ct6_block(delivers: bool = False) -> str:
           _ct6_v->packets += 1;
           // `unreplied` and `opening`, as for IPv4.
           if (_ct6_rev)
-            _ct6_v->state &= ~0x40;
+            fwl_ct_unmark(_ct6_v, 0x40);
           else if (proto == IPPROTO_TCP && !tcp_syn)
-            _ct6_v->state &= ~0x80;
+            fwl_ct_unmark(_ct6_v, 0x80);
           // Teardown marks, as for IPv4 (see the IPv4 branch).
           if (proto == IPPROTO_TCP) {
             if (tcp_fin)
-              _ct6_v->state |= _ct6_rev ? 0x20 : 0x10;
+              fwl_ct_mark(_ct6_v, _ct6_rev ? 0x20 : 0x10);
             if (tcp_rst)
-              _ct6_v->state |= 0x04;
+              fwl_ct_mark(_ct6_v, 0x04);
           }
         } else if (proto == IPPROTO_ICMPV6 && !fwl_later) {
           ct_state = fwl_ct6_icmp_related(fwl_l4p, data_end) ? 2 : 0;
@@ -11530,7 +11613,8 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False,
       f"{indent}  if (ct_pend) {{\n"
       f"{indent}    struct fwl_conn_value *_ct_pv =\n"
       f"{indent}      bpf_map_lookup_elem(&{table}, &{key});\n"
-      f"{indent}    if (_ct_pv) _ct_pv->state &= ~0x{CT_UNDELIVERED:02x};\n"
+      f"{indent}    if (_ct_pv)\n"
+      f"{indent}      fwl_ct_unmark(_ct_pv, 0x{CT_UNDELIVERED:02x});\n"
       f"{indent}  }} else {{\n"
       f"{indent}    {insert}"
       f"{indent}  }}\n")
@@ -14942,7 +15026,7 @@ CT_PART
     // This box answering a flow a rule admitted is that flow's reply:
     // it is no longer `unreplied` (0x40), as after a reverse hit in a
     // rule's own probe.
-    if (v) v->state &= ~0x40;
+    if (v) fwl_ct_unmark(v, 0x40);
   }
   if (v) {
     // Refresh, never re-create. The GC ages on last_seen_ns, so an

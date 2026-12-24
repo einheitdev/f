@@ -158,7 +158,7 @@ inline constexpr std::array<std::string_view, 9> kRefusalReasons = {
     "not_held", "no_inject",   "not_terminated"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 42> kStatNames = {
+inline constexpr std::array<std::string_view, 43> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -200,7 +200,8 @@ inline constexpr std::array<std::string_view, 42> kStatNames = {
     "lookup_hit",
     "lookup_drop",
     "sealed",
-    "rule_moved"};
+    "rule_moved",
+    "syn_reheld"};
 
 /// The slot of `link_refused`, which the link guard counts.
 inline constexpr uint32_t kStatLinkRefused = 31;

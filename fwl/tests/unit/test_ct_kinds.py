@@ -138,7 +138,7 @@ class TestADatapathWithTheDefect:
     assert _statuses(path)["bpf"] == "fail"
 
   def test_one_whose_opener_never_ends_opening(self, monkeypatch):
-    _plant_c(monkeypatch, "_ct_v->state &= ~0x80;", ";")
+    _plant_c(monkeypatch, "fwl_ct_unmark(_ct_v, 0x80);", ";")
     assert _statuses(
       _DIR / "seq_the_openers_next_segment_ends_opening.pkt"
     )["bpf"] == "fail"
@@ -146,14 +146,14 @@ class TestADatapathWithTheDefect:
   def test_one_whose_reply_ends_opening(self, monkeypatch):
     _plant_c(monkeypatch,
              "else if (proto == IPPROTO_TCP && !tcp_syn)\n"
-             "            _ct_v->state &= ~0x80;",
-             "_ct_v->state &= ~0x80;")
+             "            fwl_ct_unmark(_ct_v, 0x80);",
+             "fwl_ct_unmark(_ct_v, 0x80);")
     assert _statuses(
       _DIR / "seq_a_syn_nobody_follows_up_stays_opening.pkt"
     )["bpf"] == "fail"
 
   def test_one_whose_reply_never_ends_unreplied(self, monkeypatch):
-    _plant_c(monkeypatch, "_ct_v->state &= ~0x40;", ";")
+    _plant_c(monkeypatch, "fwl_ct_unmark(_ct_v, 0x40);", ";")
     assert _statuses(
       _DIR / "seq_udp_is_unreplied_until_it_is_answered.pkt"
     )["bpf"] == "fail"
@@ -163,9 +163,9 @@ class TestADatapathWithTheDefect:
 
     def emit(*args, **kwargs):
       text = real(*args, **kwargs)
-      assert "_ct6_v->state &= ~0x80;" in text
-      return (text.replace("_ct6_v->state &= ~0x80;", ";")
-              .replace("_ct6_v->state &= ~0x40;", ";"))
+      assert "fwl_ct_unmark(_ct6_v, 0x80);" in text
+      return (text.replace("fwl_ct_unmark(_ct6_v, 0x80);", ";")
+              .replace("fwl_ct_unmark(_ct6_v, 0x40);", ";"))
     monkeypatch.setattr(emitter, "emit", emit)
     assert _statuses(
       _DIR / "seq_v6_opening_and_unreplied.pkt")["bpf"] == "fail"
@@ -177,7 +177,7 @@ class TestADatapathWithTheDefect:
   def test_an_anchor_that_is_only_made(self, monkeypatch):
     _plant_c(
       monkeypatch,
-      "_ct_ev->state = fwl_ct_anchor_seen(_ct_ev->state, proto, tcp_fl);",
+      "fwl_ct_anchor_seen(_ct_ev, proto, tcp_fl);",
       ";")
     assert _statuses(_ANCHOR_CASE)["bpf"] == "fail"
 

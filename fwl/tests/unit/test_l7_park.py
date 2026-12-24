@@ -14,8 +14,10 @@ no interface.
 import dataclasses
 import ipaddress
 import json
+import os
 import random
 import struct
+import threading
 
 import pytest
 
@@ -479,13 +481,44 @@ class TestHold:
 
 @_SKIP_NO_BPF
 class TestSynOnAnEntry:
-  def test_a_live_allowed_flow_is_not_repended(self, routed):
+  def test_an_allowed_flows_own_syn_again_is_not_repended(self, routed):
+    """A retransmission of the allowed connection's SYN (its ISN, no
+    FIN or RST seen) is that connection's: it passes, still allowed."""
     f = Flow(routed, C4, S4, 40010, 443)
     f.beat()
     f.send("S", seq=1)
     f.verdict(l7_abi.L7_ALLOW)
-    f.send("S", seq=77777, stat="syn_live", action=XdpAction.PASS)
+    f.send("S", seq=1, stat="syn_live", action=XdpAction.PASS)
     assert routed.ct(*f.key).l7_state == l7_abi.L7_ALLOW
+
+  def test_another_isn_on_a_live_allowed_flow_is_held(self, routed):
+    """A SYN with a new ISN on an allowed entry no FIN closed (a close
+    mark lost) is a new connection: held from its SYN, its hello copied
+    to f-l7 and dropped, never forwarded by the old verdict."""
+    f = Flow(routed, C4, S4, 40016, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.verdict(l7_abi.L7_ALLOW)
+    _, _, _, e = f.send("S", seq=77777, stat="syn_reheld",
+                        action=XdpAction.PASS)
+    assert (e.l7_state, e.l7_base, e.state) == (l7_abi.L7_PENDING, 77778,
+                                                0x81)
+    _, _, events, _ = f.send("PA", seq=77778, payload=HELLO,
+                             action=XdpAction.DROP, stat="copy")
+    assert [ev.kind for ev in events] == [l7_abi.KIND_PENDING]
+
+  @pytest.mark.parametrize("flags", ["FA", "RA"])
+  def test_its_isn_after_a_fin_or_rst_is_held_too(self, routed, flags):
+    """The ISN again after the client's FIN or RST is no retransmission
+    of the SYN: a new connection, held."""
+    f = Flow(routed, C4, S4, 40017 if flags == "FA" else 40018, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.verdict(l7_abi.L7_ALLOW)
+    f.send(flags, seq=500)
+    _, _, _, e = f.send("S", seq=1, stat="syn_reheld" if flags == "FA"
+                        else "syn", action=XdpAction.PASS)
+    assert e.l7_state == l7_abi.L7_PENDING
 
   def test_a_closed_allowed_flow_is(self, routed):
     f = Flow(routed, C4, S4, 40011, 443)
@@ -530,6 +563,51 @@ class TestSynOnAnEntry:
     _, _, _, e = f.send("S", seq=70000, stat="syn")
     assert (e.l7_state, e.l7_base, e.l7_released) == (l7_abi.L7_PENDING,
                                                       70001, 0)
+
+
+def _two_cpus() -> tuple[int, int] | None:
+  """Two CPUs this process may run on, or None."""
+  cpus = sorted(os.sched_getaffinity(0))
+  return (cpus[0], cpus[-1]) if len(cpus) >= 2 else None
+
+
+@_SKIP_NO_BPF
+@pytest.mark.skipif(_two_cpus() is None, reason="needs two CPUs")
+class TestMarksAcrossCpus:
+  """The close marks of one flow are written from both ends at once:
+  the client's segments on the CPU that sends them, the server's on
+  the one that receives them. A mark one CPU sets must not be undone
+  by another CPU's write of the byte it read before."""
+
+  def test_a_servers_fin_is_not_lost_to_the_clients_segments(self, routed):
+    a, b = _two_cpus()
+    f = Flow(routed, C4, S4, 40015, 443)
+    allowed = l7_abi.CtValue(state=0x01, l7_state=l7_abi.L7_ALLOW,
+                             l7_base=2, l7_rule=0)
+    ack = l7_bench.frame(C4, S4, 40015, 443, seq=200, ack=9, flags="A")
+    fin = l7_bench.frame(S4, C4, 443, 40015, seq=9, ack=200, flags="FA")
+    stop = threading.Event()
+
+    def client():
+      os.sched_setaffinity(0, {a})
+      while not stop.is_set():
+        routed.run_many(ack, 20000)
+
+    t = threading.Thread(target=client)
+    os.sched_setaffinity(0, {b})
+    t.start()
+    lost = 0
+    try:
+      for _ in range(3000):
+        routed.ct_put(*f.key, allowed)
+        routed.run(fin, 0)
+        if not routed.ct(*f.key).state & 0x20:
+          lost += 1
+    finally:
+      stop.set()
+      t.join()
+      os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
+    assert lost == 0, f"{lost} of 3000 server FINs lost"
 
 
 @_SKIP_NO_BPF

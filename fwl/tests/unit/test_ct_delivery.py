@@ -79,7 +79,7 @@ class TestTheObjects:
     c = _object("tc_egress")
     assert "__u8 ct_pend = 0;" in c
     assert "_ct_v->state & 0x08" in c
-    assert "_ct_pv->state &= ~0x08;" in c
+    assert "fwl_ct_unmark(_ct_pv, 0x08);" in c
     assert "0x08," not in c
 
 class TestTheCorpus:
@@ -157,7 +157,8 @@ class TestTheCorpus:
 
     def create(indent="    ", ct6=False, hook=None):
       out = real(indent, ct6, hook)
-      return out.replace("_ct_pv->state &= ~0x08;", "_ct_pv->packets += 0;")
+      return out.replace("fwl_ct_unmark(_ct_pv, 0x08);",
+                         "_ct_pv->packets += 0;")
     monkeypatch.setattr(emitter, "_emit_ct_create", create)
     statuses = _run(path)
     assert statuses["interpreter"] == "pass", statuses
