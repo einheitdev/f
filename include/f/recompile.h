@@ -83,7 +83,7 @@ struct RecompileFacts {
   bool bundle_from_source = false;
   /// The running bundle is a fallback the bundle guard chose.
   bool degraded = false;
-  /// The running bundle's `fwl_version`; empty before 0.19.
+  /// The running bundle's `fwl_version`; empty before 0.18.2.
   std::string bundle_compiler;
   /// `fwl --version`, or the reason it could not be asked.
   std::expected<std::string, std::string> installed;
