@@ -250,6 +250,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -257,6 +258,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PEERS = os.path.join(HERE, "l7", "l7_peers.py")
+sys.path.insert(0, os.path.join(HERE, "l7"))
+# pylint: disable=wrong-import-position
+import churn  # noqa: E402
 # fwd pins the park's tally here, by name (fd.yaml `pin_path`).
 STATS_PIN = "/sys/fs/bpf/f/fwl_l7_stats"
 PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
@@ -304,7 +308,7 @@ zone wan = [wan0]
 
 @xdp(lan)
 masquerade if pkt.src_ip in [10.0.0.0/24]
-drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+drop if pkt.dst_port in [443, 4443, 8443] and tls.sni ends_with ".bad.example"
 drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
 drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
 allow if pkt.dst_ip6 in [fd00:b::/64]
@@ -1149,24 +1153,27 @@ class Bench:
       sh(f"tc qdisc del dev {dev} clsact")
     shutil.rmtree(os.path.join(self.pin, "f"), ignore_errors=True)
 
-  def start_l7(self, *extra):
+  def start_l7(self, *extra, log_level="debug"):
     """f-l7 as nobody, with no capability, connected and handed off."""
     self.stop_l7()
     self.l7_log = os.path.join(self.work, "f-l7.log")
+    # This start's own lines: a restart's log goes on after the last's.
+    start = len(self.l7_text())
     log = open(self.l7_log, "a", encoding="utf-8")
     self.l7 = subprocess.Popen(
         ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
          "--inh-caps=-all", "--bounding-set=-all", "--no-new-privs",
          self.args.f_l7, "--socket", "/run/f/l7.sock", "--stats",
-         self.stats, "--log-level", "debug"] + list(extra),
+         self.stats, "--log-level", log_level] + list(extra),
         stdout=log, stderr=subprocess.STDOUT)
     for _ in range(60):
-      if "handoff taken" in self.l7_text() or self.l7.poll() is not None:
+      if ("handoff taken" in self.l7_text()[start:] or
+          self.l7.poll() is not None):
         break
       time.sleep(0.1)
     # The heartbeat is in before a held flow needs it.
     time.sleep(0.3)
-    return "handoff taken" in self.l7_text()
+    return "handoff taken" in self.l7_text()[start:]
 
   def l7_text(self):
     """f-l7's log so far."""
@@ -5079,6 +5086,141 @@ def scenario_natmove(b):
         b.l7_text()[-2000:])
 
 
+# The churn server's port (`churn`), which the pods' rule by name holds.
+CHURN_PORT = 4443
+CHURN = os.path.join(HERE, "l7", "churn.py")
+CONNTRACK_PIN = "/sys/fs/bpf/f/conntrack"
+# `l7_state` of an entry allowed by name (fwl/fwl/l7_abi.py L7_ALLOW).
+_L7_ALLOW = 2
+
+
+def unclosed_allowed(port):
+  """The IPv4 conntrack entries to `port` that are allowed by name and
+  not closed (neither both FINs nor a RST marked): once every
+  connection is over, each is a close mark the datapath lost."""
+  lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+  fd = lib.bpf_obj_get(CONNTRACK_PIN.encode())
+  if fd < 0:
+    return None
+  key = (ctypes.c_ubyte * 16)()
+  nxt = (ctypes.c_ubyte * 16)()
+  val = (ctypes.c_ubyte * 24)()
+  out = []
+  prev = None
+  while lib.bpf_map_get_next_key(fd, prev, ctypes.byref(nxt)) == 0:
+    ctypes.memmove(key, nxt, 16)
+    prev = ctypes.byref(key)
+    if lib.bpf_map_lookup_elem(fd, ctypes.byref(key),
+                               ctypes.byref(val)) != 0:
+      continue
+    k, v = bytes(key), bytes(val)
+    sport, dport = struct.unpack_from("<HH", k, 8)
+    state, l7_state = v[16], v[17]
+    closed = (state & 0x30) == 0x30 or state & 0x04
+    if dport == port and l7_state == _L7_ALLOW and not closed:
+      out.append({"sport": sport, "state": state})
+  os.close(fd)
+  return out
+
+
+def run_churn(b, server):
+  """Short connections by the thousand on reused 4-tuples: from the
+  client to `server`'s churn port, a refused name beside an allowed one
+  (`churn.py`), f-l7 with all four workers. None naming the refused
+  name is answered, and no allowed entry is left unclosed."""
+  secs = b.args.churn_seconds
+  print(f"churn: {secs:.0f} s of short connections from the client, a "
+        "refused name beside an allowed one to one server, on "
+        f"{b.args.churn_ports} client ports")
+  counts = os.path.join(b.work, "churn-counts")
+  srv = b.server.popen(
+      [sys.executable, CHURN, "server", str(CHURN_PORT), "x.bad.example",
+       counts, "--procs", "6"] + (["--stream"] if b.args.churn_stream
+                                  else []),
+      stdout=subprocess.PIPE, text=True)
+  srv.stdout.readline()
+  lo = 40000
+  # The client's own namespace: every tuple carries connection after
+  # connection, as a busy client's do.
+  b.client.run("sysctl -qw net.ipv4.ip_local_port_range="
+               f"'{lo} {lo + b.args.churn_ports - 1}'", check_rc=True)
+  # f-l7 at its default log level (a debug line a connection would be
+  # what it spends its time on), and with all four rings' workers.
+  check("f-l7 restarted with four workers",
+        b.start_l7("--workers", "4", log_level="info"), b.l7_text()[-2000:])
+  park0, l7_0 = b.park_stats(), b.counters()
+  r = b.client.run(" ".join([
+      "timeout", str(int(secs) + 60), sys.executable, CHURN, "client",
+      server, str(CHURN_PORT), "www.ok.example", "x.bad.example",
+      "--seconds", str(secs), "--procs", str(b.args.churn_procs),
+      "--threads", "8"] + (["--stream"] if b.args.churn_stream else [])))
+  try:
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    res = {"error": r.stdout[-2000:] + r.stderr[-2000:]}
+  # Every connection over, the last FINs and ACKs through.
+  time.sleep(2)
+  park1, l7_1 = b.park_stats(), b.counters()
+  srv.terminate()
+  srv.wait()
+  seen = churn.server_counts(counts)
+  b.client.run("sysctl -qw net.ipv4.ip_local_port_range='32768 60999'")
+  b.start_l7()
+  # Every slot that moved.
+  park = {k: park1[k] - park0.get(k, 0) for k in park1
+          if park1[k] != park0.get(k, 0)}
+  l7d = {k: l7_1.get(k, 0) - l7_0.get(k, 0) for k in
+         ("allowed", "denied", "cap_global", "cap_source", "deadline")}
+  # What else f-l7 counted.
+  l7_more = {k: v - l7_0.get(k, 0) for k, v in l7_1.items()
+             if isinstance(v, int) and v != l7_0.get(k, 0) and k not in l7d}
+  unclosed = unclosed_allowed(CHURN_PORT)
+  bad, ok = res.get("bad", {}), res.get("ok", {})
+  print(f"  refused name: {bad}")
+  print(f"  allowed name: {ok}")
+  print(f"  park: {park}")
+  print(f"  f-l7: {l7d} {l7_more}  server read: {seen}")
+  print("  allowed entries left unclosed (lost close marks): "
+        f"{None if unclosed is None else len(unclosed)}")
+  check("the client ran", "error" not in res and bad.get("sent", 0) > 0 and
+        ok.get("answered", 0) > 0, res)
+  check("no connection naming the refused name is answered",
+        bad.get("answered", 0) == 0 and not res.get("leaks"),
+        res.get("leaks"))
+  check("the server never read a refused hello", seen["bad_read"] == 0,
+        seen)
+  # f-l7 refuses what is past its caps, and a heartbeat late under the
+  # load leaves held connections to the fail mode, which resets them
+  # (`unavailable_drop`): both fail closed. An allowed connection is
+  # answered unless one of them refused it.
+  refused = (l7d["cap_global"] + l7d["cap_source"] + l7d["deadline"] +
+             park.get("unavailable_drop", 0))
+  check("every allowed connection is answered, or refused closed at "
+        "f-l7's caps or while it was late",
+        ok.get("sent", 0) - ok.get("answered", 0) <= refused, (ok, l7d))
+  check("no allowed entry is left unclosed (no close mark lost)",
+        unclosed == [], unclosed[:10] if unclosed else unclosed)
+
+
+def churn_args(ap):
+  """`run_churn`'s options, on `ap`."""
+  ap.add_argument("--churn-seconds", type=float, default=60,
+                  help="how long `churn` opens connections")
+  ap.add_argument("--churn-procs", type=int, default=6,
+                  help="`churn`'s client processes (8 threads each)")
+  ap.add_argument("--churn-ports", type=int, default=200,
+                  help="the pod's client ports in `churn`")
+  ap.add_argument("--churn-plain", dest="churn_stream",
+                  action="store_false",
+                  help="`churn` without the client's bytes while the "
+                  "server closes (churn.py --stream)")
+
+
+def scenario_churn(b):
+  """Short connections by the thousand on reused 4-tuples, through the
+  gateway's park (`run_churn`)."""
+  run_churn(b, SERVER4)
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -5115,6 +5257,7 @@ SCENARIOS = {
     "reload": scenario_reload,
     "decided": scenario_decided,
     "natmove": scenario_natmove,
+    "churn": scenario_churn,
 }
 EXTRA = {"debug": scenario_debug}
 
@@ -5152,6 +5295,7 @@ def main():
                   "fwd runs its program there in generic XDP: what "
                   "`kernelfwd` checks then is f-l7's frames entering it "
                   "sealed")
+  churn_args(ap)
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()

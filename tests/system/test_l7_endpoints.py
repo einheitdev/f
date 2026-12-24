@@ -89,6 +89,7 @@ sys.path.insert(0, HERE)
 # pylint: disable=wrong-import-position
 import test_l7_gateway as gw  # noqa: E402
 
+
 PEERS = gw.PEERS
 PKTCMP = gw.PKTCMP
 MARK = gw.MARK
@@ -126,7 +127,7 @@ endpoints uplink { source_check = off masquerade = cluster \
 masquerade6 = cluster6 }
 
 @tc_ingress(pods)
-drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+drop if pkt.dst_port in [443, 4443, 8443] and tls.sni ends_with ".bad.example"
 drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
 allow if pkt.dst_port == 443 and tls.sni == "www.ok.example"
 allow if pkt.endpoint in senders
@@ -820,6 +821,11 @@ def scenario_decided(b):
         b.l7_text()[-2000:])
 
 
+def scenario_churn(b):
+  """Short connections by the thousand on reused 4-tuples, at the pod's
+  veth (`gw.run_churn`)."""
+  gw.run_churn(b, SERVER4)
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -834,6 +840,7 @@ SCENARIOS = {
     "boxegress": scenario_boxegress,
     "reload": scenario_reload,
     "decided": scenario_decided,
+    "churn": scenario_churn,
 }
 
 
@@ -845,6 +852,7 @@ def main():
                   default=os.path.join(HERE, "../../build/f-l7"))
   ap.add_argument("--fwl-root", default=os.path.join(HERE, "../../fwl"))
   ap.add_argument("--only", nargs="*", default=None)
+  gw.churn_args(ap)
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()
