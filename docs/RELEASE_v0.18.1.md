@@ -35,7 +35,24 @@ No policy, value or setting changes. The fix is in the program that `fwl` compil
 
 ### Kubernetes
 
-- **`kubectl f install` of this release's `kubectl f`**, `helm upgrade --version 0.18.1` with your values file, or this release's `deploy/k8s/f-cni.yaml`. Each node's agent compiles the node's policy again by itself when its pod starts, so there is no second step. The only change to the objects is the images' tags.
+- **Correction (2026-12-24): on Kubernetes the upgrade alone does not put the fix in force.** These notes first said each node's agent compiles the node's policy again when its pod starts. It does not: a new f pod's agent adopts the bundle the old agent compiled, kept on the node's `/var/lib/f`, and compiles only when the policy's text changes. A cluster upgraded from 0.18.0 keeps 0.18.0's datapath, with the fault, and restarting the f pods does not change that. Checked on kind after `helm upgrade` to 0.18.1 and after `kubectl -n kube-system rollout restart ds/f`. [0.18.2](https://github.com/einheitdev/f/releases) compiles again by itself after an upgrade; until you can take it, upgrade as below and then run the step after it.
+- **`kubectl f install` of this release's `kubectl f`**, `helm upgrade --version 0.18.1` with your values file, or this release's `deploy/k8s/f-cni.yaml`. The only change to the objects is the images' tags. Then, once the DaemonSet has rolled, make each node's agent compile the policy again:
+
+  ```sh
+  for pod in $(kubectl -n kube-system get pods \
+      -l app.kubernetes.io/name=f -o name); do
+    kubectl -n kube-system exec "$pod" -c agent -- python3 -c '
+  import json, os, signal
+  p = "/var/lib/f/agent/loaded.json"
+  d = json.load(open(p))
+  d["text_hash"] = "compile-again"
+  with open(p, "w") as f:
+    json.dump(d, f)
+  os.kill(1, signal.SIGTERM)'
+  done
+  ```
+
+  This restarts only each node's `agent` container (its restart count goes up by one); `fd` and `f-l7` keep running. The new agent compiles the node's policy with 0.18.1's `fwl` and swaps it in as for a policy change, so no connection is dropped. `kubectl -n kube-system logs <pod> -c agent | grep "policy: loaded"` shows a load after the restart on each node. Checked on kind: before it, a new connection's SYN on an allowed connection's open tuple was taken for the old one's (`syn_live`) and its ClientHello for a refused name went through unread; after it, the same test was held and refused on every node (`syn_reheld` 5, 5 denied). A node set up after the upgrade, and any policy change after it, need nothing more.
 - **Verified on kind**, applying this release's manifest with release-built images over 0.18.0 as released, natively routed (roll 29.5 s) and on a dual-stack WireGuard cluster (28.6 s): streams through a ClusterIP, to a pod's address and through a NodePort from outside the cluster, in both families, ran through the roll with no connection lost and no pause over 0.11 s, and every new connection from the roll on was answered (1,794 and 1,782).
 
 ### Rolling back
