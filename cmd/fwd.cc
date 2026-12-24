@@ -126,6 +126,11 @@ auto RunEngine(const std::string& sock_addr,
     engine.watcher.fwl_path = cfg.watch_fwl;
   }
 
+  // A bundle compiled by another fwl is compiled again once the
+  // datapath is up (f/recompile.h), unless an update waiting to be
+  // confirmed holds it: f-update's state says so.
+  engine.update_state_path = std::string(f::kUpdateStatePath);
+
   // The polling thread on top of it: recompile and reload when the
   // source file's contents change.
   if (cfg.watch_enabled) {

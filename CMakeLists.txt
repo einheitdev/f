@@ -437,6 +437,7 @@ add_library(libf-engine STATIC
   src/l7_status.cc
   src/l7_term.cc
   src/libbpf_log.cc
+  src/recompile.cc
   src/reload.cc
   src/components.cc
   src/egress_mgr.cc

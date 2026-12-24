@@ -36,6 +36,7 @@
 #include "f/observe.h"
 #include "f/route_mgr.h"
 #include "f/protocol.h"
+#include "f/recompile.h"
 #include "f/tables.h"
 #include "f/types.h"
 #include "f/watcher.h"
@@ -193,6 +194,14 @@ struct Engine {
   /// went (f/observe.h): `fctl status`'s `reloads`, which f-agent
   /// exports as metrics.
   ReloadStats reloads;
+
+  /// The policy compiled again by the installed fwl when the running
+  /// bundle was compiled by another (f/recompile.h): looked at once the
+  /// datapath is up, and again while it waits. `fctl status` reports it.
+  RecompileStatus recompile;
+  /// f-update's state, read for an update waiting to be confirmed
+  /// (kUpdateStatePath for the daemon). Empty: none (tests).
+  std::string update_state_path;
 
   /// The policy's drop events (f/drop_events.h): the ring's consumer,
   /// rebound to the running bundle's ring every turn of the loop, and

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -25,6 +26,7 @@
 
 #include "f/bundle_guard.h"
 #include "f/engine.h"
+#include "f/rules.h"
 #include "f/xdp_ownership.h"
 
 extern char** environ;
@@ -245,6 +247,61 @@ auto RunCompiler(std::string_view fwl_path,
   }
 
   return stdout_buf;
+}
+
+auto FwlVersion(std::string_view fwl_path)
+    -> std::expected<std::string, std::string> {
+  std::string fwl(fwl_path);
+  std::vector<char*> argv{fwl.data(), const_cast<char*>("--version"),
+                          nullptr};
+  int out[2] = {-1, -1};
+  if (pipe(out) != 0) {
+    return std::unexpected(std::format("pipe: {}", strerror(errno)));
+  }
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclose(&actions, out[0]);
+  posix_spawn_file_actions_addclose(&actions, out[1]);
+  pid_t pid = 0;
+  const int rc = posix_spawnp(&pid, fwl.c_str(), &actions, nullptr,
+                              argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(out[1]);
+  if (rc != 0) {
+    close(out[0]);
+    return std::unexpected(std::format("spawn {}: {}", fwl, strerror(rc)));
+  }
+  std::string text;
+  char chunk[512];
+  ssize_t n;
+  while ((n = read(out[0], chunk, sizeof(chunk))) > 0 && text.size() < 4096) {
+    text.append(chunk, static_cast<size_t>(n));
+  }
+  close(out[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r' ||
+                           text.back() == ' ')) {
+    text.pop_back();
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return std::unexpected(std::format(
+        "{} --version exited {}{}", fwl,
+        WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+        text.empty() ? std::string() : ": " + text.substr(0, 200)));
+  }
+  // The version is the last line: anything a Python warning printed
+  // before it is not part of it.
+  if (const auto nl = text.rfind('\n'); nl != std::string::npos) {
+    text = text.substr(nl + 1);
+  }
+  if (text.empty() || text.find(' ') != std::string::npos) {
+    return std::unexpected(std::format(
+        "{} --version printed no version ('{}')", fwl, text.substr(0, 200)));
+  }
+  return text;
 }
 
 auto RevertPolicy(Engine& e, const std::string& version)
@@ -684,7 +741,14 @@ auto LoadCompiledBundle(Engine& e, std::string_view version)
   return r;
 }
 
-auto ReloadFromSource(Engine& e, Acceptance acceptance)
+namespace {
+
+/// What ReloadFromSource and RecompileRunning share: compile the
+/// configured source into a new bundle directory and install it. With
+/// `expect_sha256`, the new bundle is installed only when the policy
+/// text it records is that one; a recompile cleans up after itself.
+auto CompileAndInstall(Engine& e, Acceptance acceptance,
+                       std::optional<std::string> expect_sha256)
     -> std::expected<ReloadResult, Error<ReloadError>> {
   if (e.watcher.source_path.empty()
       || e.watcher.compiled_dir.empty()) {
@@ -704,6 +768,15 @@ auto ReloadFromSource(Engine& e, Acceptance acceptance)
         std::format("mkdir {}: {}",
                     bundle_dir.string(), ec.message()));
   }
+  // A recompile that does not go live leaves no directory behind: the
+  // retention sweep orders bundles by name, and a refused one would
+  // push a bundle that ran out of the kept set.
+  const bool recompile = expect_sha256.has_value();
+  auto discard = [&] {
+    if (!recompile) return;
+    std::error_code ignored;
+    std::filesystem::remove_all(bundle_dir, ignored);
+  };
 
   spdlog::info("reload: compiling {} -> {}",
                e.watcher.source_path, bundle_dir.string());
@@ -722,6 +795,7 @@ auto ReloadFromSource(Engine& e, Acceptance acceptance)
     out.compile_failed = true;
     out.error = compiled.error().message;
     RecordReload(e.reloads, out, WallSeconds());
+    discard();
     return std::unexpected(compiled.error());
   }
   // The policy compiles and will load; what the compiler warned of
@@ -731,12 +805,58 @@ auto ReloadFromSource(Engine& e, Acceptance acceptance)
     spdlog::warn("reload: the compiler warns: {}", w);
   }
 
+  if (recompile) {
+    // The text this compile read, by fwl's own digest of it, against
+    // the running bundle's. Compared after the compile rather than by
+    // hashing the files here, so a policy directory is weighed the way
+    // fwl assembles it and there is one definition of the digest.
+    PolicySource fresh;
+    if (auto txt = ReadFileAll(bundle_dir / "manifest.json"); txt) {
+      fresh = ParsePolicySource(json::parse(*txt, nullptr, false));
+    }
+    if (!fresh.known || fresh.sha256 != *expect_sha256) {
+      discard();
+      return MakeError(
+          ReloadError::kSourceChanged,
+          std::format("{} is not the policy text the running bundle was "
+                      "compiled from (sha256 {} now, {} running): it "
+                      "was changed and not reloaded. Nothing was "
+                      "loaded; `einheit-f reload firewall` compiles "
+                      "and loads it",
+                      e.watcher.source_path,
+                      fresh.known ? fresh.sha256.substr(0, 12)
+                                  : std::string("unknown"),
+                      expect_sha256->substr(0, 12)));
+    }
+  }
+
   const auto t1 = Clock::now();
   auto installed = InstallBundle(e, version, acceptance);
   out.load_ms = MsSince(t1);
-  if (!installed) out.error = installed.error().message;
+  if (!installed) {
+    out.error = installed.error().message;
+    discard();
+  }
   RecordReload(e.reloads, out, WallSeconds());
   return installed;
+}
+
+}  // namespace
+
+auto ReloadFromSource(Engine& e, Acceptance acceptance)
+    -> std::expected<ReloadResult, Error<ReloadError>> {
+  return CompileAndInstall(e, acceptance, std::nullopt);
+}
+
+auto RecompileRunning(Engine& e, std::string_view running_sha256)
+    -> std::expected<ReloadResult, Error<ReloadError>> {
+  if (running_sha256.empty()) {
+    return MakeError(ReloadError::kSourceChanged,
+                     "the running bundle records no policy text, so a "
+                     "recompile could not show it compiled the same one");
+  }
+  return CompileAndInstall(e, Acceptance::kAccepted,
+                           std::string(running_sha256));
 }
 
 }  // namespace f
