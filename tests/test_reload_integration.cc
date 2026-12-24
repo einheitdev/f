@@ -214,6 +214,37 @@ TEST_F(ReloadIntegrationTest, ARevertPutsCurrentBackWhereItWas) {
   EXPECT_EQ(fs::read_symlink(compiled_ / "current").string(), was);
 }
 
+TEST_F(ReloadIntegrationTest, ARecompileOfTheSameTextGoesLiveAndSaysFromWhat) {
+  // fwd's start on a bundle another fwl compiled (f/recompile.h): the
+  // same text compiled again goes live, `current` moves to it, and it
+  // names the bundle it was compiled from; an edited text does not.
+  WriteFile(source_, "@xdp(lo)\ndefault drop\n");
+  auto first = ReloadFromSource(*engine_);
+  if (!first) {
+    GTEST_SKIP() << "cannot attach XDP here: " << first.error().message;
+  }
+  const auto was = fs::read_symlink(compiled_ / "current").string();
+  const auto sha = engine_->zone_bundle.policy_source.sha256;
+  ASSERT_FALSE(sha.empty());
+  EXPECT_FALSE(engine_->zone_bundle.compiler_version.empty());
+
+  auto again = RecompileRunning(*engine_, sha, was);
+  ASSERT_TRUE(again.has_value()) << again.error().message;
+  const auto now = fs::read_symlink(compiled_ / "current").string();
+  EXPECT_NE(now, was);
+  EXPECT_EQ(now, again->version);
+  std::string origin;
+  std::ifstream(compiled_ / now / kRecompiledFromFile) >> origin;
+  EXPECT_EQ(origin, was);
+  EXPECT_EQ(engine_->zone_bundle.policy_source.sha256, sha);
+
+  WriteFile(source_, "@xdp(lo)\nallow\n");
+  auto edited = RecompileRunning(*engine_, sha, now);
+  ASSERT_FALSE(edited.has_value());
+  EXPECT_EQ(edited.error().code, ReloadError::kSourceChanged);
+  EXPECT_EQ(fs::read_symlink(compiled_ / "current").string(), now);
+}
+
 TEST_F(ReloadIntegrationTest, Tier1SourceProducesBundle) {
   // v0.4 unified compilation: every source produces per-zone
   // BPF objects (`<zone>.bpf.o`) plus a bundle manifest. Bundle
