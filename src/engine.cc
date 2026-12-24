@@ -614,7 +614,10 @@ auto RecompileDepsFor(Engine& e) -> RecompileDeps {
                : e.guard_status.running;
   };
   d.recompile = [&e]() -> std::expected<RecompileDone, RecompileRefused> {
-    auto r = RecompileRunning(e, e.zone_bundle.policy_source.sha256);
+    const std::string from = e.guard_status.running.empty()
+                                 ? CurrentVersion(e.watcher.compiled_dir)
+                                 : e.guard_status.running;
+    auto r = RecompileRunning(e, e.zone_bundle.policy_source.sha256, from);
     if (!r) {
       return std::unexpected(RecompileRefused{
           .source_changed = r.error().code == ReloadError::kSourceChanged,
