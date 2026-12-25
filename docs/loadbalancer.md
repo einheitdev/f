@@ -93,7 +93,7 @@ The pool's `status` holds `total`, `used`, `free`, and `problem`: what is wrong 
 
 What a Service may ask for:
 
-- **An address**: the annotation `f.einheit.dev/lb-address: 192.168.1.245` (for a dual-stack Service one address per family, comma-separated), or `spec.loadBalancerIP`. It must be in a pool the Service may use and free; otherwise the Service gets no address and an Event says why. It is never given another address instead.
+- **An address**: the annotation `f.einheit.dev/lb-address: 192.168.1.245` (for a dual-stack Service one address per family, comma-separated), or `spec.loadBalancerIP`. It must be in a pool the Service may use and free; otherwise the Service gets no address and an Event says why. It is never given another address instead. A Gateway of f's asks with its `spec.addresses`, which f writes into this annotation on the Gateway's Service ([kubernetes.md § Gateway API](kubernetes.md#gateway-api-tls-passthrough)).
 - **A pool**: `f.einheit.dev/lb-pool: lan`.
 - **Both families**: `spec.ipFamilies` decides. A dual-stack Service gets one address of each family, from the same pool or from two. With `ipFamilyPolicy: RequireDualStack` it gets both or none; otherwise what there is, and an Event names the family that is missing.
 
