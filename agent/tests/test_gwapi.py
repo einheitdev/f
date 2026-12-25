@@ -449,8 +449,10 @@ def test_the_conformance_suite_s_static_addresses_in_its_three_steps():
   acc, prog = cond(st, "Accepted"), cond(st, "Programmed")
   assert (acc["status"], acc["reason"]) == ("True", "Accepted")
   assert (prog["status"], prog["reason"]) == ("False", "AddressNotUsable")
-  assert "198.51.100.1" in prog["message"]
-  assert "192.0.2.10" in prog["message"]
+  # Both reasons: the allocator's for the first, f's for the second.
+  assert prog["message"].startswith(
+    "spec.addresses: 198.51.100.1 is in no LoadBalancerPool")
+  assert "192.0.2.10: a Gateway of f's gets one IPv4" in prog["message"]
   assert [str(ip) for ip in p.requests["app/gw"].ips] == ["198.51.100.1"]
   assert sorted(p.ports["app/gw"]) == [443]
   # The usable one alone: programmed, with it as the one address.

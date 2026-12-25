@@ -685,13 +685,13 @@ def _programmed(gen, class_ok, any_ok, addresses, ready, request,
     return _cond("Programmed", False, "Invalid",
                  "no listener is one f serves (TLS, Passthrough), so f "
                  "gives the Gateway no address", gen)
-  if request.unusable:
-    return _cond("Programmed", False, "AddressNotUsable",
-                 "spec.addresses: " + "; ".join(request.unusable), gen)
   reason, message = lb_pending or ("", "")
+  unusable = list(request.unusable)
   if request.ips and reason in LB_UNUSABLE:
+    unusable.insert(0, message)
+  if unusable:
     return _cond("Programmed", False, "AddressNotUsable",
-                 "spec.addresses: " + message, gen)
+                 "spec.addresses: " + "; ".join(unusable), gen)
   missing = [str(ip) for ip in request.ips
              if str(ip) not in [_canonical(a) for a in addresses]]
   if missing:

@@ -179,13 +179,16 @@ def main():
     (pathlib.Path(src) / "base" / "manifests.yaml").read_text())
   (work / "overlay" / "base" / "manifests.yaml").write_text(text)
   print(f"{n} base Gateways left out of the readiness checks", flush=True)
+  over = work / "overlay" / STATIC_MANIFEST
   if args.static_tls_listener:
-    over = work / "overlay" / STATIC_MANIFEST
     over.parent.mkdir(parents=True, exist_ok=True)
     over.write_text(static_tls_listener(
       (pathlib.Path(src) / STATIC_MANIFEST).read_text()))
     print("GatewayStaticAddresses' listener made TLS Passthrough: not "
           "the suite's test", flush=True)
+  elif over.exists():
+    # An earlier run's change, not this one's.
+    over.unlink()
   go(work, env, "mod", "tidy")
   r = subprocess.run(
     ["go", "test", "-v", "-timeout", "60m", "-run",
