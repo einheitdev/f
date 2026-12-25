@@ -388,3 +388,157 @@ def test_transition_times_are_kept_while_a_condition_holds():
   assert not gwapi.same_status(flipped, have)
   out = gwapi.stamp_conditions(flipped, have, "now")
   assert out["conditions"][0]["lastTransitionTime"] == "now"
+
+# -- spec.addresses ----------------------------------------------------------
+
+def with_addresses(gw, *entries):
+  return dict(gw, spec=dict(gw["spec"], addresses=list(entries)))
+
+def test_spec_addresses_are_read_as_the_gateway_api_types_them():
+  gw = with_addresses(
+    gateway("gw", [listener("a")]),
+    {"value": "192.0.2.10"},
+    {"type": "IPAddress", "value": "2001:db8::10"},
+    {"type": "IPAddress", "value": "192.0.2.11"},
+    {"type": "IPAddress"},
+    {"type": "Hostname", "value": "gw.example.com"},
+    {"type": "test/fake-invalid-type", "value": "x"},
+    {"value": "192.0.2.12", "routability": "Cluster"},
+    {"value": "not-an-ip"})
+  r = gwapi.address_request(gw, {4, 6})
+  assert [str(ip) for ip in r.ips] == ["192.0.2.10", "2001:db8::10"]
+  assert r.families == (4, 6)
+  assert len(r.unsupported) == 3
+  assert "Hostname" in r.unsupported[0]
+  assert "test/fake-invalid-type" in r.unsupported[1]
+  assert "routability" in r.unsupported[2]
+  assert len(r.unusable) == 2
+  assert "192.0.2.11" in r.unusable[0] and "192.0.2.10" in r.unusable[0]
+  assert "not-an-ip" in r.unusable[1]
+  # A family the cluster has not.
+  r = gwapi.address_request(gw, {4})
+  assert [str(ip) for ip in r.ips] == ["192.0.2.10"]
+  assert any("no IPv6" in m for m in r.unusable)
+  assert gwapi.address_request(gateway("gw", [])) == gwapi.AddressRequest()
+
+def test_the_conformance_suite_s_static_addresses_in_its_three_steps():
+  # GatewayStaticAddresses: an address of a type f does not take, one it
+  # cannot use, one it can; the suite removes them one at a time.
+  invalid = {"type": "test/fake-invalid-type", "value": "fake address"}
+  unusable = {"type": "IPAddress", "value": "198.51.100.1"}
+  usable = {"type": "IPAddress", "value": "192.0.2.10"}
+  base = gateway("gw", [listener("a")])
+  gw = with_addresses(base, invalid, unusable, usable)
+  p = run([gw], [], addresses={"app/gw": ["192.0.2.10"]},
+          ready={"app/gw": 2})
+  st = p.gateways["app/gw"]["conditions"]
+  acc = cond(st, "Accepted")
+  assert (acc["status"], acc["reason"]) == ("False", "UnsupportedAddress")
+  assert "test/fake-invalid-type" in acc["message"]
+  assert cond(st, "Programmed")["status"] == "False"
+  # Not accepted: no Service.
+  assert "app/gw" not in p.ports
+  # The unusable address is the IPv4 one asked first; f's allocator
+  # says it is in no pool.
+  gw = with_addresses(base, unusable, usable)
+  pending = {"app/gw": ("AddressNotInPool", "198.51.100.1 is in no "
+                        "LoadBalancerPool this Service may use")}
+  p = gwapi.plan([CLASS], [gw], [], [], {}, [], {}, {}, {}, {},
+                 lb_pending=pending)
+  st = p.gateways["app/gw"]["conditions"]
+  acc, prog = cond(st, "Accepted"), cond(st, "Programmed")
+  assert (acc["status"], acc["reason"]) == ("True", "Accepted")
+  assert (prog["status"], prog["reason"]) == ("False", "AddressNotUsable")
+  assert "198.51.100.1" in prog["message"]
+  assert "192.0.2.10" in prog["message"]
+  assert [str(ip) for ip in p.requests["app/gw"].ips] == ["198.51.100.1"]
+  assert sorted(p.ports["app/gw"]) == [443]
+  # The usable one alone: programmed, with it as the one address.
+  gw = with_addresses(base, usable)
+  p = run([gw], [], addresses={"app/gw": ["192.0.2.10"]},
+          ready={"app/gw": 2})
+  st = p.gateways["app/gw"]
+  assert cond(st["conditions"], "Programmed")["status"] == "True"
+  assert st["addresses"] == [{"type": "IPAddress", "value": "192.0.2.10"}]
+  [li] = st["listeners"]
+  assert cond(li["conditions"], "Programmed")["status"] == "True"
+
+def test_an_unsupported_address_is_said_before_the_listeners():
+  gw = with_addresses(
+    gateway("gw", [listener("http", port=80, protocol="HTTP")]),
+    {"type": "Hostname", "value": "gw.example.com"})
+  acc = cond(run([gw], []).gateways["app/gw"]["conditions"], "Accepted")
+  assert acc["reason"] == "UnsupportedAddress"
+
+def test_an_address_asked_and_not_given_yet_waits_and_says_what_it_has():
+  gw = with_addresses(gateway("gw", [listener("a")]),
+                      {"value": "2001:db8::0010"})
+  p = run([gw], [], addresses={"app/gw": ["192.0.2.99"]},
+          ready={"app/gw": 1})
+  prog = cond(p.gateways["app/gw"]["conditions"], "Programmed")
+  assert (prog["status"], prog["reason"]) == ("False", "AddressNotAssigned")
+  assert "2001:db8::10" in prog["message"]
+  assert "192.0.2.99" in prog["message"]
+  [li] = p.gateways["app/gw"]["listeners"]
+  assert cond(li["conditions"], "Programmed")["reason"] == "Pending"
+  # Given, written another way by the load balancer: programmed.
+  p = run([gw], [], addresses={"app/gw": ["2001:db8:0::10"]},
+          ready={"app/gw": 1})
+  assert cond(p.gateways["app/gw"]["conditions"], "Programmed")[
+    "status"] == "True"
+
+def test_a_pool_with_no_room_is_waited_for_and_said():
+  gw = gateway("gw", [listener("a")])
+  p = gwapi.plan([CLASS], [gw], [], [], {}, [], {}, {}, {}, {},
+                 lb_pending={"app/gw": ("NoAddressAvailable",
+                                        "no IPv4 address is free in lan")})
+  prog = cond(p.gateways["app/gw"]["conditions"], "Programmed")
+  assert prog["reason"] == "AddressNotAssigned"
+  assert "no IPv4 address is free in lan" in prog["message"]
+
+def test_the_service_asks_for_the_addresses_and_has_their_families_alone():
+  infra = {"annotations": {"f.einheit.dev/lb-address": "192.0.2.50",
+                           "x/y": "z"}}
+  gw = gateway("gw", [listener("a")])
+  gw["spec"]["infrastructure"] = infra
+  # The infrastructure annotation asks while spec.addresses does not.
+  body = gwapi.service_body(gw, {443: 29000}, dual=True)
+  assert body["metadata"]["annotations"] == infra["annotations"]
+  assert body["spec"]["ipFamilyPolicy"] == "PreferDualStack"
+  assert "ipFamilies" not in body["spec"]
+  # spec.addresses wins.
+  gw = with_addresses(gw, {"value": "2001:db8::10"})
+  body = gwapi.service_body(gw, {443: 29000}, dual=True,
+                            request=gwapi.address_request(gw))
+  assert body["metadata"]["annotations"] == {
+    "f.einheit.dev/lb-address": "2001:db8::10", "x/y": "z"}
+  assert body["spec"]["ipFamilyPolicy"] == "SingleStack"
+  assert body["spec"]["ipFamilies"] == ["IPv6"]
+  gw = with_addresses(gw, {"value": "2001:db8::10"},
+                      {"value": "192.0.2.10"})
+  body = gwapi.service_body(gw, {443: 29000}, dual=True,
+                            request=gwapi.address_request(gw))
+  assert body["metadata"]["annotations"]["f.einheit.dev/lb-address"] == (
+    "2001:db8::10,192.0.2.10")
+  assert body["spec"]["ipFamilyPolicy"] == "RequireDualStack"
+  assert body["spec"]["ipFamilies"] == ["IPv6", "IPv4"]
+  # A single-stack cluster's Service without a request says nothing.
+  body = gwapi.service_body(gateway("gw", []), {443: 29000}, dual=False)
+  assert "ipFamilyPolicy" not in body["spec"]
+
+def test_a_family_patch_sets_what_changed_and_drops_the_second_clusterip():
+  have = {"ipFamilyPolicy": "PreferDualStack",
+          "ipFamilies": ["IPv4", "IPv6"],
+          "clusterIPs": ["10.96.0.5", "fd00::5"]}
+  assert gwapi.family_patch({"ipFamilyPolicy": "SingleStack",
+                             "ipFamilies": ["IPv4"]}, have) == {
+    "ipFamilyPolicy": "SingleStack", "ipFamilies": ["IPv4"],
+    "clusterIPs": ["10.96.0.5"]}
+  one = {"ipFamilyPolicy": "SingleStack", "ipFamilies": ["IPv4"],
+         "clusterIPs": ["10.96.0.5"]}
+  assert gwapi.family_patch({"ipFamilyPolicy": "PreferDualStack"},
+                            one) == {"ipFamilyPolicy": "PreferDualStack"}
+  assert gwapi.family_patch({"ipFamilyPolicy": "RequireDualStack",
+                             "ipFamilies": ["IPv4", "IPv6"]}, one) == {
+    "ipFamilyPolicy": "RequireDualStack", "ipFamilies": ["IPv4", "IPv6"]}
+  assert gwapi.family_patch({}, have) == {}

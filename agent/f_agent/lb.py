@@ -116,6 +116,9 @@ class Controller(threading.Thread):
     # Its own informers (`informers`): nothing is decided before each
     # has listed once.
     self._informers = []
+    # The last pass's lbpool.Result, on every node (the allocation is
+    # the same on each), for `pending`; None while there is no pool.
+    self.last_result = None
 
   # -- what the watches say -------------------------------------------------
 
@@ -238,6 +241,7 @@ class Controller(threading.Thread):
     self._probe()
     result = lbpool.allocate(pools, services, namespaces,
                              default_ok=not self.default_refused)
+    self.last_result = result
     if leader:
       self._write(result, pools, services)
     alive = self.liveness.view(able, ifnames)
@@ -252,6 +256,7 @@ class Controller(threading.Thread):
     if not self._active:
       return
     self._active = False
+    self.last_result = None
     self.node_lease.release()
     self.allocator.release()
     self.responder.set({})
@@ -264,6 +269,13 @@ class Controller(threading.Thread):
       self.stats.set("lb_services_pending", 0)
     if self.state is not None:
       self.state.set("lb", None)
+
+  def pending(self, key):
+    """(reason, message) for Service `key` ("namespace/name") when the
+    last pass gave it no address or not all it asks, else None. Read by
+    the Gateway controller (gateway.py), on any thread."""
+    result = self.last_result
+    return None if result is None else result.pending.get(key)
 
   # -- the allocator --------------------------------------------------------
 

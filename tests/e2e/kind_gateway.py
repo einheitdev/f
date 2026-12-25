@@ -43,7 +43,19 @@ a name, and check:
   G8. every node serves it: an EndpointSlice of each family for the
       Gateway's Service, ready, at the listener's node port; fd says
       f-l7 listens on it; the backend sees a node's address, never the
-      client's.
+      client's;
+  G9. a second Gateway, `gw/static`, asks `spec.addresses` as the
+      conformance suite's GatewayStaticAddresses does: with a Hostname
+      address it is `Accepted: False`, `UnsupportedAddress`, and has no
+      Service; with an IPv4 address outside the pool asked first it is
+      accepted and `Programmed: False`, `AddressNotUsable`; asking the
+      address `gw/gw` holds, `AddressNotUsable` again, and `gw/gw`
+      keeps it;
+  G10. asking a free address of each family from the pool (and another
+      by `spec.infrastructure`'s `f.einheit.dev/lb-address`, which
+      spec.addresses overrides), it is programmed with those two
+      addresses alone, and from outside one.example.test reaches one
+      through each.
 
 Never touches the machine's own network: the cluster and the client are
 containers on kind's network. `--delete` removes them.
@@ -71,7 +83,8 @@ GATEWAY_API = "1.7.0"
 CONTROLLER = "f.einheit.dev/gateway"
 GW_NS = "gw"
 FAR_NS = "far"
-CHECKS = 8
+CHECKS = 10
+LB_ADDRESS = "f.einheit.dev/lb-address"
 
 # The backend: TLS on 8443, both families; for each connection its own
 # name, the SNI it was asked for, and the peer's address, then close.
@@ -226,6 +239,41 @@ def gateway_objects():
           [{"name": "far", "namespace": FAR_NS, "port": 443}]),
   ]
 
+def static_gateway(addresses, annotations=None):
+  """`gw/static`: one TLS passthrough listener, `spec.addresses` as
+  given ([(type or None, value)]), `spec.infrastructure.annotations`."""
+  spec = {"gatewayClassName": "f",
+          "addresses": [dict({"value": v}, **({"type": t} if t else {}))
+                        for t, v in addresses],
+          "listeners": [{"name": "tls", "port": 443, "protocol": "TLS",
+                         "tls": {"mode": "Passthrough"}}]}
+  if annotations:
+    spec["infrastructure"] = {"annotations": annotations}
+  return {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+          "metadata": {"name": "static", "namespace": GW_NS},
+          "spec": spec}
+
+STATIC_ROUTE = {
+  "apiVersion": "gateway.networking.k8s.io/v1", "kind": "TLSRoute",
+  "metadata": {"name": "static", "namespace": GW_NS},
+  "spec": {"parentRefs": [{"name": "static"}],
+           "hostnames": ["one.example.test"],
+           "rules": [{"backendRefs": [{"name": "one", "port": 443}]}]}}
+
+def static_addresses(ends):
+  """From kind_lbpool's pool ends ({4: (first, last), 6: ...}): (an
+  IPv4 address below the pool, the pool's last IPv4 and IPv6, the
+  IPv4 before the last). The Gateways asking none get the first free
+  ones, from the bottom."""
+  v4, v6 = ends[4], ends[6]
+  return (str(v4[0] - 1), str(v4[1]), str(v6[1]), str(v4[1] - 1))
+
+def latest(gw, kind):
+  """The Gateway's condition of `kind` if it is of its generation."""
+  c = cond((gw.get("status") or {}).get("conditions"), kind)
+  gen = (gw.get("metadata") or {}).get("generation")
+  return c if c.get("observedGeneration") == gen else {}
+
 GRANT = {"apiVersion": "gateway.networking.k8s.io/v1",
          "kind": "ReferenceGrant",
          "metadata": {"name": "from-gw", "namespace": FAR_NS},
@@ -272,8 +320,17 @@ class World:
                        check=False)
     return parse(r.stdout)
 
-  def gateway(self):
-    return self.run.kj("get", "gateway", "-n", GW_NS, "gw")
+  def gateway(self, name="gw"):
+    r = subprocess.run([self.run.kubectl, "get", "gateway", "-n", GW_NS,
+                        name, "-o", "json"], capture_output=True, text=True,
+                       env=self.run.env(), check=False)
+    return json.loads(r.stdout) if r.returncode == 0 else {}
+
+  def gateway_services(self, name):
+    """The Services f made for Gateway `gw/<name>`."""
+    return [s for s in self.run.kj("get", "svc", "-n", GW_NS)["items"]
+            if s["metadata"].get("labels", {}).get(
+              "f.einheit.dev/gateway") == name]
 
   def routes(self):
     return {r["metadata"]["name"]: r for r in self.run.kj(
@@ -416,6 +473,76 @@ def scenario(run, results, args, w, nodes):
     f"node port {node_port}, ready {sorted(ready)}, fd {listening}, "
     f"peers {peers}")
 
+def static(run, results, w, addrs, ends):
+  """G9 and G10: `gw/static` and its spec.addresses."""
+  outside, usable4, usable6, other4 = static_addresses(ends)
+  held4 = next(a for a in addrs if ":" not in a)
+  run.k("delete", "gateway", "-n", GW_NS, "static", "--ignore-not-found",
+        quiet=True)
+  lbp.apply(run, STATIC_ROUTE, static_gateway(
+    [("Hostname", "gw.example.test"), ("IPAddress", outside),
+     (None, usable4)]))
+  gw = until(lambda: w.gateway("static"),
+             lambda g: latest(g, "Accepted").get("reason")
+             == "UnsupportedAddress")
+  unsupported = latest(gw, "Accepted")
+  no_service = until(lambda: w.gateway_services("static"),
+                     lambda s: not s, timeout=30)
+  lbp.apply(run, static_gateway([("IPAddress", outside),
+                                 ("IPAddress", usable4)]))
+  gw = until(lambda: w.gateway("static"),
+             lambda g: latest(g, "Programmed").get("reason")
+             == "AddressNotUsable")
+  outside_acc, outside_prog = (latest(gw, "Accepted"),
+                               latest(gw, "Programmed"))
+  lbp.apply(run, static_gateway([(None, held4)]))
+  gw = until(lambda: w.gateway("static"),
+             lambda g: latest(g, "Programmed").get("reason")
+             == "AddressNotUsable")
+  held_prog = latest(gw, "Programmed")
+  kept = addresses(w.gateway())
+  results["G9. spec.addresses: a Hostname not accepted, an address "
+          "outside the pool and one in use not usable"] = (
+    unsupported.get("status") == "False" and not no_service
+    and (outside_acc.get("status"), outside_acc.get("reason"))
+    == ("True", "Accepted")
+    and outside_prog.get("status") == "False" and outside in (
+      outside_prog.get("message") or "")
+    and held_prog.get("status") == "False"
+    and held4 in (held_prog.get("message") or "")
+    and held4 in kept,
+    f"Hostname: {unsupported.get('reason')} ({unsupported.get('message')})"
+    f", services {len(no_service)}; outside the pool: "
+    f"{outside_acc.get('reason')}, {outside_prog.get('reason')} "
+    f"({outside_prog.get('message')}); in use: {held_prog.get('reason')} "
+    f"({held_prog.get('message')}), gw/gw has {kept}")
+
+  lbp.apply(run, static_gateway(
+    [("IPAddress", usable4), (None, usable6)],
+    annotations={LB_ADDRESS: other4}))
+  gw = until(lambda: w.gateway("static"),
+             lambda g: latest(g, "Programmed").get("status") == "True"
+             and len(addresses(g)) == 2, timeout=120)
+  got_addrs = addresses(gw)
+  types = sorted(a.get("type", "") for a in gw["status"]["addresses"])
+  got = until(lambda: {a: w.from_outside(a, "one.example.test")
+                       for a in got_addrs},
+              lambda g: all(v[0] == "OK" for v in g.values()))
+  svcs = w.gateway_services("static")
+  asked = [s["metadata"].get("annotations", {}).get(LB_ADDRESS)
+           for s in svcs]
+  results["G10. spec.addresses of each family from the pool, over the "
+          "infrastructure annotation: programmed with them alone, "
+          "reached"] = (
+    latest(gw, "Programmed").get("status") == "True"
+    and sorted(got_addrs) == sorted([usable4, usable6])
+    and types == ["IPAddress", "IPAddress"]
+    and asked == [f"{usable4},{usable6}"]
+    and bool(got) and all(v[0] == "OK" and v[1][0] == "one"
+                          for v in got.values()),
+    f"status {got_addrs} ({types}), the Service asks {asked}, "
+    f"from outside {got}")
+
 def main():
   """Create the cluster and the outside, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -470,7 +597,7 @@ def main():
       any(c["type"] == "Ready" and c["status"] == "True"
           for c in n["status"]["conditions"])
       for n in run.kj("get", "nodes")["items"]), timeout=300)
-    ranges, _ends = lbp.pool_ranges(args.docker)
+    ranges, ends = lbp.pool_ranges(args.docker)
     crt, key = certificate(work)
     docs = [lbp.pool(ranges, default=True)]
     for ns in (GW_NS, FAR_NS):
@@ -491,7 +618,9 @@ def main():
                    check=False)
     run.sh(args.docker, "run", "-d", "--name", outside, "--network", "kind",
            "--entrypoint", "sleep", compiler, "infinity")
-    scenario(run, results, args, World(run, args, outside), nodes)
+    w = World(run, args, outside)
+    scenario(run, results, args, w, nodes)
+    static(run, results, w, programmed(w) or [], ends)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:

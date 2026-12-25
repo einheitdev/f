@@ -13,6 +13,11 @@ backends' Services and EndpointSlices, the namespaces, the nodes).
     f's own pools, or MetalLB, or a cloud's), one port per listener
     port, each to a node port f keeps for it; the Service goes with the
     Gateway (its owner). Slices of nodes that are gone are deleted.
+    A Gateway's `spec.addresses` (type IPAddress) are asked of the load
+    balancer by the annotation f's LoadBalancerPools read
+    (`f.einheit.dev/lb-address`), and the Service has their families
+    alone; what f's own allocator says of them (`lb_pending`, lb.py)
+    is the Gateway's Programmed condition while it gives them not.
   * **On every node with Layer 7 on**: the routes document (every
     Gateway port's node port, names and backends' ready endpoints) sent
     to fd when it changed (`set_gateway`), and an EndpointSlice per
@@ -30,6 +35,7 @@ import time
 
 from f_agent import gwapi
 from f_agent import kube
+from f_agent import lbpool
 from f_agent import lease
 
 LOG = logging.getLogger("f-agent.gateway")
@@ -66,7 +72,7 @@ class Controller(threading.Thread):
 
   def __init__(self, client, store, fd, node_name, l7=False,
                port_range=gwapi.NODE_PORTS, monotonic=time.monotonic,
-               now=_now, stats=None):
+               now=_now, stats=None, lb_pending=lambda _key: None):
     super().__init__(name="gateway", daemon=True)
     self.client = client
     self.store = store
@@ -77,6 +83,9 @@ class Controller(threading.Thread):
     self.monotonic = monotonic
     self.now = now
     self.stats = stats
+    # Service key: (reason, message) of f's allocator for a Service it
+    # gives no address, or not all it asks (lb.Controller.pending).
+    self.lb_pending = lb_pending
     self.stop_event = threading.Event()
     self.wake = threading.Event()
     self._lock = threading.Lock()
@@ -180,9 +189,18 @@ class Controller(threading.Thread):
     addresses = {k: gwapi.service_addresses(s)
                  for k, s in by_gateway.items()}
     ready = self._ready_nodes(objs, by_gateway)
+    families = {f for n in nodes.values()
+                for f, have in ((4, n.internal_ips), (6, n.internal_ips6))
+                if have}
+    pending = {}
+    for k, s in by_gateway.items():
+      why = self.lb_pending(gwapi.key_of(s))
+      if why:
+        pending[k] = why
     p = gwapi.plan(objs[CLASSES], objs[GATEWAYS], objs[TLSROUTES],
                    objs[GRANTS], services, slices, namespaces, existing,
-                   addresses, ready, port_range=self.port_range)
+                   addresses, ready, port_range=self.port_range,
+                   families=families or None, lb_pending=pending)
     self.last_plan = p
     if leader:
       self._write_statuses(p, objs)
@@ -278,7 +296,7 @@ class Controller(threading.Thread):
     for k, ports in p.ports.items():
       if not ports:
         continue
-      want = gwapi.service_body(gws[k], ports, dual)
+      want = gwapi.service_body(gws[k], ports, dual, p.requests.get(k))
       have = by_gateway.get(k)
       ns = k.split("/", 1)[0]
       if have is None:
@@ -295,12 +313,29 @@ class Controller(threading.Thread):
                     for x in hs.get("ports") or []] == [
                       (x["name"], x["port"], x["targetPort"])
                       for x in want["spec"]["ports"]]
-      if (same_ports and hs.get("type") == "LoadBalancer"
+      ws = want["spec"]
+      fams = ws.get("ipFamilies")
+      if fams and (hs.get("ipFamilies") or fams)[0] != fams[0]:
+        # A Service's first family is for good: it is made again.
+        LOG.info("gateway: %s: Service made again for %s", k,
+                 ", ".join(fams))
+        self._delete(have, "v1", "services")
+        continue
+      annotations = dict(want["metadata"]["annotations"])
+      asked = annotations.get(lbpool.ADDRESS_ANNOTATION)
+      had = (hm.get("annotations") or {}).get(lbpool.ADDRESS_ANNOTATION)
+      if asked is None and had is not None:
+        annotations[lbpool.ADDRESS_ANNOTATION] = None
+      same_families = (
+        ws.get("ipFamilyPolicy") in (None, hs.get("ipFamilyPolicy"))
+        and fams in (None, hs.get("ipFamilies")))
+      if (same_ports and hs.get("type") == "LoadBalancer" and asked == had
+          and same_families
           and all((hm.get("labels") or {}).get(a) == b
                   for a, b in want["metadata"]["labels"].items())):
         continue
       body = {"metadata": {"labels": want["metadata"]["labels"],
-                           "annotations": want["metadata"]["annotations"]},
+                           "annotations": annotations},
               "spec": {"type": "LoadBalancer",
                        "ports": [dict(x, **({"nodePort": o["nodePort"]}
                                             if o.get("nodePort") else {}))
@@ -308,6 +343,7 @@ class Controller(threading.Thread):
                                  for o in [next(
                                    (y for y in hs.get("ports") or []
                                     if y.get("port") == x["port"]), {})]]}}
+      body["spec"].update(gwapi.family_patch(ws, hs))
       try:
         self.client.send("PATCH", f"/api/v1/namespaces/{ns}/services/"
                          f"{want['metadata']['name']}", body,

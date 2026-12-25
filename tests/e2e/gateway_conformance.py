@@ -16,6 +16,17 @@ TLSRoute tests do not use them. A test that makes a Gateway with HTTP
 listeners of its own (TLSRouteInvalidNoMatchingListener) still waits
 for it, and fails.
 
+`--usable-address` and `--unusable-address` add GatewayStaticAddresses
+(run it with `--run GatewayStaticAddresses`): the feature is claimed for
+that run alone, and the suite's flags of the same names say which
+addresses to ask (one in f's LoadBalancerPool and free, one outside
+it). f does not claim the feature (GATEWAY_FEATURES): the test's Gateway
+has an HTTP listener, which f does not serve, so it fails at its second
+step, where the Gateway must be accepted. `--static-tls-listener` makes
+that listener TLS in Passthrough mode (keeping its name) in the overlay,
+to see how far f gets with the addresses: a change to the test, said in
+the report, and not a result that counts.
+
 Needs Go (a toolchain the module asks for is fetched by `go`), network
 to proxy.golang.org, and the host reaching the Gateways' addresses (on
 kind: the host is on kind's network). Writes its module, the patched
@@ -35,6 +46,8 @@ import yaml
 
 GATEWAY_FEATURES = ("Gateway,TLSRoute,ReferenceGrant,"
                     "GatewayRouteHostnameIntersectionPrecedence")
+STATIC_FEATURE = "GatewayStaticAddresses"
+STATIC_MANIFEST = "tests/gateway-static-addresses.yaml"
 SKIP_READINESS = "gateway-api/skip-this-for-readiness"
 
 GO_MOD = """module fconformance
@@ -98,6 +111,27 @@ def skip_base_gateways(text):
       n += 1
   return yaml.safe_dump_all(docs, sort_keys=False), n
 
+def static_tls_listener(text):
+  """GatewayStaticAddresses' manifest with its Gateways' listeners TLS
+  in Passthrough mode, names and ports kept."""
+  docs = [d for d in yaml.safe_load_all(text) if d]
+  for d in docs:
+    if d.get("kind") == "Gateway":
+      for li in d["spec"]["listeners"]:
+        li["protocol"] = "TLS"
+        li["tls"] = {"mode": "Passthrough"}
+  return yaml.safe_dump_all(docs, sort_keys=False)
+
+def test_args(args):
+  """`go test`'s arguments after `-args`."""
+  features = GATEWAY_FEATURES
+  out = [f"-gateway-class={args.gateway_class}"]
+  if args.usable_address or args.unusable_address:
+    features += "," + STATIC_FEATURE
+    out += [f"-usable-address={args.usable_address}",
+            f"-unusable-address={args.unusable_address}"]
+  return out + [f"-supported-features={features}"]
+
 def results(log):
   """{test: PASS or FAIL} of the suite's top-level tests in a `go test
   -v` log."""
@@ -122,6 +156,13 @@ def main():
   ap.add_argument("--version", default="v1.7.0")
   ap.add_argument("--gateway-class", default="f")
   ap.add_argument("--run", default="TLSRoute")
+  ap.add_argument("--usable-address", default="",
+                  help="for GatewayStaticAddresses: free, in f's pool")
+  ap.add_argument("--unusable-address", default="",
+                  help="for GatewayStaticAddresses: outside f's pool")
+  ap.add_argument("--static-tls-listener", action="store_true",
+                  help="GatewayStaticAddresses' listener made TLS "
+                  "Passthrough (a change to the test, not counted)")
   args = ap.parse_args()
   work = pathlib.Path(args.work) / "gateway-conformance"
   (work / "overlay" / "base").mkdir(parents=True, exist_ok=True)
@@ -138,12 +179,17 @@ def main():
     (pathlib.Path(src) / "base" / "manifests.yaml").read_text())
   (work / "overlay" / "base" / "manifests.yaml").write_text(text)
   print(f"{n} base Gateways left out of the readiness checks", flush=True)
+  if args.static_tls_listener:
+    over = work / "overlay" / STATIC_MANIFEST
+    over.parent.mkdir(parents=True, exist_ok=True)
+    over.write_text(static_tls_listener(
+      (pathlib.Path(src) / STATIC_MANIFEST).read_text()))
+    print("GatewayStaticAddresses' listener made TLS Passthrough: not "
+          "the suite's test", flush=True)
   go(work, env, "mod", "tidy")
   r = subprocess.run(
     ["go", "test", "-v", "-timeout", "60m", "-run",
-     f"TestConformance/{args.run}", ".", "-args",
-     f"-gateway-class={args.gateway_class}",
-     f"-supported-features={GATEWAY_FEATURES}"],
+     f"TestConformance/{args.run}", ".", "-args", *test_args(args)],
     cwd=work, env=env, capture_output=True, text=True, check=False)
   (work / "conformance.log").write_text(r.stdout + r.stderr)
   got = results(r.stdout)

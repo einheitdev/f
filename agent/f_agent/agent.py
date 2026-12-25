@@ -2261,7 +2261,8 @@ def main(argv=None):
   # while no GatewayClass names f's controller.
   gateways = gwctl.Controller(
     kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:], timeout=5.0),
-    store, fd, args.node_name, l7=l7_enabled(args.config_dir))
+    store, fd, args.node_name, l7=l7_enabled(args.config_dir),
+    lb_pending=balancer.pending)
   informers += gateways.informers()
   if isinstance(allocator, ids.ClusterAllocator):
     informers.append(identity_informer(client, namespace, allocator, store))

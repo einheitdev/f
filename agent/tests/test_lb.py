@@ -427,3 +427,19 @@ def test_the_thread_runs_and_gives_everything_up_when_stopped():
   assert not c.is_alive() and c.responder.closed
   assert w.api.leases["node-n1"]["spec"]["holderIdentity"] == ""
   assert w.api.leases["allocator"]["spec"]["holderIdentity"] == ""
+
+def test_every_node_says_why_a_service_has_not_the_address_it_asks():
+  # The Gateway controller reads it on whichever node it runs.
+  w = World()
+  w.put(service("1"),
+        dict(service("2"), metadata=dict(service("2")["metadata"],
+             annotations={lbpool.ADDRESS_ANNOTATION: "198.51.100.1"})))
+  w.run(2)
+  for c in w.ctl.values():
+    assert c.pending("demo/1") is None
+    reason, message = c.pending("demo/2")
+    assert reason == "AddressNotInPool" and "198.51.100.1" in message
+  w.pools.clear()
+  w.push()
+  w.run(1)
+  assert all(c.pending("demo/2") is None for c in w.ctl.values())

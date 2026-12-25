@@ -29,6 +29,8 @@ import hashlib
 import ipaddress
 import json
 
+from f_agent import lbpool
+
 GROUP = "gateway.networking.k8s.io"
 VERSION = "v1"
 API = f"{GROUP}/{VERSION}"
@@ -329,6 +331,76 @@ class Plan:
   ports: dict = dataclasses.field(default_factory=dict)
   # The routes document for fwd (f/l7/gateway.h).
   document: dict = dataclasses.field(default_factory=dict)
+  # Gateway key: what its spec.addresses asks (AddressRequest).
+  requests: dict = dataclasses.field(default_factory=dict)
+
+# -- spec.addresses ----------------------------------------------------------
+
+ADDRESS_TYPE = "IPAddress"
+# What f's own allocator says of a requested address it cannot give
+# (lbpool.allocate's reasons): the address is unusable, as against one
+# not given yet.
+LB_UNUSABLE = ("AddressNotInPool", "AddressInUse")
+
+@dataclasses.dataclass(frozen=True)
+class AddressRequest:
+  """What a Gateway's `spec.addresses` asks of f.
+
+  `ips`: the addresses f asks the load balancer for, the first of each
+  family in the order written. `unsupported`: why entries are of a kind
+  f does not take (a type other than IPAddress, a routability): the
+  Gateway is not accepted. `unusable`: why entries f takes cannot be
+  used (no address, a family the cluster has not, a second of one
+  family): the Gateway is not programmed.
+  """
+  ips: tuple = ()
+  unsupported: tuple = ()
+  unusable: tuple = ()
+
+  @property
+  def families(self):
+    """The families asked for, 4 and 6, in order."""
+    return tuple(ip.version for ip in self.ips)
+
+def _family_name(version):
+  return "IPv6" if version == 6 else "IPv4"
+
+def address_request(gateway, families=None):
+  """The AddressRequest of `gateway`'s `spec.addresses`; `families`: the
+  cluster's address families ({4, 6}), None for any."""
+  ips, unsupported, unusable = [], [], []
+  for entry in (gateway.get("spec") or {}).get("addresses") or []:
+    kind = entry.get("type") or ADDRESS_TYPE
+    value = str(entry.get("value") or "").strip()
+    if kind != ADDRESS_TYPE:
+      unsupported.append(f"{kind} {value!r}: f takes addresses of type "
+                         "IPAddress only")
+      continue
+    if entry.get("routability"):
+      unsupported.append(f"{value or 'an address'} with routability "
+                         f"{entry['routability']}: f takes no routability")
+      continue
+    if not value:
+      # An IPAddress with no value: the load balancer picks it, as it
+      # does with no spec.addresses.
+      continue
+    try:
+      ip = ipaddress.ip_address(value)
+    except ValueError:
+      unusable.append(f"{value!r} is not an IP address")
+      continue
+    fam = _family_name(ip.version)
+    if families is not None and ip.version not in families:
+      unusable.append(f"{value}: the cluster's nodes have no {fam} "
+                      "address")
+      continue
+    first = next((x for x in ips if x.version == ip.version), None)
+    if first is not None:
+      unusable.append(f"{value}: a Gateway of f's gets one {fam} address, "
+                      f"and it asks for {first} first")
+      continue
+    ips.append(ip)
+  return AddressRequest(tuple(ips), tuple(unsupported), tuple(unusable))
 
 def ours(classes):
   """The names of the GatewayClasses f serves."""
@@ -388,14 +460,18 @@ def _ref_echo(ref, route_ns):
   return out
 
 def plan(classes, gateways, routes, grants, services, slices, namespaces,
-         existing_ports, addresses, ready_nodes, port_range=NODE_PORTS):
+         existing_ports, addresses, ready_nodes, port_range=NODE_PORTS,
+         families=None, lb_pending=None):
   """One pass.
 
   `services`: Service key to model.Service; `slices`: model
   EndpointSlices; `namespaces`: name to labels; `existing_ports`:
   {gateway key: {port: node port}} its Service has now; `addresses`:
   {gateway key: [address]} its Service's load balancer gives;
-  `ready_nodes`: {gateway key: nodes whose listener is ready}.
+  `ready_nodes`: {gateway key: nodes whose listener is ready};
+  `families`: the cluster's address families ({4, 6}; None: any);
+  `lb_pending`: {gateway key: (reason, message)} f's own allocator says
+  of its Service, while it gives it no address or not all it asks.
   """
   result = Plan()
   mine = ours(classes)
@@ -407,8 +483,10 @@ def plan(classes, gateways, routes, grants, services, slices, namespaces,
                       == "True"}
   gws = {key_of(g): g for g in gateways
          if (g.get("spec") or {}).get("gatewayClassName") in mine}
+  lb_pending = lb_pending or {}
   states = {}
   for k, g in gws.items():
+    result.requests[k] = address_request(g, families)
     states[k] = validate_listeners(
       [Listener.from_api(li) for li in (g.get("spec") or {}).get(
         "listeners") or []])
@@ -485,7 +563,8 @@ def plan(classes, gateways, routes, grants, services, slices, namespaces,
   want = {}
   for k, sts in states.items():
     gclass = (gws[k].get("spec") or {}).get("gatewayClassName")
-    if gclass not in accepted_classes:
+    if gclass not in accepted_classes or result.requests[k].unsupported:
+      # Not accepted: no Service, so no address.
       continue
     ports = {s.listener.port for s in sts if s.serves}
     if ports:
@@ -503,7 +582,8 @@ def plan(classes, gateways, routes, grants, services, slices, namespaces,
     result.gateways[k] = _gateway_status(
       g, states[k], (g.get("spec") or {}).get("gatewayClassName")
       in accepted_classes, result.ports.get(k, {}),
-      addresses.get(k, []), ready_nodes.get(k, 0))
+      addresses.get(k, []), ready_nodes.get(k, 0), result.requests[k],
+      lb_pending.get(k))
   return result
 
 def _entries(sts, port, attached, services, slices):
@@ -544,12 +624,30 @@ def _backends(route, refs, services, slices):
     out.append({"weight": weight, "endpoints": eps})
   return out
 
-def _gateway_status(g, sts, class_ok, ports, addresses, ready):
+def _gateway_status(g, sts, class_ok, ports, addresses, ready,
+                    request=None, lb_pending=None):
   gen = _generation(g)
-  spec = g.get("spec") or {}
-  listeners = []
+  request = request or AddressRequest()
   any_ok = any(s.serves for s in sts)
-  programmed = bool(class_ok and any_ok and addresses and ready)
+  if not class_ok:
+    accepted = _cond("Accepted", False, "InvalidParameters",
+                     "its GatewayClass is not accepted", gen)
+  elif request.unsupported:
+    accepted = _cond("Accepted", False, "UnsupportedAddress",
+                     "spec.addresses: " + "; ".join(request.unsupported),
+                     gen)
+  elif not any_ok:
+    accepted = _cond("Accepted", False, "ListenersNotValid",
+                     "no listener is one f serves (TLS, Passthrough)", gen)
+  elif not all(s.accepted for s in sts):
+    accepted = _cond("Accepted", True, "ListenersNotValid",
+                     "some listeners are not served", gen)
+  else:
+    accepted = _cond("Accepted", True, "Accepted", "accepted", gen)
+  prog = _programmed(gen, class_ok, any_ok, addresses, ready, request,
+                     lb_pending)
+  programmed = prog["status"] == "True"
+  listeners = []
   for s in sts:
     li = s.listener
     conds = [
@@ -570,41 +668,55 @@ def _gateway_status(g, sts, class_ok, ports, addresses, ready):
       "supportedKinds": [{"group": gr, "kind": k}
                          for gr, k in s.supported_kinds],
       "attachedRoutes": s.attached, "conditions": conds})
-  if not class_ok:
-    accepted = _cond("Accepted", False, "InvalidParameters",
-                     "its GatewayClass is not accepted", gen)
-  elif not any_ok:
-    accepted = _cond("Accepted", False, "ListenersNotValid",
-                     "no listener is one f serves (TLS, Passthrough)", gen)
-  elif not all(s.accepted for s in sts):
-    accepted = _cond("Accepted", True, "ListenersNotValid",
-                     "some listeners are not served", gen)
-  else:
-    accepted = _cond("Accepted", True, "Accepted", "accepted", gen)
-  if spec.get("addresses"):
-    prog = _cond("Programmed", False, "AddressNotUsable",
-                 "f's Gateways take their address from the load balancer: "
-                 "spec.addresses is not supported", gen)
-  elif not any_ok:
-    # Said before the address: a Gateway with no listener f serves gets
-    # no Service, so no address is ever coming.
-    prog = _cond("Programmed", False, "Invalid",
-                 "no listener is one f serves (TLS, Passthrough), so f "
-                 "gives the Gateway no address", gen)
-  elif not addresses:
-    prog = _cond("Programmed", False, "AddressNotAssigned",
-                 "waiting for the load balancer to give the Service an "
-                 "address", gen)
-  elif not ready:
-    prog = _cond("Programmed", False, "Pending",
-                 "no node serves it yet (Layer 7 on, f-l7 connected)", gen)
-  else:
-    prog = _cond("Programmed", True, "Programmed",
-                 f"served by {ready} node(s)", gen)
   return {"conditions": [accepted, prog],
           "addresses": [{"type": "IPAddress" if _is_ip(a) else "Hostname",
                          "value": a} for a in addresses],
           "listeners": listeners}
+
+def _programmed(gen, class_ok, any_ok, addresses, ready, request,
+                lb_pending):
+  """The Gateway's Programmed condition."""
+  if not class_ok or request.unsupported:
+    return _cond("Programmed", False, "Invalid",
+                 "the Gateway is not accepted", gen)
+  if not any_ok:
+    # Said before the address: a Gateway with no listener f serves gets
+    # no Service, so no address is ever coming.
+    return _cond("Programmed", False, "Invalid",
+                 "no listener is one f serves (TLS, Passthrough), so f "
+                 "gives the Gateway no address", gen)
+  if request.unusable:
+    return _cond("Programmed", False, "AddressNotUsable",
+                 "spec.addresses: " + "; ".join(request.unusable), gen)
+  reason, message = lb_pending or ("", "")
+  if request.ips and reason in LB_UNUSABLE:
+    return _cond("Programmed", False, "AddressNotUsable",
+                 "spec.addresses: " + message, gen)
+  missing = [str(ip) for ip in request.ips
+             if str(ip) not in [_canonical(a) for a in addresses]]
+  if missing:
+    have = f" (it has {', '.join(addresses)})" if addresses else ""
+    return _cond("Programmed", False, "AddressNotAssigned",
+                 "waiting for the load balancer to give the Gateway's "
+                 f"Service {', '.join(missing)}{have}; a load balancer "
+                 "other than f's LoadBalancerPools is asked in "
+                 "spec.infrastructure.annotations", gen)
+  if not addresses:
+    return _cond("Programmed", False, "AddressNotAssigned",
+                 "waiting for the load balancer to give the Service an "
+                 "address" + (f": {message}" if message else ""), gen)
+  if not ready:
+    return _cond("Programmed", False, "Pending",
+                 "no node serves it yet (Layer 7 on, f-l7 connected)", gen)
+  return _cond("Programmed", True, "Programmed",
+               f"served by {ready} node(s)", gen)
+
+def _canonical(text):
+  """An address as ipaddress writes it, or the text as it is."""
+  try:
+    return str(ipaddress.ip_address(text))
+  except ValueError:
+    return text
 
 def _is_ip(text):
   try:
@@ -625,32 +737,69 @@ def service_port_name(port):
   """A Service port's name for a listener port."""
   return f"tls-{port}"
 
-def service_body(gateway, ports, dual):
+def service_families(request, dual):
+  """(ipFamilyPolicy, ipFamilies) of a Gateway's Service, either None
+  for the API server's default: the families its spec.addresses asks
+  for, those alone; else both where the cluster has both."""
+  fams = request.families if request is not None else ()
+  if fams:
+    return ("SingleStack" if len(fams) == 1 else "RequireDualStack",
+            [_family_name(v) for v in fams])
+  return ("PreferDualStack" if dual else None, None)
+
+def service_body(gateway, ports, dual, request=None):
   """The Service that gives `gateway` its address: LoadBalancer, no
   selector (its endpoints are the nodes, written by each node's agent),
   each listener port to its node port; the Gateway's
   `spec.infrastructure` labels and annotations carried over, so a load
-  balancer is told what it reads there."""
+  balancer is told what it reads there. The addresses `request` (an
+  AddressRequest) names are asked of f's LoadBalancerPools by their
+  annotation, `f.einheit.dev/lb-address`, in place of one the
+  infrastructure annotations hold, and the Service has their families
+  alone."""
   m = _meta(gateway)
   infra = (gateway.get("spec") or {}).get("infrastructure") or {}
   labels = dict(infra.get("labels") or {})
   labels[LABEL_GATEWAY] = m.get("name", "")[:63]
+  annotations = dict(infra.get("annotations") or {})
+  if request is not None and request.ips:
+    annotations[lbpool.ADDRESS_ANNOTATION] = ",".join(
+      str(ip) for ip in request.ips)
   spec = {"type": "LoadBalancer",
           "ports": [{"name": service_port_name(p), "port": p,
                      "targetPort": np, "protocol": "TCP"}
                     for p, np in sorted(ports.items())]}
-  if dual:
-    spec["ipFamilyPolicy"] = "PreferDualStack"
+  policy, families = service_families(request, dual)
+  if policy:
+    spec["ipFamilyPolicy"] = policy
+  if families:
+    spec["ipFamilies"] = families
   return {"apiVersion": "v1", "kind": "Service",
           "metadata": {"name": service_name(key_of(gateway)),
                        "namespace": m.get("namespace", "default"),
                        "labels": labels,
-                       "annotations": dict(infra.get("annotations") or {}),
+                       "annotations": annotations,
                        "ownerReferences": [{
                          "apiVersion": API, "kind": "Gateway",
                          "name": m.get("name", ""), "uid": m.get("uid", ""),
                          "controller": True}]},
           "spec": spec}
+
+def family_patch(want, have):
+  """What of a Service's families a merge patch from spec `have` to
+  spec `want` (service_body's) sets: the policy, the families, and,
+  going to one family, the first ClusterIP alone (the API server keeps
+  the first family; a Service that must change it is made again)."""
+  out = {}
+  policy, fams = want.get("ipFamilyPolicy"), want.get("ipFamilies")
+  if policy and policy != have.get("ipFamilyPolicy"):
+    out["ipFamilyPolicy"] = policy
+  if fams and fams != have.get("ipFamilies"):
+    out["ipFamilies"] = fams
+    ips = have.get("clusterIPs") or []
+    if len(fams) < len(ips):
+      out["clusterIPs"] = ips[:len(fams)]
+  return out
 
 def service_ports(svc):
   """{listener port: node port} a Service of a Gateway sends."""

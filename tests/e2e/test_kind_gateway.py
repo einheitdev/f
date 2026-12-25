@@ -2,6 +2,7 @@
 agent's Gateway logic as the controller would, and how it reads its
 client's answers."""
 
+import ipaddress
 import pathlib
 import sys
 
@@ -61,3 +62,37 @@ def test_conditions_are_found_by_type():
   assert kg.parent_cond(route, "Accepted")["status"] == "True"
   assert kg.parent_cond({}, "Accepted") == {}
   assert kg.cond([], "Programmed") == {}
+
+def test_the_static_gateway_asks_what_the_conformance_suite_asks():
+  ends = {4: (ipaddress.ip_address("172.18.255.200"),
+              ipaddress.ip_address("172.18.255.215")),
+          6: (ipaddress.ip_address("fc00:f853:ccd:e793::ffff:100"),
+              ipaddress.ip_address("fc00:f853:ccd:e793::ffff:10f"))}
+  outside, usable4, usable6, other4 = kg.static_addresses(ends)
+  assert (outside, usable4, other4) == (
+    "172.18.255.199", "172.18.255.215", "172.18.255.214")
+  assert usable6 == "fc00:f853:ccd:e793::ffff:10f"
+  gw = kg.static_gateway([("Hostname", "gw.example.test"), (None, usable4)],
+                         annotations={kg.LB_ADDRESS: other4})
+  assert gw["spec"]["addresses"] == [
+    {"type": "Hostname", "value": "gw.example.test"},
+    {"value": usable4}]
+  # What the agent makes of it: not accepted for the Hostname; then the
+  # spec's address asked of the pool over the annotation's.
+  p = gwapi.plan([{"metadata": {"name": "f"},
+                   "spec": {"controllerName": gwapi.CONTROLLER}}],
+                 [gw], [kg.STATIC_ROUTE], [], {}, [], {}, {}, {}, {})
+  key = f"{kg.GW_NS}/static"
+  assert p.gateways[key]["conditions"][0]["reason"] == "UnsupportedAddress"
+  gw = kg.static_gateway([(None, usable4)],
+                         annotations={kg.LB_ADDRESS: other4})
+  body = gwapi.service_body(gw, {443: 29000}, dual=True,
+                            request=gwapi.address_request(gw))
+  assert body["metadata"]["annotations"][kg.LB_ADDRESS] == usable4
+
+def test_only_conditions_of_the_gateway_s_generation_are_read():
+  gw = {"metadata": {"generation": 2}, "status": {"conditions": [
+    {"type": "Accepted", "status": "True", "observedGeneration": 1}]}}
+  assert kg.latest(gw, "Accepted") == {}
+  gw["status"]["conditions"][0]["observedGeneration"] = 2
+  assert kg.latest(gw, "Accepted")["status"] == "True"

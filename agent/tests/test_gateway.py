@@ -201,3 +201,100 @@ def test_a_ports_change_keeps_the_node_ports_the_api_gave():
      "nodePort": 31000},
     {"name": "tls-8443", "port": 8443, "targetPort": 29001,
      "protocol": "TCP"}]
+
+def with_addresses(*values):
+  return dict(GW, spec=dict(GW["spec"], addresses=[
+    {"type": "IPAddress", "value": v} for v in values]))
+
+def status_of(client, name="gw"):
+  return next(b for m, p, b in client.sent
+              if m == "PATCH" and p.endswith(f"gateways/{name}/status"))
+
+def test_spec_addresses_are_asked_of_the_pools_and_their_answer_said():
+  gw = with_addresses("198.51.100.1")
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [gw]})
+  c.step()
+  [body] = [b for m, _p, b in client.sent if m == "POST"]
+  assert body["metadata"]["annotations"] == {
+    "f.einheit.dev/lb-address": "198.51.100.1"}
+  assert body["spec"]["ipFamilyPolicy"] == "SingleStack"
+  assert body["spec"]["ipFamilies"] == ["IPv4"]
+  # The allocator says it is in no pool: AddressNotUsable, its words.
+  svc = dict(body, metadata=dict(body["metadata"], uid="s1"))
+  asked = []
+
+  def pending(key):
+    asked.append(key)
+    return ("AddressNotInPool", "198.51.100.1 is in no LoadBalancerPool "
+            "this Service may use")
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [gw],
+                              gateway.SERVICES: [svc]})
+  c.lb_pending = pending
+  c.step()
+  assert asked == [gwapi.key_of(svc)]
+  [_acc, prog] = status_of(client)["status"]["conditions"]
+  assert (prog["status"], prog["reason"]) == ("False", "AddressNotUsable")
+  assert "no LoadBalancerPool" in prog["message"]
+  # Nothing to change on the Service.
+  assert not [p for m, p, _b in client.sent
+              if m == "PATCH" and "/services/" in p]
+
+def test_a_service_made_before_is_brought_to_the_addresses_asked():
+  svc = service_for(GW, {443: 29000})
+  svc["spec"].update(ipFamilies=["IPv4", "IPv6"],
+                     clusterIPs=["10.96.0.5", "fd00::5"])
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [with_addresses(
+                                "172.18.255.7")],
+                              gateway.SERVICES: [svc]})
+  c.step()
+  [body] = [b for m, p, b in client.sent
+            if m == "PATCH" and "/services/" in p]
+  assert body["metadata"]["annotations"] == {
+    "f.einheit.dev/lb-address": "172.18.255.7"}
+  assert body["spec"]["ipFamilyPolicy"] == "SingleStack"
+  assert body["spec"]["ipFamilies"] == ["IPv4"]
+  assert body["spec"]["clusterIPs"] == ["10.96.0.5"]
+  # The request goes: the annotation is taken off, both families again.
+  svc["metadata"]["annotations"] = {
+    "f.einheit.dev/lb-address": "172.18.255.7"}
+  svc["spec"].update(ipFamilyPolicy="SingleStack", ipFamilies=["IPv4"],
+                     clusterIPs=["10.96.0.5"])
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [GW],
+                              gateway.SERVICES: [svc]})
+  c.step()
+  [body] = [b for m, p, b in client.sent
+            if m == "PATCH" and "/services/" in p]
+  assert body["metadata"]["annotations"] == {
+    "f.einheit.dev/lb-address": None}
+  assert body["spec"]["ipFamilyPolicy"] == "PreferDualStack"
+  assert "ipFamilies" not in body["spec"]
+
+def test_a_service_whose_first_family_must_change_is_made_again():
+  svc = service_for(GW, {443: 29000})
+  svc["spec"]["ipFamilies"] = ["IPv4", "IPv6"]
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [with_addresses(
+                                "fc00::ff")],
+                              gateway.SERVICES: [svc]})
+  c.step()
+  assert client.paths("DELETE") == [
+    f"/api/v1/namespaces/app/services/{svc['metadata']['name']}"]
+  assert not [p for m, p, _b in client.sent
+              if m == "PATCH" and "/services/" in p]
+
+def test_an_unsupported_address_takes_the_service_away():
+  svc = service_for(GW, {443: 29000})
+  gw = dict(GW, spec=dict(GW["spec"], addresses=[
+    {"type": "Hostname", "value": "gw.example.com"}]))
+  c, client, _fd = make(objs={gateway.CLASSES: [CLASS],
+                              gateway.GATEWAYS: [gw],
+                              gateway.SERVICES: [svc]})
+  c.step()
+  assert client.paths("DELETE") == [
+    f"/api/v1/namespaces/app/services/{svc['metadata']['name']}"]
+  acc = status_of(client)["status"]["conditions"][0]
+  assert (acc["status"], acc["reason"]) == ("False", "UnsupportedAddress")
