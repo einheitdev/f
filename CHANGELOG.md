@@ -16,7 +16,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 - **f-l7 runs one worker for each CPU it may run on, at most four** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#f-l7-and-fwd)), where it ran two whatever the machine; `f-l7 --workers` 1 to 4 still sets it. Two workers held a GKE node at about 22,000 new held connections a second; four took 42% more.
 
-## [0.18.2] - 2026-12-24
+## [0.18.2] - 2026-12-25
 
 ### Fixed
 
