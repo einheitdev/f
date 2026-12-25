@@ -157,6 +157,33 @@ def test_programmed_waits_for_an_address_and_a_node():
   assert cond(p.gateways["app/gw"]["conditions"], "Programmed")[
     "reason"] == "Pending"
 
+def test_a_gateway_f_serves_no_listener_of_is_not_accepted_nor_waits():
+  # HTTP and HTTPS only, as the conformance suite's
+  # TLSRouteInvalidNoMatchingListener makes them: not accepted (the
+  # suite's GatewayListenerUnsupportedProtocol reads the spec so), no
+  # Service and no node port, and Programmed says why, not that an
+  # address is on its way.
+  for gw in (gateway("gw", [listener("http", port=80, protocol="HTTP")]),
+             gateway("gw", [listener("https", protocol="HTTPS")])):
+    r = route("r", ["tls.example.com"], [{"name": "one", "port": 443}],
+              [parent()])
+    p = run([gw], [r])
+    gst = p.gateways["app/gw"]["conditions"]
+    acc, prog = cond(gst, "Accepted"), cond(gst, "Programmed")
+    assert (acc["status"], acc["reason"]) == ("False", "ListenersNotValid")
+    assert (prog["status"], prog["reason"]) == ("False", "Invalid")
+    assert prog["observedGeneration"] == 3
+    assert "app/gw" not in p.ports or not p.ports["app/gw"]
+    assert p.document["listeners"] == []
+    [li] = p.gateways["app/gw"]["listeners"]
+    lacc = cond(li["conditions"], "Accepted")
+    assert (lacc["status"], lacc["reason"]) == ("False",
+                                                "UnsupportedProtocol")
+    assert li["supportedKinds"] == [] and li["attachedRoutes"] == 0
+    racc = cond(p.routes["app/r"][0]["conditions"], "Accepted")
+    assert (racc["status"], racc["reason"]) == ("False",
+                                                "NotAllowedByListeners")
+
 def parent(gw="gw", **kw):
   return dict({"name": gw}, **kw)
 

@@ -585,6 +585,12 @@ def _gateway_status(g, sts, class_ok, ports, addresses, ready):
     prog = _cond("Programmed", False, "AddressNotUsable",
                  "f's Gateways take their address from the load balancer: "
                  "spec.addresses is not supported", gen)
+  elif not any_ok:
+    # Said before the address: a Gateway with no listener f serves gets
+    # no Service, so no address is ever coming.
+    prog = _cond("Programmed", False, "Invalid",
+                 "no listener is one f serves (TLS, Passthrough), so f "
+                 "gives the Gateway no address", gen)
   elif not addresses:
     prog = _cond("Programmed", False, "AddressNotAssigned",
                  "waiting for the load balancer to give the Service an "
@@ -592,9 +598,6 @@ def _gateway_status(g, sts, class_ok, ports, addresses, ready):
   elif not ready:
     prog = _cond("Programmed", False, "Pending",
                  "no node serves it yet (Layer 7 on, f-l7 connected)", gen)
-  elif not any_ok:
-    prog = _cond("Programmed", False, "Invalid", "no listener to serve",
-                 gen)
   else:
     prog = _cond("Programmed", True, "Programmed",
                  f"served by {ready} node(s)", gen)
