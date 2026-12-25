@@ -190,6 +190,33 @@ def test_a_host_pods_cgroup_to_come_is_looked_for_every_pass(
   assert all(lk.root == a.args.cgroup_root for lk in seen)
   assert a.args.cgroup_root == "/host/sys/fs/cgroup"
 
+def test_each_pass_tells_the_cgroup_feed_what_it_wants(idle, monkeypatch):
+  # cgroups.Feed writes a wanted pod's cgroup as it appears: each pass
+  # says which it wants, and what its cgroup tables hold.
+  a = idle.a
+  real = agent_mod.translate.translate
+  told = []
+
+  class Feed:
+    def publish(self, wants, tables, active=True):
+      told.append((wants, tables, active))
+
+  def with_cgroups(*args, **kw):
+    plan = real(*args, **kw)
+    plan.tables["fwp_x_cg"] = {"77"}
+    plan.roles["fwp_x_cg"] = "cgroup"
+    plan.cgroup_wants = {"u1": ["fwp_x_cg"], "u2": ["fwp_x_cg"]}
+    return plan
+  a.cgroup_feed = Feed()
+  monkeypatch.setattr(agent_mod.translate, "translate", with_cgroups)
+  assert a.step(inputs(a)) == "full"
+  assert told == [({"u1": ["fwp_x_cg"], "u2": ["fwp_x_cg"]},
+                   {"fwp_x_cg": {"77"}}, True)]
+  monkeypatch.setattr(agent_mod.translate, "translate", real)
+  a.settled = None
+  a.step(inputs(a))
+  assert told[-1] == ({}, {}, False)
+
 def test_events_left_over_from_a_burst_are_a_full_pass(idle):
   a = idle.a
   posted = []
@@ -460,3 +487,15 @@ def test_same_compares_every_field_and_the_type():
   assert n == other and not agent_mod.same(n, other)
   assert not agent_mod.same(None, n)
   assert not agent_mod.same(model.Namespace("n1"), n)
+
+def test_the_feed_is_made_where_the_node_has_cgroup_v2(tmp_path):
+  from f_agent import cgroups  # noqa: PLC0415
+  store = agent_mod.Store()
+  assert agent_mod.cgroup_feed(str(tmp_path), None, store,
+                               moder=lambda _r: cgroups.V1) is None
+  (tmp_path / "cgroup.controllers").write_text("cpu\n")
+  feed = agent_mod.cgroup_feed(str(tmp_path), None, store)
+  assert isinstance(feed, cgroups.Feed) and not feed.started
+  # Its wake is a pass.
+  feed._wake()
+  assert store.changed.is_set()

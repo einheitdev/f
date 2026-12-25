@@ -553,6 +553,10 @@ class Plan:
   # translates again soon, so the pod's connections are decided by name
   # once it is there (`_hostnet`).
   cgroups_pending: bool = False
+  # {pod uid: [table]}: the cgroup tables that want the cgroup of each
+  # selected hostNetwork pod on the node, which cgroups.Feed writes as
+  # the cgroup appears, before the next pass (`_hostnet`).
+  cgroup_wants: dict = dataclasses.field(default_factory=dict)
   # incremental.Engine's: which of its plans this is, the one its
   # `deltas` ({table: (added, removed)}) are from, and those deltas;
   # None for a whole translation, which the reconciler diffs whole.
@@ -1726,7 +1730,8 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
   """(the names of the policies of `fw_l7` whose drops by name of the
   pods' @tc_ingress decide the connections of the hostNetwork pods
   they select on this node, {name: why} of those whose rules by name
-  do not decide all of them, whether a pod's cgroup is still to come).
+  do not decide all of them, whether a pod's cgroup is still to come,
+  {name: [uid]} of the pods each selects on this node).
 
   Such a pod's connections are the node's own, from the node's address,
   and cross no pod's veth, so its policy's rules there never see them.
@@ -1740,24 +1745,32 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
   more than HOSTNET_POLICIES_MAX, or more than the uplink's program has
   maps for (`translate`, `hook_maps`); a pod whose cgroup is not
   there yet (kubelet makes it as it starts the pod) is the node's until
-  it is, and the agent looks again soon (`Plan.cgroups_pending`). A
-  `proxy to` hands none of them over (the node's own connections are
-  not handed to a proxy)."""
-  mine = [p for p in (getattr(cluster, "pods", None) or {}).values()
-          if p.host_network and p.node == config.node_name
-          and p.phase not in ("Succeeded", "Failed")]
-  on, partial, pending = [], {}, False
-  if not mine:
-    return on, partial, pending
+  it is, and the agent looks again soon (`Plan.cgroups_pending`), and
+  writes it the moment it appears (cgroups.Feed, `Plan.cgroup_wants`).
+  A `proxy to` hands none of them over (the node's own connections are
+  not handed to a proxy).
+
+  The rules stand on every node once the policy selects a hostNetwork
+  pod anywhere in the cluster, with an empty table where it selects
+  none: a pod of a DaemonSet's rollout, or one scheduled to a node it
+  had none on, then needs one table entry, written as its cgroup
+  appears, and no compile, which would take longer than the pod takes
+  to start."""
+  live = [p for p in (getattr(cluster, "pods", None) or {}).values()
+          if p.host_network and p.phase not in ("Succeeded", "Failed")]
+  on, partial, pending, uids = [], {}, False, {}
+  if not live:
+    return on, partial, pending, uids
   for fw in fw_here:
     rules = fw.pods_by_name()
     if not rules or fw.name not in fw_l7:
       continue
     sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
-    hit = sorted((p for p in mine if sel.matches(cluster.identity_key(p))),
-                 key=lambda p: p.key)
-    if not hit:
+    chosen = [p for p in live if sel.matches(cluster.identity_key(p))]
+    if not chosen:
       continue
+    hit = sorted((p for p in chosen if p.node == config.node_name),
+                 key=lambda p: p.key)
     lines = ", ".join(str(r.line) for r in rules)
     names = [p.key for p in hit]
     shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more"
@@ -1769,24 +1782,28 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
             f"the node's own, from the node's address, and cross no "
             f"pod's veth, and ")
     if not has_uplink(config, dual):
-      partial[fw.name] = what + (
-        "the node has no uplink zone, where the node's own connections "
-        "are decided")
+      if hit:
+        partial[fw.name] = what + (
+          "the node has no uplink zone, where the node's own connections "
+          "are decided")
       continue
     mode = lookup.mode
     if mode != cgroups_mod.V2:
-      partial[fw.name] = what + _CGROUP_MODES.get(
-        mode, _CGROUP_MODES[cgroups_mod.NONE]).format(
-          root=getattr(lookup, "root", cgroups_mod.ROOT)) + (
-            ", so their sockets cannot be told from the node's")
+      if hit:
+        partial[fw.name] = what + _CGROUP_MODES.get(
+          mode, _CGROUP_MODES[cgroups_mod.NONE]).format(
+            root=getattr(lookup, "root", cgroups_mod.ROOT)) + (
+              ", so their sockets cannot be told from the node's")
       continue
     if len(on) >= HOSTNET_POLICIES_MAX:
-      partial[fw.name] = what + (
-        f"{HOSTNET_POLICIES_MAX} other FirewallPolicies already decide "
-        f"the hostNetwork pods they select by name on this node, as "
-        f"many as the uplink's park has a bit of its copies for")
+      if hit:
+        partial[fw.name] = what + (
+          f"{HOSTNET_POLICIES_MAX} other FirewallPolicies already decide "
+          f"the hostNetwork pods they select by name on this node, as "
+          f"many as the uplink's park has a bit of its copies for")
       continue
     on.append(fw.name)
+    uids[fw.name] = [p.uid for p in hit]
     found = {p.key: lookup.id_of(p.uid) for p in hit}
     tables[fw.cgroup_table()] = {str(i) for i in found.values()
                                  if i is not None}
@@ -1805,7 +1822,7 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
         + " under the node's root cgroup (kubelet makes it as it starts "
         "the pod), and until it does those connections are the node's "
         "own")
-    if fw.proxies():
+    if hit and fw.proxies():
       why.append(
         f"its proxy to hands over none of the connections of the "
         f"hostNetwork pod{plural} it selects on this node ({shown}): "
@@ -1813,7 +1830,20 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
         f"its drops by name decide them")
     if why:
       partial[fw.name] = "; and ".join(why)
-  return on, partial, pending
+  return on, partial, pending, uids
+
+def cgroup_wants(firewall, on, uids):
+  """{pod uid: [table]}: the cgroup tables of the policies `on` (names
+  of `firewall`'s, firewall.Embedded) that want each selected
+  hostNetwork pod's cgroup on this node (`_hostnet`'s `uids`)."""
+  out = {}
+  for fw in firewall:
+    if fw.name not in on:
+      continue
+    for uid in uids.get(fw.name, ()):
+      if uid:
+        out.setdefault(uid, []).append(fw.cgroup_table())
+  return out
 
 def resolve_upstream(cluster, upstream):
   """The address `upstream` (firewall.UpstreamSpec) is reached at from
@@ -2171,7 +2201,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   fw_proxy = _proxy_modes(cluster, fw_here, fw_l7, fw_partial)
   _unmasqueraded(config, dual, fw_here, fw_proxy, fw_partial)
   # Said last: the policy's rules by name stay in force for the rest.
-  fw_hostnet, hostnet, pending = _hostnet(
+  fw_hostnet, hostnet, pending, hostnet_uids = _hostnet(
     cluster, config, dual, fw_here, fw_l7,
     host_cgroups if host_cgroups is not None else cgroups_mod.Lookup(),
     tables, roles)
@@ -2216,6 +2246,11 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       fw = next(f for f in fw_here if f.name == name)
       tables.pop(fw.cgroup_table(), None)
       roles.pop(fw.cgroup_table(), None)
+      if not hostnet_uids.get(name):
+        # It selects no hostNetwork pod here: nothing to say.
+        text = text_of(fw_proxy)
+        used = hook_maps(text, UPLINK_ZONE, "tc_egress")
+        continue
       hostnet[name] = (
         f"its rules by name do not decide the connections of the "
         f"hostNetwork pods it selects on this node: with them the "
@@ -2237,4 +2272,5 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
               wanted=dict(planner.wanted),
               firewall={fw.name: fw.digest for fw in fw_here},
               firewall_skipped=fw_skipped, firewall_partial=fw_partial,
-              cgroups_pending=pending)
+              cgroups_pending=pending,
+              cgroup_wants=cgroup_wants(fw_here, fw_hostnet, hostnet_uids))

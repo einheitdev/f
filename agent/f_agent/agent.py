@@ -445,6 +445,10 @@ class Agent:
                    if config is not None
                    and getattr(args, "incremental", True) else None)
     self.engine_seq = None
+    # Writes a selected hostNetwork pod's cgroup into its policies'
+    # tables as it appears, between passes (cgroups.Feed); None: the
+    # passes alone find it.
+    self.cgroup_feed = None
     self.verify_every = int(getattr(args, "verify_incremental", 0) or 0)
     self.incremental_passes = 0
     # Why the engine last gave way to a full pass, said once a change.
@@ -647,6 +651,14 @@ class Agent:
                                             "tables_refused", str(exc))
       self.note_policy(cluster, False, "tables_refused", affected)
       raise
+    if self.cgroup_feed is not None:
+      # What this pass wrote of the hostNetwork pods' cgroups, and which
+      # it wants still: the watch writes those as they appear.
+      roles = getattr(plan, "roles", None) or {}
+      cg = {t: plan.tables.get(t, ()) for t, r in roles.items()
+            if r == "cgroup"}
+      self.cgroup_feed.publish(getattr(plan, "cgroup_wants", None) or {},
+                               cg, active=bool(cg))
     datapath = getattr(self.rec, "datapath_facts", None)
     if datapath is not None:
       # Which fwl compiled the bundle in force, and whether the agent
@@ -2032,6 +2044,19 @@ def bootstrap_plan(argv, environ, sizes, client_for=None):
   numbers.save()
   return plan
 
+def cgroup_feed(root, fd, store, moder=cgroups.mode):
+  """The cgroups.Feed that writes a selected hostNetwork pod's cgroup
+  into its tables as kubelet makes it, its watch of `root` started by
+  the first pass that wants one; None without cgroup v2 there."""
+  if moder(root) != cgroups.V2:
+    return None
+  # A cgroup the feed wrote was missing from the last pass, which so left
+  # work pending: waking the loop is a full pass.
+  feed = cgroups.Feed(cgroups.fd_writer(fd), wake=store.changed.set)
+  watch = cgroups.Watch(root, feed.created, feed.gone)
+  feed.start_watch(watch.start)
+  return feed
+
 def node_config(args, environ=None):
   """The translation's Config from the command line `args`; `environ`
   (os.environ) says the API's family."""
@@ -2256,6 +2281,7 @@ def main(argv=None):
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))
   balancer.state = agent.state
+  agent.cgroup_feed = cgroup_feed(args.cgroup_root, fd, store)
   agent.state.set("config", {"unknown_keys": unknown})
   agent.state.set("leftovers", leftover)
   agent.state.set("nodeport_acceleration",

@@ -254,11 +254,36 @@ class TestHostNetwork:
     why = _hostnet_plan(c, masquerade=False).firewall_partial["no-tiktok"]
     assert "the node has no uplink zone" in why
 
-  def test_on_another_node_it_is_not(self):
+  def test_on_another_node_its_rules_stand_ready_with_no_cgroup(self):
+    # Selected on n2 only: n1 carries the rules with an empty table, so
+    # a pod of it that comes to n1 needs a table entry and no compile.
     c = self._with_host_pod(tl.tiktok(), node="n2")
     p = _hostnet_plan(c)
     assert p.firewall_partial == {}
+    assert not p.cgroups_pending
+    assert p.cgroup_wants == {}
+    e = tf.checked(tl.tiktok())
+    assert p.tables[e.cgroup_table()] == set()
+    assert f"pkt.cgroup in {e.cgroup_table()}" in p.text
+    # The pod moved to n1: the same text, one entry more.
+    c.pods["shop/agent"].node = "n1"
+    later = _hostnet_plan(c)
+    assert later.text == p.text
+    assert later.tables[e.cgroup_table()] == {str(AGENT_CG)}
+    assert later.cgroup_wants == {AGENT_UID: [e.cgroup_table()]}
+
+  def test_without_cgroup_v2_elsewhere_nothing_is_said(self):
+    c = self._with_host_pod(tl.tiktok(), node="n2")
+    p = _hostnet_plan(c, cgroups.Fixed({}, cgroups.V1))
+    assert p.firewall_partial == {}
     assert "pkt.cgroup" not in p.text
+
+  def test_a_pod_whose_cgroup_is_to_come_is_wanted(self):
+    c = self._with_host_pod(tl.tiktok(), tl.tiktok("p1"))
+    p = _hostnet_plan(c, cgroups.Fixed({}))
+    e0, e1 = tf.checked(tl.tiktok()), tf.checked(tl.tiktok("p1"))
+    assert p.cgroup_wants == {AGENT_UID: sorted(
+      [e0.cgroup_table(), e1.cgroup_table()])}
 
   def test_one_not_selected_is_not(self):
     c = self._with_host_pod(tl.tiktok())
