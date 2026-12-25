@@ -49,6 +49,7 @@ import re
 import socket
 import sys
 
+from f_agent import cgroups
 from f_agent import fqdn
 from f_agent import firewall
 from f_agent import identity as ids
@@ -69,11 +70,12 @@ def load_fwl():
   module does not import the compiler."""
   from fwl import analyzer, ast, drop_abi, interpreter  # noqa: PLC0415
   from fwl import parser, pkt, rulemeta  # noqa: PLC0415
-  from fwl import endpoint_addrs  # noqa: PLC0415
+  from fwl import endpoint_addrs, l7_explain  # noqa: PLC0415
   return type("Fwl", (), {
     "analyzer": analyzer, "ast": ast, "drop_abi": drop_abi,
     "interpreter": interpreter, "parser": parser, "pkt": pkt,
-    "rulemeta": rulemeta, "endpoint_addrs": endpoint_addrs})
+    "rulemeta": rulemeta, "endpoint_addrs": endpoint_addrs,
+    "l7_explain": l7_explain})
 
 # ---------------------------------------------------------------------------
 # What each rule of the agent's policy is for
@@ -265,15 +267,21 @@ class NodeView:
   pod_idents: dict
   exact: bool = False
   source: str = ""
+  # pod key -> the id of the cgroup of each of the node's hostNetwork
+  # pods, which a FirewallPolicy's rules by name at the uplink select
+  # it by (`pkt.cgroup in`): as the node's root cgroup holds it (exact),
+  # or a number of the model's own (`model_cgroups`).
+  cgroups: dict = dataclasses.field(default_factory=dict)
 
   @classmethod
-  def from_plan(cls, name, plan, config):
+  def from_plan(cls, name, plan, config, cgroup_ids=None):
     """The model of node `name`: what its agent would write."""
     return cls(name=name, config=config, text=plan.text,
                tables=table_data(plan.tables, plan.roles),
                pod_idents=dict(plan.pod_idents), exact=False,
                source="modelled: what f-agent would write for this node "
-               "from the same cluster snapshot")
+               "from the same cluster snapshot",
+               cgroups=dict(cgroup_ids or {}))
 
 def table_data(tables, roles):
   """Tables as the interpreter takes them: an identity set's entries
@@ -286,6 +294,30 @@ def table_data(tables, roles):
       out[name] = sorted(entries)
   return out
 
+# Where the numbers a model gives the hostNetwork pods' cgroups start
+# (`model_cgroups`): a node's own are its cgroup directories' inode
+# numbers, which a model cannot know.
+MODEL_CGROUP_BASE = 1 << 40
+
+def model_cgroups(cluster):
+  """{pod uid: cgroup id} a model gives each hostNetwork pod: a number
+  of its own, which the modelled tables and the pod's packets share
+  (a node's agent finds the real one under its root cgroup)."""
+  pods = sorted((p for p in cluster.pods.values()
+                 if p.host_network and p.uid), key=lambda p: p.key)
+  return {p.uid: MODEL_CGROUP_BASE + i for i, p in enumerate(pods)}
+
+def node_cgroups(cluster, node, ids_of):
+  """{pod key: cgroup id} of the hostNetwork pods on `node` whose
+  cgroup `ids_of(uid)` gives (None: not there)."""
+  out = {}
+  for p in cluster.pods.values():
+    if p.host_network and p.node == node and p.uid:
+      cid = ids_of(p.uid)
+      if cid is not None:
+        out[p.key] = cid
+  return out
+
 def model_views(cluster, config, allocator_for=None, only=None,
                 firewall_policies=None):
   """{node: NodeView} modelled for every node of `cluster` (or those in
@@ -296,6 +328,10 @@ def model_views(cluster, config, allocator_for=None, only=None,
   None checks the cluster's as an agent with no history would."""
   shared = ids.Allocator()
   out = {}
+  # Every node's model finds every pod's cgroup: what its agent does
+  # once kubelet has made it.
+  found = model_cgroups(cluster)
+  lookup = cgroups.Fixed(found)
   for name in sorted(cluster.nodes):
     if only is not None and name not in only:
       continue
@@ -305,8 +341,10 @@ def model_views(cluster, config, allocator_for=None, only=None,
     else:
       alloc = shared if config.tunnel else ids.Allocator()
     plan = translate.translate(cluster, alloc, cfg,
-                               firewall=firewall_policies)
-    out[name] = NodeView.from_plan(name, plan, cfg)
+                               firewall=firewall_policies,
+                               host_cgroups=lookup)
+    out[name] = NodeView.from_plan(
+      name, plan, cfg, node_cgroups(cluster, name, found.get))
   return out
 
 # ---------------------------------------------------------------------------
@@ -329,11 +367,16 @@ class End:
   proto: str | None = None
   # For a DNS name given as the destination: how it was resolved.
   resolved: str = ""
+  # A hostNetwork pod's key: it sends as its node (`kind` node), from
+  # the node's address, its sockets in a cgroup of its own.
+  host_pod: str = ""
 
   def label(self):
     """How the end is written in output."""
     if self.kind == "ip":
       return self.name or self.address
+    if self.host_pod:
+      return f"pod {self.host_pod} (hostNetwork, node {self.name})"
     return f"{self.kind} {self.name}"
 
 def _split_port(text):
@@ -407,7 +450,7 @@ def resolve(cluster, words, family=None, want_port=False, names=False,
     if pod.host_network:
       return End("node", pod.node, _node_address(cluster, pod.node,
                                                  family), pod.node, port,
-                 proto)
+                 proto, host_pod=thing)
     addr = pod.ip6 if (family == 6 or not pod.ip) else pod.ip
     if not addr:
       raise ExplainError(f"pod {thing} has no address yet")
@@ -550,6 +593,10 @@ class Hop:
   # [{"policy", "state": ["ban", "rate"]}]. explain reads that state as
   # empty, so such a hook is never exact.
   learned: list = dataclasses.field(default_factory=list)
+  # The hook holds the connection for f-l7 (fwl's l7_explain.explain:
+  # the rules its answer depends on, and with `--sni`/`--host` what
+  # f-l7 decides); None where nothing holds it.
+  l7: dict | None = None
 
   @property
   def where(self):
@@ -598,11 +645,15 @@ class Report:
   # `--sni` / `--host`: the name asked about and what it changes here
   # (`name_note`), or None when no name was given.
   name: dict | None = None
+  # From a hostNetwork pod: {pod, node, cgroup, text}, the cgroup its
+  # packets are sent from (`Explainer.explain`), or None.
+  host_pod: dict | None = None
 
   def to_json(self):
     """The report as `--json` gives it."""
     return {
       "name": self.name,
+      "host_pod": self.host_pod,
       "from": dataclasses.asdict(self.src),
       "to": dataclasses.asdict(self.dst),
       "proto": self.proto, "port": self.port, "verdict": self.verdict,
@@ -639,6 +690,7 @@ class _NodeState:
     self.fwl = fwl
     program = fwl.analyzer.analyze(fwl.parser.parse(view.text))
     self.blocks = {}
+    self.zps = {}
     self.rules = {}
     lines = view.text.split("\n")
     learned = learned_tables(fwl, program)
@@ -646,6 +698,7 @@ class _NodeState:
     for zp in program.programs:
       if not zp.hook.is_tc:
         continue
+      self.zps[(zp.zone_name, zp.hook.kind)] = zp
       self.blocks[(zp.zone_name, zp.hook.kind)] = fwl.ast.Program(
         programs=[zp], zones=program.zones, helpers=program.helpers,
         tables=program.tables, table_aliases=program.table_aliases,
@@ -793,6 +846,9 @@ class Explainer:
                   for n, v in views.items()}
     any_view = next(iter(views.values()))
     self.config = any_view.config
+    # The name a connection is asked about (`explain`'s `name`): (field,
+    # name, fwl's l7 facts), or None.
+    self.asked = None
 
   # -- placement -------------------------------------------------------
 
@@ -882,12 +938,9 @@ class Explainer:
       hop.record = dataclasses.asdict(res.drop_events[0])
     metas = st.rules[(zone, hook)]
     if res.rule is not None and res.rule in metas:
-      m = dict(metas[res.rule])
-      m["meaning"] = (_firewall_meaning(m["firewall"]) if "firewall" in m
-                      else meaning(m["text"])[1])
-      m["policy_id"] = f"0x{st.policy_id:08x}"
-      hop.rule = m
+      hop.rule = _rule_meta(metas[res.rule], st)
     hop.checks, hop.why = self._reasons(st, metas, trace)
+    self._l7(st, zone, hook, packet, res, hop, metas)
     ban = (verdict != "drop" and before is not None and any(
       "ban" in (metas.get(t["rule"]) or {}).get("learned", ())
       for t in trace if t["kind"] == "rule")
@@ -908,6 +961,55 @@ class Explainer:
     if res.carried_ident is not None:
       hop.out["_carried"] = res.carried_ident
     return hop
+
+  def _l7(self, st, zone, hook, packet, res, hop, metas):
+    """When the hook holds the connection for f-l7 (`hop.l7`): what it
+    decides by the name asked about (`asked`), which the hop's verdict
+    becomes, or the rules its answer depends on. f-l7 reads the
+    connection's first bytes; the SYN this walks is let through to
+    them."""
+    zp = st.zps.get((zone, hook))
+    if zp is None or getattr(zp, "l7_park", None) is None:
+      return
+    given = self.asked[2] if self.asked else None
+    out = self.fwl.l7_explain.explain(zp, packet, res, st.view.text,
+                                      given, st.view.tables)
+    if out is None:
+      return
+    hop.l7 = out
+    d = out.get("decision")
+    if d is None:
+      rules = ", ".join(f"rule {e['rule']} (line {e['line']})"
+                        for e in out["depends"]) or "none"
+      hop.why.append(f"held for f-l7, which decides it by its name on its "
+                     f"first bytes: the rules that read the name here are "
+                     f"{rules} (--sni or --host says which decides)")
+      return
+    field, name = self.asked[0], self.asked[1]
+    meta = metas.get(d["rule"] if d["rule"] is not None
+                     else self.fwl.drop_abi.RULE_DEFAULT)
+    fw = (meta or {}).get("firewall")
+    if fw is not None:
+      # A FirewallPolicy's rule: named as written there.
+      which = (f"FirewallPolicy {fw['policy']}, "
+               + ("its default" if fw["index"] == "default"
+                  else f"rule {fw['index']}")
+               + f" (line {fw['line']}: {' '.join(fw['text'].split())})")
+    elif d["rule"] is not None:
+      which = f"rule {d['rule']} (line {d['line']}: {d['statement']})"
+    else:
+      which = f"the block's default (line {d['line']})"
+    d["by"] = which
+    words = {"deny": "reset", "proxy": "handed to the proxy",
+             "allow": "sent on"}[d["verdict"]]
+    hop.why.insert(0, f"held for f-l7, which reads {field} {name}: {words} "
+                   f"by {which}")
+    if d["verdict"] != "deny":
+      return
+    hop.verdict = "drop"
+    hop.decided_by = "l7"
+    if meta is not None:
+      hop.rule = _rule_meta(meta, st)
 
   def _banned_drops(self, st, before, block, packet, ident, addrs,
                     carried, tunnel_key):
@@ -1080,8 +1182,10 @@ class Explainer:
   # -- the question ------------------------------------------------------
 
   def explain(self, src, dst, proto=None, port=None, sport=DEFAULT_SPORT,
-              reply=True):
-    """The Report for a packet from End `src` to End `dst`."""
+              reply=True, name=None):
+    """The Report for a packet from End `src` to End `dst`. `name`:
+    (field, name) the connection names (`tls.sni` or `http.host`), which
+    a hook that holds it for f-l7 decides it by."""
     proto = (proto or dst.proto or "tcp").lower()
     port = port if port is not None else dst.port
     if port is None:
@@ -1102,6 +1206,13 @@ class Explainer:
       st.svc = self.fwl.interpreter.ServiceState()
     first = _packet(self.fwl, proto, src.address, dst.address, sport, port,
                     syn=True, ack=False)
+    self.asked = None
+    if name is not None:
+      field, value = name
+      facts = (self.fwl.l7_explain.facts(sni=value) if field == "tls.sni"
+               else self.fwl.l7_explain.facts(host=value))
+      self.asked = (field, value, facts)
+    host = self._host_pod(src, first)
     arrival = None
     if src.kind == "ip":
       arrival = (self._place(dst.address)[2]
@@ -1125,8 +1236,31 @@ class Explainer:
                  nodes={n: {"exact": v.exact, "source": v.source,
                             "policy_id": f"0x{self.state[n].policy_id:08x}"}
                         for n, v in self.views.items()})
+    rep.host_pod = host
     rep.headline, rep.depends_on_dns = self.headline(rep)
     return rep
+
+  def _host_pod(self, src, packet):
+    """From a hostNetwork pod: its packets carry the cgroup its sockets
+    are in (`pkt.cgroup`), as its node's view has it; the Report's
+    `host_pod`. None from anything else."""
+    if not src.host_pod:
+      return None
+    view = self.views.get(src.node)
+    cid = view.cgroups.get(src.host_pod) if view is not None else None
+    if cid is not None:
+      packet["cgroups"] = (cid,)
+      text = (f"pod {src.host_pod} is on the host network: it sends as "
+              f"node {src.node}, from the node's address, its sockets in "
+              f"cgroup {cid}, which a FirewallPolicy that selects it "
+              f"decides its connections by at the uplink")
+    else:
+      text = (f"pod {src.host_pod} is on the host network, and node "
+              f"{src.node} has no cgroup of it (kubelet makes it as it "
+              f"starts the pod): it sends as the node, and no "
+              f"FirewallPolicy that selects it decides its connections")
+    return {"pod": src.host_pod, "node": src.node, "cgroup": cid,
+            "text": text}
 
   # -- the answer in one line ----------------------------------------------
 
@@ -1351,6 +1485,14 @@ class Explainer:
                  "write there from the same cluster snapshot, not that "
                  f"node's own files; {numbering}.")
     return out
+
+def _rule_meta(meta, st):
+  """A rule's entry of `_NodeState.rules`, as a hop names it."""
+  m = dict(meta)
+  m["meaning"] = (_firewall_meaning(m["firewall"]) if "firewall" in m
+                  else meaning(m["text"])[1])
+  m["policy_id"] = f"0x{st.policy_id:08x}"
+  return m
 
 def _learned_of(metas, trace, ban):
   """The FirewallPolicies whose learned state could change a hook's
@@ -1586,27 +1728,48 @@ def _leg_line(leg):
 _L7_FIELD = re.compile(r"\b(?:tls\.(?:sni|alpn|ech|present)|"
                        r"http\.(?:host|present))\b")
 
-def name_note(views, name, field):
+def name_note(views, name, field, report=None):
   """What a name (`--sni` or `--host`) changes on the nodes of this
-  answer: `{field, name, read_by: [nodes], text}`. A connection is
-  decided by name only where a policy holds it for f-l7: a gateway
-  zone's @xdp block, or an endpoints zone's @tc_ingress block (the
-  pods' veths). The policies the agent writes hold none yet, so on a
-  cluster's path the name changes nothing unless a node's policy reads
-  one; such a node is named, and the answer is said to stop short of
-  it."""
+  answer: `{field, name, read_by: [nodes], held: [hooks], text}`. A
+  connection is decided by name only where a hook holds it for f-l7
+  (a gateway zone's @xdp block, a pods' veth, a node's uplink for its
+  own connections); with `report`, the hooks of its path that hold it
+  (`Hop.l7`) are named with what f-l7 decides there, which the
+  report's verdict already is. Without a hook that holds it, the name
+  changes nothing on the path; the nodes whose policy reads a name are
+  named."""
   read_by = sorted(n for n, v in views.items()
                    if _L7_FIELD.search(v.text or ""))
-  if not read_by:
+  held = []
+  for leg in (report.legs if report is not None else ()):
+    for h in leg.hops:
+      d = (h.l7 or {}).get("decision")
+      if d is not None:
+        held.append({"node": h.node, "at": h.where,
+                     "verdict": d["verdict"], "rule": d["rule"],
+                     "line": d["line"], "statement": d["statement"],
+                     "by": d.get("by", "")})
+  if held:
+    words = {"deny": "reset", "proxy": "handed to the proxy",
+             "allow": "sent on"}
+    text = "; ".join(
+      f"held for f-l7 at {h['node']}, {h['at']}: {field} {name} is "
+      f"{words[h['verdict']]} by {h['by']}" for h in held)
+  elif not read_by:
     text = (f"no policy on these nodes decides a connection by its name: "
             f"{field} {name} changes nothing here (f decides by name "
             f"where a policy holds a connection for f-l7: a gateway "
             f"zone's @xdp block or an endpoints zone's @tc_ingress)")
+  elif report is not None:
+    text = (f"the policy of {', '.join(read_by)} reads names, but no hook "
+            f"on this path holds this connection for f-l7: {field} "
+            f"{name} changes nothing on it")
   else:
     text = (f"the policy of {', '.join(read_by)} reads names; this answer "
             f"is the connection's opening, before f-l7 reads {field} "
             f"{name}, and does not say what f-l7 decides")
-  return {"field": field, "name": name, "read_by": read_by, "text": text}
+  return {"field": field, "name": name, "read_by": read_by, "held": held,
+          "text": text}
 
 def format_report(rep, verbose=False):
   """The report as text: the headline, then one hook to a block. With
@@ -1617,6 +1780,8 @@ def format_report(rep, verbose=False):
            f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})", ""]
   if rep.name:
     lines.insert(2, f"name: {rep.name['text']}")
+  if rep.host_pod:
+    lines.insert(2, f"hostNetwork: {rep.host_pod['text']}")
   if rep.dst.resolved:
     lines.insert(2, f"({rep.dst.resolved})")
   if not verbose:
@@ -1820,6 +1985,11 @@ def gather(args, out_err=sys.stderr):
                               aargs.record_dir,
                               fdctl.FdClient(aargs.fd_socket))
       _fill_idents(local, cluster)
+      # The hostNetwork pods' cgroups as the node's root cgroup has
+      # them now, which its tables may not hold yet.
+      local.cgroups = node_cgroups(
+        cluster, local.name,
+        cgroups.Lookup(getattr(aargs, "cgroup_root", cgroups.ROOT)).id_of)
     except (OSError, ValueError) as exc:
       print(f"f-agent explain: this node's running policy cannot be read "
             f"({exc}); every node is modelled", file=out_err)
@@ -1880,6 +2050,14 @@ def build_parser():
                     "as --sni")
   return ap
 
+def _asked(args):
+  """(field, name) of `--sni` / `--host`, or None."""
+  if args.sni:
+    return ("tls.sni", args.sni)
+  if args.host:
+    return ("http.host", args.host)
+  return None
+
 def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
         fwl=None, resolver=lookup):
   """`f-agent explain`."""
@@ -1897,11 +2075,11 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
       _family_of(src.address) if src.kind != "svc" else None),
       names=True, resolver=resolver,
       where=f"by node {local}'s resolver" if local else "here")
+    asked = _asked(args)
     report = Explainer(cluster, views, fwl, local=local).explain(
-      src, dst, sport=args.sport, reply=not args.no_reply)
-    if args.sni or args.host:
-      report.name = name_note(
-        views, args.sni or args.host, "tls.sni" if args.sni else "http.host")
+      src, dst, sport=args.sport, reply=not args.no_reply, name=asked)
+    if asked is not None:
+      report.name = name_note(views, asked[1], asked[0], report)
   except ExplainError as exc:
     print(f"f-agent explain: {exc}", file=err)
     return 2
@@ -2098,11 +2276,11 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
       _family_of(src.address) if src.kind != "svc" else None),
       names=True, resolver=resolver,
       where=f"by node {local}'s resolver" if local else "here")
+    asked = _asked(args)
     report = Explainer(cluster, views, fwl, local=local).explain(
-      src, dst, sport=args.sport, reply=not args.no_reply)
-    if args.sni or args.host:
-      report.name = name_note(
-        views, args.sni or args.host, "tls.sni" if args.sni else "http.host")
+      src, dst, sport=args.sport, reply=not args.no_reply, name=asked)
+    if asked is not None:
+      report.name = name_note(views, asked[1], asked[0], report)
   except ExplainError as exc:
     print(f"f-agent simulate: {exc}", file=err)
     return 2
