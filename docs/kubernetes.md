@@ -929,7 +929,7 @@ The Gateway API's CRDs come from its release (`kubectl apply --server-side -f ht
 - **Fail closed.** While f-l7 is gone on a node, `fd` does not listen on the node ports there (a SYN is reset by the node's kernel, and connections it had queued are reset), and the node's EndpointSlice for the Gateway goes not ready, so the Services translation sends new connections to the other nodes. A node without Layer 7 is never an endpoint. With no node serving it, the Gateway is `Programmed: False` (`Pending`).
 - **Status** is written by one agent at a time (the Lease `f-lb/gateway`). `kubectl exec -n kube-system ds/f -c fd -- fctl status` says under `l7.handoff.gateway` which node ports the node listens on and how many legs to backends fwd opened and refused (`legs_opened`, `legs_refused`); f-l7's counters `gw_accepted`, `gw_routed`, `gw_no_route`, `gw_no_backend`, `gw_refused`, `gw_deadline` say what became of each connection.
 
-**Verified** on kind, natively routed and through the tunnel, both families (`tests/e2e/kind_gateway.py`), and with the Gateway API's own conformance suite for `TLSRoute` ([kubernetes-internals.md § Gateway API TLSRoute](kubernetes-internals.md#gateway-api-tlsroute)).
+**Verified** on kind, natively routed and through the tunnel, both families, `spec.addresses` among it (`tests/e2e/kind_gateway.py`), and with the Gateway API's own conformance suite for `TLSRoute` ([kubernetes-internals.md § Gateway API TLSRoute](kubernetes-internals.md#gateway-api-tlsroute)).
 
 ## Operating
 
