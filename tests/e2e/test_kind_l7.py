@@ -204,3 +204,59 @@ def test_the_link_path_is_judged_per_node(monkeypatch):
     assert not kind_l7.link_path(None)[0], bad
   answers["f-b"] = {}
   assert not kind_l7.link_path(None)[0]
+
+def test_l20s_pod_is_one_the_host_pods_policy_selects():
+  pod = kind_l7.startup_pod("start-a", "a", "f-compiler:x", "172.18.0.9")
+  assert pod["spec"]["hostNetwork"] is True
+  assert pod["spec"]["nodeName"] == "a"
+  assert pod["metadata"]["labels"] == (
+    kind_l7.HOST_PODS["spec"]["podSelector"]["matchLabels"])
+  cmd = pod["spec"]["containers"][0]["command"]
+  assert cmd[:3] == ["python3", "-c", kind_l7.STARTUP]
+  assert cmd[3:] == ["172.18.0.9", str(kind_l7.STARTUP_S),
+                     "evil.allowed.test"]
+  compile(kind_l7.STARTUP, "STARTUP", "exec")
+
+@pytest.mark.parametrize("tally,passed", [
+  ({"words": {"RST": 380}, "ok": [], "rst": [0.06]}, True),
+  ({"words": {"OK": 1, "RST": 379}, "ok": [0.05, 0.05], "rst": [0.1]},
+   False),
+  ({"words": {"OK": 400}, "ok": [0.05, 8.0], "rst": []}, False),
+  ({"words": {"NOCONN": 3}, "ok": [], "rst": []}, False),
+  (None, False),
+])
+def test_l20s_window_passes_with_not_one_answer(tally, passed):
+  assert kind_l7.startup_window(tally)[0] is passed
+
+def test_l20s_tally_is_read_from_the_log():
+  class Run:
+    def __init__(self, text):
+      self.text = text
+
+    def k(self, *_a, **_kw):
+      return self.text
+  line = '{"words": {"RST": 2}, "ok": [], "rst": [0.1]}'
+  assert kind_l7.startup_tally(Run("x\n" + line + "\n"), "p") == {
+    "words": {"RST": 2}, "ok": [], "rst": [0.1]}
+  assert kind_l7.startup_tally(Run(""), "p") is None
+  assert kind_l7.startup_tally(Run("{oops"), "p") is None
+
+def test_l20_reads_when_the_agent_wrote_each_cgroup():
+  log = (
+    "2026-12-25T21:40:01.123456789Z 2026-12-25 21:40:01,123 INFO f-agent: "
+    "cgroups: pod u1's cgroup 4242 written into fwp_x_cg 1.2 ms after it "
+    "appeared\n"
+    "2026-12-25T21:40:02.5Z ... cgroups: pod u1's cgroup 4242 written "
+    "into fwp_y_cg 0.1 ms after it appeared\n"
+    "2026-12-25T21:40:03Z ... cgroups: pod u2's cgroup 7 in fwp_x_cg, "
+    "fwp_y_cg by the pass, 40.0 ms after it appeared\n"
+    "2026-12-25T21:40:04Z ... cgroups: pod u3's cgroup 8 in fwp_x_cg by "
+    "the pass, 12.5 ms after it appeared\n"
+    "2026-12-25T21:40:03Z ... sync: COMPILED\n"
+    "bad cgroups: pod u4's cgroup 1 written into t 1 ms after it appeared\n")
+  got = kind_l7.written_at(log)
+  assert sorted(got) == ["u1", "u2", "u3"]
+  assert got["u2"][1:] == ("pass", 40.0)
+  assert abs(got["u1"][0] - 1798234801.123456) < 1e-3
+  assert got["u1"][1:] == ("feed", 1.2)
+  assert got["u3"][1:] == ("pass", 12.5)

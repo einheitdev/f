@@ -117,7 +117,19 @@ host network.
       held at the uplink by its cgroup); from the `hostb` pod beside it
       on the same node, and from the node itself (curl in the node's
       container), evil.allowed.test reaches the web server (not held);
-      the drop events name the policy, its rule and the name.
+      the drop events name the policy, its rule and the name; and
+      `f-agent explain --sni` on the first node answers so: from host-0
+      evil.allowed.test is dropped by `host-pods`, www.allowed.test
+      allowed, and from hostb-0 evil.allowed.test allowed;
+  L20. the startup window: a pod `host-pods` selects, started on the
+      first node (beside host-0, which it selects) and on the last
+      (where, host-1 deleted, it selects none: the policy's rules stand
+      there for host-0's sake, with no cgroup in their table), three at
+      once on each, connects to evil.allowed.test from its container's
+      first moment, 20 ms apart for 8 s: not one connection reaches the
+      web server (the
+      agent writes the pod's cgroup into the table as kubelet makes it,
+      before the runtime starts the container), and they are reset.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -127,8 +139,10 @@ in DIR/<role> (written as root; `sudo rm -rf` it afterwards).
 """
 
 import argparse
+import datetime
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -345,6 +359,60 @@ except socket.timeout:
   word = "TIMEOUT"
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
+
+# L20's: a hostNetwork pod's first connections. From the moment its
+# container's process starts, for argv[2] seconds, CLIENT's hello to
+# argv[1]:443 (IPv4) naming argv[3] again and again, 20 ms apart; then
+# prints JSON {"words": {<word>: count}, "ok": [seconds from the start
+# of each one the server answered, the first and the last], "rst": [the
+# first reset], "start": the wall clock at its start} and sleeps.
+STARTUP = r"""
+import hashlib, json, socket, ssl, sys, time
+t0, wall = time.monotonic(), time.time()
+host, seconds, sni = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+def hello():
+  inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+  o = ctx.wrap_bio(inb, outb, server_hostname=sni)
+  try:
+    o.do_handshake()
+  except ssl.SSLWantReadError:
+    pass
+  return outb.read()
+def one():
+  h = hello()
+  try:
+    s = socket.create_connection((host, 443), timeout=2)
+  except OSError:
+    return "NOCONN"
+  try:
+    s.sendall(h)
+    got = s.recv(200).decode().strip()
+    return ("OK" if got == hashlib.sha256(h).hexdigest()
+            else "BAD" if got else "EOF")
+  except ConnectionResetError:
+    return "RST"
+  except socket.timeout:
+    return "TIMEOUT"
+  finally:
+    s.close()
+words, ok, rst = {}, [], []
+while time.monotonic() - t0 < seconds:
+  w = one()
+  t = round(time.monotonic() - t0, 3)
+  words[w] = words.get(w, 0) + 1
+  (ok if w == "OK" else rst if w == "RST" else []).append(t)
+  time.sleep(0.02)
+print(json.dumps({"words": words, "ok": ok[:1] + ok[-1:],
+                  "rst": rst[:1], "start": wall}), flush=True)
+time.sleep(1e9)
+"""
+# How long L20's pods connect from their start, and how many start at
+# once on each node.
+STARTUP_S = 8
+STARTUP_PODS = 3
 
 # The FirewallPolicy of L18: the node's own connections, by name.
 NODES_NO_EVIL = {
@@ -1038,9 +1106,9 @@ def firewall_scenario(run, results, nodes, has6):
                 for p, n in want.items()) for ln in lines),
     f"names {names}; lines {lines[:4]}")
 
-def node_scenario(run, results, docker, nodes, web, has6):
-  """L18-L19: the node's own connections by name, and a hostNetwork
-  pod's by its policy."""
+def node_scenario(run, results, docker, nodes, web, has6, image):
+  """L18-L20: the node's own connections by name, and a hostNetwork
+  pod's by its policy, from its start."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -1109,9 +1177,20 @@ def node_scenario(run, results, docker, nodes, web, has6):
   name = ("L19. a pods block by name selecting one hostNetwork pod of two "
           "on each node: in force, its evil name reset by its cgroup at "
           "the uplink, the other pod and the node itself not held, both "
-          "families")
+          "families; explain --sni answers so from each pod")
   judge(results, name, cases)
   pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  asked = {
+    (src, sni): explain_sni(run, pod_a, f"demo/{src}", f"{w4}:443/tcp", sni)
+    for src, sni in (("host-0", "evil.allowed.test"),
+                     ("host-0", "www.allowed.test"),
+                     ("hostb-0", "evil.allowed.test"))}
+  explained = (
+    asked[("host-0", "evil.allowed.test")][0] == "dropped"
+    and "FirewallPolicy host-pods" in asked[("host-0",
+                                             "evil.allowed.test")][1]
+    and asked[("host-0", "www.allowed.test")][0] == "allowed"
+    and asked[("hostb-0", "evil.allowed.test")][0] == "allowed")
   dropped = [d for d in agent_json(run, pod_a, "drops")
              if d.get("hook") == "l7" and d.get("firewall")
              and d["firewall"].get("policy") == "host-pods"]
@@ -1119,11 +1198,140 @@ def node_scenario(run, results, docker, nodes, web, has6):
   ok, detail = results[name]
   results[name] = (
     ok and len(states) >= 2 and set(states.values()) == {"enforced"}
-    and bool(dropped)
+    and bool(dropped) and explained
     and all(d.get("name") == "evil.allowed.test" for d in dropped)
     and any("FirewallPolicy host-pods rule" in ln for ln in lines),
-    f"states {states}; drops {lines[:2]}; " + detail)
+    f"states {states}; drops {lines[:2]}; explain "
+    + "; ".join(f"{s} {n}: {v[0]} ({v[1][:90]})"
+                for (s, n), v in asked.items()) + "; " + detail)
+  startup_scenario(run, results, nodes, w4, image)
   run.k("delete", "firewallpolicy", "host-pods")
+
+def explain_sni(run, f_pod, src, dst, sni):
+  """(verdict, headline) of `f-agent explain --from pod <src> --to <dst>
+  --sni <sni>` in f pod `f_pod`'s agent: what the node's own policy and
+  tables, and the pod's cgroup there, decide."""
+  text = run.k("exec", "-n", "kube-system", f_pod, "-c", "agent", "--",
+               "f-agent", "explain", "--from", "pod", src, "--to", dst,
+               "--sni", sni, "--json", check=False, quiet=True)
+  try:
+    doc = json.loads(text)
+  except ValueError:
+    return ("ERROR", (text or "")[-200:])
+  return (doc.get("verdict", ""), doc.get("headline", ""))
+
+def startup_pod(name, node, image, addr):
+  """A hostNetwork pod `host-pods` selects, running STARTUP to `addr`."""
+  return {"apiVersion": "v1", "kind": "Pod",
+          "metadata": {"name": name, "namespace": "demo",
+                       "labels": {"role": "host"}},
+          "spec": {"nodeName": node, "hostNetwork": True,
+                   "tolerations": [{"operator": "Exists"}],
+                   "terminationGracePeriodSeconds": 1,
+                   "containers": [{"name": "c", "image": image,
+                                   "imagePullPolicy": "Never",
+                                   "command": [
+                                     "python3", "-c", STARTUP, addr,
+                                     str(STARTUP_S),
+                                     "evil.allowed.test"]}]}}
+
+def startup_tally(run, name):
+  """STARTUP's JSON line in pod demo/<name>'s log, or None."""
+  text = run.k("logs", "-n", "demo", name, check=False, quiet=True)
+  for line in (text or "").splitlines():
+    if line.startswith("{"):
+      try:
+        return json.loads(line)
+      except ValueError:
+        return None
+  return None
+
+def startup_window(tally):
+  """(passed, words) of one STARTUP tally: none of its connections to
+  the refused name reached the server, and some were reset."""
+  if not tally:
+    return False, "no tally"
+  words = tally.get("words") or {}
+  return (not words.get("OK") and words.get("RST", 0) > 0,
+          f"{words}, answered at {tally.get('ok')}s, first reset at "
+          f"{tally.get('rst')}s")
+
+# The agent's line as a pod's cgroup is in its policy's table: written
+# by cgroups.Feed as it appeared, or by the pass, which found it there.
+_WRITTEN = re.compile(
+  r"cgroups: pod (\S+)'s cgroup \d+ (written into|in) \w+(?:, \w+)* "
+  r"(?:by the pass, )?([0-9.]+) ms after it appeared")
+
+def written_at(text):
+  """{pod uid: (seconds since the epoch, "feed" or "pass", ms from its
+  cgroup's appearing)} of the first time each pod's cgroup is said in
+  its table in an agent's log read with `--timestamps`."""
+  out = {}
+  for line in (text or "").splitlines():
+    stamp, _, rest = line.partition(" ")
+    m = _WRITTEN.search(rest)
+    if not m or m.group(1) in out:
+      continue
+    # RFC 3339 with nanoseconds: to the microsecond fromisoformat reads.
+    head, _, frac = stamp.rstrip("Z").partition(".")
+    try:
+      t = datetime.datetime.fromisoformat(
+        f"{head}.{(frac + '000000')[:6]}+00:00")
+    except ValueError:
+      continue
+    out[m.group(1)] = (t.timestamp(),
+                       "feed" if m.group(2) == "written into" else "pass",
+                       float(m.group(3)))
+  return out
+
+def startup_scenario(run, results, nodes, addr, image):
+  """L20: a selected hostNetwork pod's connections from its first."""
+  # On the first node `host-pods` selects host-0 already; on the last,
+  # once host-1 is gone, no pod, and the policy selects host-0 on
+  # another node.
+  run.k("delete", "pod", "-n", "demo", f"host-{len(nodes) - 1}",
+        "--wait=true")
+  time.sleep(5)
+  cases = {"a": (nodes[0], "beside a pod it selects"),
+           "b": (nodes[-1], "on a node where it selects none")}
+  names = {f"start-{c}{i}": c for c in cases for i in range(STARTUP_PODS)}
+  for name, c in names.items():
+    run.k("apply", "-f", "-", stdin=json.dumps(
+      startup_pod(name, cases[c][0], image, addr)))
+  out = {}
+  for name in names:
+    out[name] = base.wait(f"{name}'s tally", lambda n=name: startup_tally(
+      run, n), timeout=240, every=2)
+  # When each pod's cgroup went into the table, against when its
+  # container's process started: informative, not judged.
+  wrote = {}
+  for p in f_pods(run).values():
+    wrote.update(written_at(run.k(
+      "logs", "-n", "kube-system", p["metadata"]["name"], "-c", "agent",
+      "--timestamps", "--since=15m", check=False, quiet=True)))
+  detail, ok = [], True
+  for c, (node, what) in cases.items():
+    words = {}
+    for name in (n for n, k in names.items() if k == c):
+      passed, said = startup_window(out[name])
+      ok &= passed
+      for w, k in ((out[name] or {}).get("words") or {}).items():
+        words[w] = words.get(w, 0) + k
+      uid = run.kj("get", "pod", "-n", "demo", name)["metadata"]["uid"]
+      start = (out[name] or {}).get("start")
+      if uid in wrote and start:
+        at, by, after = wrote[uid]
+        said += (f"; its cgroup in the table {start - at:.3f}s before its "
+                 f"process started (by the {by}, {after:.0f} ms after it "
+                 f"appeared)")
+      detail.append(f"{name} {what} ({node}): {said}")
+    detail.append(f"{what}: {words}")
+  results["L20. a selected hostNetwork pod's connections from its "
+          "container's start: not one to the refused name reaches the "
+          "server, beside a selected pod and on a node with none"] = (
+            ok, "; ".join(detail))
+  for name in names:
+    run.k("delete", "pod", "-n", "demo", name, "--wait=false", check=False)
 
 def l7_ready(run):
   """node -> whether its f pod's l7 container is ready, every pod
@@ -1252,7 +1460,8 @@ def main():
     scenario(run, results, args.docker, web, nodes, has6)
     seccomp_check(run, results)
     firewall_scenario(run, results, nodes, has6)
-    node_scenario(run, results, args.docker, nodes, web, has6)
+    node_scenario(run, results, args.docker, nodes, web, has6,
+                  args.compiler_image)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -1263,7 +1472,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 19
+  ok = len(results) == 20
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
