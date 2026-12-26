@@ -288,6 +288,13 @@ def decidable(v: l7_abi.CtValue, base: int) -> bool:
                                               l7_abi.L7_ALLOW)
 
 
+def gap_orphan(v: l7_abi.CtValue) -> bool:
+  """`GapOrphan` (include/f/l7_abi.h): a rewrite's anchor a segment
+  without SYN made, which the park refused as an orphan."""
+  return (v.l7_state == l7_abi.L7_DENY and v.l7_rule == l7_abi.RULE_NONE
+          and v.l7_base == 0 and not v.state & 0x80)
+
+
 def put_back(v: l7_abi.CtValue) -> l7_abi.CtValue:
   """`PutBack` (src/l7_abi.cc): what f-l7 puts back of an entry it took
   out and may not decide. As it was, but one with no L7 state is
@@ -553,17 +560,39 @@ class L7Bench:
     if between is not None:
       between()
     if not decidable(took, base):
-      self.put_new(src, dst, sport, dport, put_back(took))
+      self.put_over(src, dst, sport, dport, put_back(took))
       return "gone"
     new = l7_abi.CtValue(
       last_seen_ns=took.last_seen_ns, packets=took.packets,
       l7_base=took.l7_base, state=took.state, l7_state=state,
       l7_guard=guard, l7_copies=0, l7_rule=rule,
       l7_released=tag if state == l7_abi.L7_ALLOW else 0)
-    err = self.put_new(src, dst, sport, dport, new)
+    err = self.put_over(src, dst, sport, dport, new)
     if err == 0:
       return "written"
     return "gone" if err == -errno.EEXIST else "failed"
+
+  def put_over(self, src: str, dst: str, sport: int, dport: int,
+               value: l7_abi.CtValue, tries: int = 3) -> int:
+    """`PutOver` (src/l7_abi.cc): `put_new`, and where the flow has an
+    entry again that is an orphan's anchor its own segment made while
+    the entry was out (`gap_orphan`), that taken out again and `value`
+    put in its place, `tries` times in all at most."""
+    err = self.put_new(src, dst, sport, dport, value)
+    for _ in range(tries - 1):
+      if err != -errno.EEXIST:
+        break
+      there = self.ct(src, dst, sport, dport)
+      if there is None or not gap_orphan(there):
+        break
+      there = self.take(src, dst, sport, dport)
+      if there is None:
+        break
+      if not gap_orphan(there):
+        self.put_new(src, dst, sport, dport, there)
+        break
+      err = self.put_new(src, dst, sport, dport, value)
+    return err
 
   def hop(self, src: str, dst: str, sport: int,
           dport: int) -> l7_abi.Hop | None:

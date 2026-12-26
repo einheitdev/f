@@ -702,6 +702,40 @@ class TestAVerdictAndANewConnection:
     f.send("PA", seq=1000, ack=5001, payload=HELLO, action=XdpAction.DROP,
            stat="deny_drop")
 
+  def test_a_held_flows_segment_while_the_entry_is_out(self):
+    """Behind a masquerade the held flow's own segment, met while f-l7
+    has the entry out, makes an anchor the park refuses as an orphan
+    (dropped, never passed). f-l7 takes that out again and puts the
+    verdict in its place: the flow keeps its connection, and the
+    dropped segment comes again. (The churn bench on 6.6 lost one
+    allowed connection in 1.9 million so before.)"""
+    import socket
+    with l7_bench.L7Bench(emitter.emit(with_park(MASQ, "lan", 1))) as b:
+      b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                socket.inet_aton(WAN4))
+      key = (WAN4, S4, 40106, 443)
+      f = Flow(b, C4, S4, 40106, 443, key=key,
+               reply_from=(S4, WAN4, 443, 40106))
+      f.beat()
+      f.send("S", seq=999, stat="syn")
+      f.send("PA", seq=1000, payload=HELLO, stat="copy")
+
+      def segment():
+        got, _ = b.run(l7_bench.frame(C4, S4, 40106, 443, seq=1000,
+                                      ack=5001, flags="PA",
+                                      payload=HELLO))
+        assert got == XdpAction.DROP
+        assert l7_bench.gap_orphan(b.ct(*key))
+
+      got = b.write_verdict(*key, base=1000, state=l7_abi.L7_ALLOW,
+                            guard=len(HELLO), between=segment)
+      assert got == "written"
+      e = b.ct(*key)
+      assert (e.l7_state, e.l7_base) == (l7_abi.L7_ALLOW, 1000)
+      # Its retransmission: the guard's, copied to f-l7.
+      f.send("PA", seq=1000, payload=HELLO, action=XdpAction.DROP,
+             stat="guard_copy")
+
   def test_a_verdict_for_an_entry_another_base_holds_is_not_taken(
       self, routed):
     """The first read already says the entry is another connection's:
