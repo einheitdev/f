@@ -117,12 +117,14 @@ def closed(state: int) -> bool:
   return (state & 0x30) == 0x30 or bool(state & 0x04)
 
 
-def orphaned(entry: CtValue) -> bool:
+def orphaned(entry: CtValue, anchored: bool = False) -> bool:
   """An entry without an L7 state that the held segment, not a SYN,
   made itself (`fwl_l7_orphaned`): a rewrite before the park made its
-  anchor for a flow conntrack lost while it was held. Its one packet is
-  this one, and no SYN made it (`opening`)."""
-  return entry.packets == 1 and not entry.state & 0x80
+  anchor for a flow conntrack lost while it was held. `anchored`: the
+  rewrite said so (`fwl_l7_anchor_said`), having made it or found it
+  as one other segment without SYN left it; otherwise its one packet
+  is this one, and no SYN made it (`opening`)."""
+  return anchored or (entry.packets == 1 and not entry.state & 0x80)
 
 
 def syn_again(entry: CtValue, seg: Segment) -> bool:
@@ -269,7 +271,8 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
          local: bool = False, term: bool = False,
          zone_id: int = 0, tail: int = 0,
-         out: bool = False) -> tuple[Outcome, CtValue | None]:
+         out: bool = False,
+         anchored: bool = False) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
   one whose header the parse could not reach (UNREACHABLE). `fail_open`
   is the fail mode as the park is told it: false for closed, else the
@@ -286,7 +289,9 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   `local`: the segment is to one of the box's own addresses, which the
   park leaves unheld (`fwl_l7_to_box`), its entry untouched. `term`:
   the block's terminate predicate holds for the segment too
-  (`terminate`, which keeps `tail`, the datapath tail's pick)."""
+  (`terminate`, which keeps `tail`, the datapath tail's pick).
+  `anchored`: the block's XDP NAT said of the segment's anchor that it
+  is an orphan's (`orphaned`)."""
   if seg.parsed == UNREACHABLE:
     return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
@@ -330,7 +335,7 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       return Outcome(True, stat="orphan"), None
     return Outcome(False), None
   if entry.l7_state == l7_abi.L7_NONE:
-    if orphaned(entry):
+    if orphaned(entry, anchored):
       return Outcome(True, stat="orphan"), r(
         entry, l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_DENY)
     return Outcome(False, stat="untracked"), entry
