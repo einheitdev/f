@@ -148,8 +148,8 @@ struct {{
 # Before the XDP NAT's helpers, which call it (`FWL_L7_ANCHORED` in
 # `emitter._NAT_HELPERS`): its definition is with the park's.
 ANCHORED_DECL = """\
-static __always_inline void fwl_l7_anchored(const struct fwl_conn_key *k,
-                                            int orphan);
+static __noinline void fwl_l7_anchored(const struct fwl_conn_key *k,
+                                       int orphan);
 #define FWL_L7_ANCHORED(k, orphan) fwl_l7_anchored((k), (orphan))
 """
 
@@ -463,9 +463,13 @@ static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
 // run of the program on this CPU (`FWL_L7_ANCHORED`): the anchor it
 // found or made for the flow keyed `k`, and whether that is an orphan's
 // (`emitter.fwl_ct_anchor_lone`). Kept in the scratch for the park; a
-// later rewrite of the same packet says again.
-static __always_inline void fwl_l7_anchored(const struct fwl_conn_key *k,
-                                            int orphan) {
+// later rewrite of the same packet says again. A function of its own,
+// as `fwl_l7_guard_end` is: inlined into the NAT's rewrites, its key's
+// copy and its lookup's slot made the XDP program's frame 16 bytes
+// deeper, and a gateway that also observes DNS went over 512 bytes on
+// Linux 6.6 (test_stack_budget.py, the gateway's shapes).
+static __noinline void fwl_l7_anchored(const struct fwl_conn_key *k,
+                                       int orphan) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return;
@@ -1543,9 +1547,12 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 // to holds the 64 bits this one did; and where the key's entry is no
 // longer `v` after the swap, the guard is put back as it was, wherever
 // the element's 64 bits are still what the swap left (a guard kept on
-// ends at its own connection's next acknowledgment past it).
-static __always_inline void fwl_l7_guard_end(const struct fwl_l7_pkt *p,
-                                             struct fwl_conn_value *v) {
+// ends at its own connection's next acknowledgment past it). A
+// function of its own: inlined, its two lookups' keys and what it keeps
+// across them made the XDP program's frame 16 bytes deeper (the chain
+// of a masquerading gateway that observes DNS, test_stack_budget.py).
+static __noinline void fwl_l7_guard_end(const struct fwl_l7_pkt *p,
+                                        struct fwl_conn_value *v) {
   __u64 *w = (__u64 *)&v->state;
   __u64 was = *(volatile __u64 *)w;
   __u32 base = *(volatile __u32 *)&v->l7_base;
@@ -2042,7 +2049,8 @@ _TC_SWAP = {
 
 # One top-level function of HELPERS, with the comment above it.
 _FUNC_RE = re.compile(
-  r"(?:^//[^\n]*\n)*^static __always_inline [^(]*?\b(fwl_\w+)\(.*?^\}\n",
+  r"(?:^//[^\n]*\n)*^static (?:__always_inline|__noinline) [^(]*?"
+  r"\b(fwl_\w+)\(.*?^\}\n",
   re.MULTILINE | re.DOTALL)
 
 
