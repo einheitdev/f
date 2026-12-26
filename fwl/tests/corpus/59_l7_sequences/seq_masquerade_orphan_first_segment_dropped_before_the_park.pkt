@@ -1,0 +1,42 @@
+name: "a masquerading gateway: a lost flow whose first segment never reached the park is still an orphan"
+# agent-written
+# A held flow whose entry is gone sends a segment the masquerade makes
+# the flow's anchor on, and a rule between the masquerade and the park
+# drops it, so the park never refuses the anchor. Its next segment, the
+# hello, finds the anchor as that one segment without SYN left it, and
+# the masquerade tells the park so (`fwl_l7_anchored`): an orphan,
+# dropped, the entry refused. Through 64bec477 the park read the anchor
+# only after this segment had counted on it, two packets, and passed
+# the hello unread as a flow from before the park (`untracked`).
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.proto == tcp and pkt.dst_port == 443 and pkt.tcp.ack and not pkt.tcp.psh
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+ingress_zone: lan
+sequence:
+  - name: "a lost flow's acknowledgment: its anchor made, dropped before the park"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40093, dst_port=443, ack=true, seq=2001, ack_seq=9001)
+    expected:
+      bpf_action: drop
+      l7: { state: none }
+  - name: "its hello: the anchor one segment without SYN left, an orphan"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40093, sni="www.tiktok.com", seq=2001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { orphan: 1 }, state: deny, rule: none }
+  - name: "the server's answer, to the gateway's address: dropped"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.9", dst_ip="198.51.100.9", src_port=443, dst_port=40093, ack=true, seq=9001, ack_seq=2300)
+    expected:
+      bpf_action: drop
+      l7: { stats: { reply_deny_drop: 1 }, state: deny }
