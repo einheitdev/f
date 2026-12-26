@@ -138,10 +138,16 @@ struct SweepCounts {
 /// of every allowed entry `remap` moves, and fails closed (DENY) every
 /// one it says is gone or unknown. An entry of a closed connection (a
 /// FIN each way, or a RST) is left: nothing of it is forwarded, and a
-/// new connection on the tuple is held afresh. Read, check, write, as
-/// the verdict is (`WriteVerdict`): an entry that changed in between is
-/// left alone. At most `max_steps` keys are read (a map whose keys are
-/// deleted while it is walked may start over).
+/// new connection on the tuple is held afresh. Each is written in place
+/// by the map's relabel program (`CtMap::Relabel`, fwl/fwl/l7_relabel.py):
+/// its label alone (failed closed: its state, guard and tag), only
+/// while it is allowed by the label the walk read, so an entry a new
+/// connection's SYN made PENDING since is left PENDING, and no element
+/// leaves the map. A map without the program is read again and written
+/// whole, as before: an entry that changed between the two reads is
+/// left alone, but a SYN between the second read and the write is
+/// written over. At most `max_steps` keys are read (a map whose keys
+/// are deleted while it is walked may start over).
 auto SweepDecided(CtMap& map, size_t key_size, const Remap& remap,
                   size_t max_steps = size_t{1} << 20) -> SweepCounts;
 

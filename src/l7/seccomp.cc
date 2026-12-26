@@ -89,11 +89,12 @@ auto SeccompModeOf(std::string_view word) -> std::optional<SeccompMode> {
 auto SeccompBpfCommands() -> std::vector<uint32_t> {
   // The verdicts (a TCP flow's entry taken out and put back,
   // `WriteVerdict`) and the heartbeat; the walk of conntrack after a
-  // handoff (f/l7/decided.h); and what libbpf's ring buffer asks of
-  // each ring before it maps it.
+  // handoff and its relabel program, run on a handed descriptor
+  // (f/l7/decided.h); and what libbpf's ring buffer asks of each ring
+  // before it maps it. No program is loaded.
   return {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM,
           BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
-          BPF_OBJ_GET_INFO_BY_FD};
+          BPF_PROG_TEST_RUN, BPF_OBJ_GET_INFO_BY_FD};
 }
 
 auto SeccompAllowed() -> std::vector<uint32_t> {

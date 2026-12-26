@@ -137,8 +137,11 @@ TEST(L7Seccomp, MapCommandsReachTheKernel) {
     // GET_NEXT_KEY: the walk of conntrack after a handoff
     // (f/l7/decided.h), which reads keys of a map f-l7 holds.
     // LOOKUP_AND_DELETE: a TCP flow's verdict write (`WriteVerdict`).
+    // PROG_TEST_RUN: the walk's relabel program, on a handed
+    // descriptor (`FdCtMap::Relabel`).
     for (int cmd : {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM,
-                    BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY}) {
+                    BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
+                    BPF_PROG_TEST_RUN}) {
       if (Bpf(cmd, -1) != -1 || errno == EPERM) {
         return i;
       }

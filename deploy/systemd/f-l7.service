@@ -44,10 +44,11 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @module @raw-io
 # bpf(2) alone of @privileged: the map reads and writes on the handed
-# descriptors (lookup, update, the ring buffer's info). It can load
-# nothing: a program load needs CAP_BPF, which this unit cannot have.
+# descriptors (lookup, update, the ring buffer's info), and test runs
+# of the relabel programs fwd loaded and handed. It can load nothing: a
+# program load needs CAP_BPF, which this unit cannot have.
 # f-l7 also installs a filter of its own at its start, stacked on this
-# one (src/l7/seccomp.cc): bpf(2) for those three commands alone,
+# one (src/l7/seccomp.cc): bpf(2) for those commands alone,
 # AF_UNIX sockets, threads, and a short allow-list; it does not start
 # without it.
 SystemCallFilter=bpf

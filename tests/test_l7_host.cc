@@ -294,8 +294,46 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   EXPECT_GE(h->Fd(l7::kFdRaw4), 0);
   EXPECT_EQ(h->Fd(l7::kFdLink), -1);
   EXPECT_EQ(h->Fd(l7::kFdHop), -1);
+  // Nor a relabel program: f-l7 writes a relabelled entry whole.
+  EXPECT_EQ(h->Fd(l7::kFdRelabel4), -1);
   EXPECT_TRUE(host.Status()["link"]);
   h->CloseAll();
+  // The bundle's relabel programs, loaded on its maps: the IPv4 one is
+  // handed, the IPv6 one only with `conntrack6`; one that does not load
+  // is not, and the rest of the offer stands.
+  bundle.l7_manifest["relabel"] = {
+      {"object", "fwl_l7_relabel.bpf.o"},
+      {"programs", {{"4", "fwl_l7_relabel4"}, {"6", "fwl_l7_relabel6"}}}};
+  std::string relabel_asked;
+  host.SetRelabelLoader(
+      [&relabel_asked, &p](const std::string& path,
+                           const nlohmann::json& programs,
+                           const std::string& /*pin_root*/)
+          -> std::expected<RelabelPrograms, std::string> {
+        relabel_asked = path + " " + programs.value("4", std::string());
+        return RelabelPrograms{.fd4 = p[0], .fd6 = p[0], .keep = nullptr};
+      });
+  host.Offer(bundle, dir.string());
+  h = l7::RecvHandoff(client);
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_EQ(relabel_asked,
+            (dir / "fwl_l7_relabel.bpf.o").string() + " fwl_l7_relabel4");
+  EXPECT_GE(h->Fd(l7::kFdRelabel4), 0);
+  EXPECT_EQ(h->Fd(l7::kFdRelabel6), -1);
+  EXPECT_GE(h->Fd(l7::kFdConntrack), 0);
+  h->CloseAll();
+  host.SetRelabelLoader(
+      [](const std::string&, const nlohmann::json&, const std::string&)
+          -> std::expected<RelabelPrograms, std::string> {
+        return std::unexpected("refused");
+      });
+  host.Offer(bundle, dir.string());
+  h = l7::RecvHandoff(client);
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_EQ(h->Fd(l7::kFdRelabel4), -1);
+  EXPECT_GE(h->Fd(l7::kFdConntrack), 0);
+  h->CloseAll();
+  bundle.l7_manifest.erase("relabel");
   // With it but no link guard in the bundle: still none.
   bundle.l7_hop_fd = p[0];
   host.Offer(bundle, dir.string());
@@ -377,7 +415,7 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   host.OnListen();
   auto h2 = l7::RecvHandoff(again);
   ASSERT_TRUE(h2.has_value()) << h2.error();
-  EXPECT_EQ(host.Status()["handoffs"], 4);
+  EXPECT_EQ(host.Status()["handoffs"], 6);
   h2->CloseAll();
   ::close(again);
   host.Stop();

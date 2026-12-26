@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from fwl import bpf_runner, emitter, l7_abi
+from fwl import bpf_runner, emitter, l7_abi, l7_relabel
 
 _REPO = Path(__file__).resolve().parents[3]
 _L7_H = _REPO / "include" / "f" / "l7_abi.h"
@@ -170,6 +170,23 @@ class TestTheCppHeader:
     assert num("kCfgSlots") == l7_abi.CFG_SLOTS
     assert num("kCfgLinkMark") == l7_abi.CFG_LINK_MARK
     assert num("kCfgTerminateMark") == l7_abi.CFG_TERMINATE_MARK
+    assert num("kRelabelRequestSize") == l7_relabel.REQUEST_SIZE
+    assert num("kRelabelKeyMax") == 40
+    assert num("kRelabelBad") == l7_relabel.BAD
+    assert num("kRelabelChanged") == l7_relabel.CHANGED
+    assert num("kRelabelWritten") == l7_relabel.WRITTEN
+    assert num("kRelabelGone") == l7_relabel.GONE
+
+  def test_the_relabel_request(self, header):
+    """`RelabelRequest`'s fields in `REQUEST_FORMAT`'s order (its
+    offsets are pinned in tests/test_l7_decided.cc)."""
+    m = re.search(r"struct RelabelRequest \{\n(.*?)\n\};", header, re.S)
+    assert m
+    names = re.findall(r" (\w+)(?:\{\}| = 0);", m.group(1))
+    assert names == ["key", "rule", "to_rule", "tag", "to_tag", "deny",
+                     "pad"]
+    assert list(l7_relabel.REQUEST_OFFSETS) == names[:-1]
+    assert struct.calcsize(l7_relabel.REQUEST_FORMAT) == 48
 
   def test_states_and_kinds(self, header):
     for name, value in (("kNone", l7_abi.L7_NONE),

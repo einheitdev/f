@@ -860,6 +860,10 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     if guard is not None and not _compile_one(
         files[guard["source"]], bundle_dir, guard["object"], isa):
       guard["object"] = None
+    relabel = l7_meta.get("relabel")
+    if relabel is not None and not _compile_one(
+        files[relabel["source"]], bundle_dir, relabel["object"], isa):
+      relabel["object"] = None
     lookup = l7_meta.get("terminate", {}).get("lookup")
     if lookup is not None and not _compile_one(
         files[lookup["source"]], bundle_dir, lookup["object"], isa):

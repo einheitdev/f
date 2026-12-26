@@ -23,7 +23,7 @@ import threading
 import pytest
 
 from fwl import analyzer, ast, bpf_runner, emitter, l7_abi, l7_bench
-from fwl import l7_model, l7park, log_abi, parser
+from fwl import l7_model, l7_relabel, l7park, log_abi, parser
 from fwl import parse_through as pt
 from fwl.interpreter import XdpAction
 
@@ -808,6 +808,112 @@ class TestAVerdictAndANewConnection:
     before = routed.ct(*f.key)
     assert self._allow(routed, f) == "gone"
     assert routed.ct(*f.key) == before
+
+
+@_SKIP_NO_BPF
+class TestARelabelAndANewConnection:
+  """After a handoff f-l7 gives every allowed flow whose rule a reload
+  moved the label of the entry that forwards its way now, or fails it
+  closed (`SweepDecided`, src/l7/decided.cc). Through 64bec477 it read
+  the entry, read it again and wrote it back whole: a new connection's
+  SYN on the tuple between the second read and the write made the entry
+  PENDING from its own base and passed (its stores and the park's ask
+  of the entry, `fwl_l7_ct_claim`, all before the write), and the write
+  put the old connection's ALLOW back over it. Now the relabel program
+  (`l7_relabel.py`) changes the label in place, only while the entry is
+  allowed by the label f-l7 read."""
+
+  ISN2 = 90000
+
+  def _allowed(self, b, port):
+    f = Flow(b, C4, S4, port, 443)
+    f.beat()
+    f.send("S", seq=999, stat="syn")
+    f.send("A", seq=1000, ack=5001, stat="pending_pass")
+    f.send("PA", seq=1000, ack=5001, payload=HELLO, stat="copy")
+    assert b.write_verdict(*f.key, base=1000, state=l7_abi.L7_ALLOW,
+                           rule=0, tag=5) == "written"
+    return f
+
+  def _new_connection(self, f):
+    f.send("S", seq=self.ISN2 - 1, stat="syn_reheld")
+    e = f.b.ct(*f.key)
+    assert (e.l7_state, e.l7_base) == (l7_abi.L7_PENDING, self.ISN2)
+
+  def test_written_whole_the_new_connection_kept_the_old_verdict(self,
+                                                                 routed):
+    f = self._allowed(routed, 40100)
+    assert routed.ct(*f.key).l7_rule == 0
+    now = routed.ct(*f.key)
+    self._new_connection(f)
+    routed.ct_put(*f.key, dataclasses.replace(now, l7_rule=1,
+                                              l7_released=9))
+    e = routed.ct(*f.key)
+    assert (e.l7_state, e.l7_base) == (l7_abi.L7_ALLOW, 1000)
+    _, _, events, _ = f.send("PA", seq=self.ISN2, ack=7001,
+                             payload=REFUSED, action=XdpAction.PASS,
+                             stat="decided")
+    assert not events
+
+  def test_relabelled_in_place_the_new_connection_is_held(self, routed):
+    f = self._allowed(routed, 40101)
+    assert routed.ct(*f.key).l7_rule == 0
+    self._new_connection(f)
+    assert routed.relabel(*f.key, rule=0, tag=5, to_rule=1,
+                          to_tag=9) == l7_relabel.CHANGED
+    assert routed.relabel(*f.key, rule=0, tag=5,
+                          deny=True) == l7_relabel.CHANGED
+    e = routed.ct(*f.key)
+    assert (e.l7_state, e.l7_base, e.l7_rule) == (
+      l7_abi.L7_PENDING, self.ISN2, l7_abi.RULE_NONE)
+    _, _, events, _ = f.send("PA", seq=self.ISN2, ack=7001,
+                             payload=REFUSED, action=XdpAction.DROP,
+                             stat="copy")
+    assert [ev.base_seq for ev in events] == [self.ISN2]
+
+  def test_a_syn_after_the_relabel_is_held(self, routed):
+    f = self._allowed(routed, 40102)
+    assert routed.relabel(*f.key, rule=0, tag=5, to_rule=1,
+                          to_tag=9) == l7_relabel.WRITTEN
+    self._new_connection(f)
+
+  def test_only_the_label_changes(self, routed):
+    """Moved: `l7_rule` and the tag beside it, nothing else of the
+    entry. Failed closed: DENY, the guard and the tag 0, the rule kept.
+    An entry allowed by another label, or another state, is left as it
+    is; none is GONE; a short request BAD. IPv6 by its own program."""
+    v = l7_abi.CtValue(last_seen_ns=123, packets=77, l7_base=4242,
+                       state=0x11, l7_state=l7_abi.L7_ALLOW, l7_guard=300,
+                       l7_copies=4, l7_rule=2, l7_released=0x1234)
+    k = (C4, S4, 40103, 443)
+    routed.ct_put(*k, v)
+    assert routed.relabel(*k, rule=2, tag=0x1234, to_rule=7,
+                          to_tag=0xBEEF) == l7_relabel.WRITTEN
+    assert routed.ct(*k) == dataclasses.replace(v, l7_rule=7,
+                                                l7_released=0xBEEF)
+    for rule, tag in ((7, 0x1234), (2, 0xBEEF), (6, 0xBEEF)):
+      assert routed.relabel(*k, rule=rule, tag=tag,
+                            deny=True) == l7_relabel.CHANGED
+    assert routed.relabel(*k, rule=7, tag=0xBEEF,
+                          deny=True) == l7_relabel.WRITTEN
+    assert routed.ct(*k) == dataclasses.replace(
+      v, l7_state=l7_abi.L7_DENY, l7_guard=0, l7_rule=7, l7_released=0)
+    assert routed.relabel(*k, rule=7, tag=0,
+                          deny=True) == l7_relabel.CHANGED
+    for state in (l7_abi.L7_PENDING, l7_abi.L7_NONE, l7_abi.L7_TERMINATE):
+      routed.ct_put(*k, dataclasses.replace(v, l7_state=state))
+      assert routed.relabel(*k, rule=2, tag=0x1234, to_rule=7,
+                            to_tag=1) == l7_relabel.CHANGED
+    assert routed.relabel(C4, S4, 40104, 443, rule=2,
+                          tag=0x1234) == l7_relabel.GONE
+    k6 = (C6, S6, 40105, 443)
+    routed.ct_put(*k6, v)
+    assert routed.relabel(*k6, rule=2, tag=0x1234, to_rule=3,
+                          to_tag=4) == l7_relabel.WRITTEN
+    assert routed.ct(*k6) == dataclasses.replace(v, l7_rule=3,
+                                                 l7_released=4)
+    assert l7_bench._test_run_xdp(routed._relabel["4"],
+                                  bytes(20))[0] == l7_relabel.BAD
 
 
 def _two_cpus() -> tuple[int, int] | None:

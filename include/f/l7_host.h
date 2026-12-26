@@ -19,6 +19,7 @@
 #include <deque>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -116,6 +117,30 @@ auto ReadL7Heartbeat(int cfg_fd) -> std::optional<uint64_t>;
 /// `fwl_l7_stats` summed over the CPUs, in `l7::kStatNames` order;
 /// empty with no map or when it cannot be read.
 auto ReadL7Datapath(int stats_fd) -> std::vector<uint64_t>;
+
+/// A bundle's relabel programs, loaded on its conntrack maps
+/// (fwl/fwl/l7_relabel.py): f-l7 runs them to relabel a decided flow's
+/// entry in place after a reload (f/l7/decided.h, `SweepDecided`). A
+/// descriptor -1 where the program is not there; `keep` holds the
+/// loaded object for as long as the descriptors are handed.
+struct RelabelPrograms {
+  int fd4 = -1;
+  int fd6 = -1;
+  std::shared_ptr<void> keep;
+};
+
+/// Loads the relabel object at `object_path`, its maps the pinned
+/// ones under `pin_root`; `programs` is the manifest's
+/// `l7.relabel.programs` (`{"4": name, "6": name}`).
+using RelabelLoader = std::function<std::expected<RelabelPrograms, std::string>(
+    const std::string& object_path, const nlohmann::json& programs,
+    const std::string& pin_root)>;
+
+/// The `RelabelLoader` of the kernel (libbpf).
+auto LoadBpfRelabel(const std::string& object_path,
+                    const nlohmann::json& programs,
+                    const std::string& pin_root)
+    -> std::expected<RelabelPrograms, std::string>;
 
 class L7Host {
  public:
@@ -246,6 +271,10 @@ class L7Host {
   void SetGuardAttacherFactory(GuardAttacherFactory factory) {
     guard_factory_ = std::move(factory);
   }
+  /// The relabel programs' loader (tests).
+  void SetRelabelLoader(RelabelLoader loader) {
+    relabel_loader_ = std::move(loader);
+  }
 
  private:
   void SendOffer();
@@ -257,6 +286,11 @@ class L7Host {
   auto OfferTerminate(const ZoneBundleHandles& bundle,
                       const std::string& bundle_dir) -> bool;
   void StopTerminate();
+  /// Loads the bundle's relabel programs and adds them to the offer;
+  /// none where the bundle has none, or they did not load (f-l7 then
+  /// writes a relabelled entry whole, as before them).
+  void OfferRelabel(const ZoneBundleHandles& bundle,
+                    const std::string& bundle_dir);
   /// Loads the bundle's link guard; true when f-l7 may be handed the
   /// packet socket.
   auto LoadGuard(const ZoneBundleHandles& bundle,
@@ -276,6 +310,8 @@ class L7Host {
   uint64_t drained_ = 0;
   LinkWatch links_;
   GuardAttacherFactory guard_factory_ = MakeBpfGuardAttacher;
+  RelabelLoader relabel_loader_ = LoadBpfRelabel;
+  RelabelPrograms relabel_;
 
   L7Settings settings_;
   int listen_fd_ = -1;

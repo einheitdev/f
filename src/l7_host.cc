@@ -576,6 +576,7 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   offer_fds_.emplace_back(std::string(l7::kFdConntrack), bundle.conntrack_fd);
   offer_fds_.emplace_back(std::string(l7::kFdConntrack6),
                           bundle.conntrack6_fd);
+  OfferRelabel(bundle, bundle_dir);
   offer_fds_.emplace_back(std::string(l7::kFdCfg), bundle.l7_cfg_fd);
   offer_fds_.emplace_back(std::string(l7::kFdStats), bundle.l7_stats_fd);
   offer_fds_.emplace_back(std::string(l7::kFdRaw4), raw4_);
@@ -604,6 +605,75 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   }
   OfferTerminate(bundle, bundle_dir);
   SendOffer();
+}
+
+void L7Host::OfferRelabel(const ZoneBundleHandles& bundle,
+                          const std::string& bundle_dir) {
+  auto relabel = bundle.l7_manifest.value("relabel", nlohmann::json());
+  if (!relabel.is_object() ||
+      !relabel.value("object", nlohmann::json()).is_string()) {
+    relabel_ = {};
+    spdlog::info("f-l7: the bundle has no relabel program; a decided "
+                 "flow's entry is written whole after a reload");
+    return;
+  }
+  auto path = (std::filesystem::path(bundle_dir) /
+               relabel["object"].get<std::string>())
+                  .string();
+  auto loaded = relabel_loader_(
+      path, relabel.value("programs", nlohmann::json::object()),
+      settings_.pin_root);
+  if (!loaded) {
+    relabel_ = {};
+    spdlog::warn("f-l7: the relabel program did not load ({}); a decided "
+                 "flow's entry is written whole after a reload",
+                 loaded.error());
+    return;
+  }
+  // Kept until the next bundle's: an f-l7 that connects later is handed
+  // these descriptors.
+  relabel_ = std::move(*loaded);
+  if (relabel_.fd4 >= 0) {
+    offer_fds_.emplace_back(std::string(l7::kFdRelabel4), relabel_.fd4);
+  }
+  if (relabel_.fd6 >= 0 && bundle.conntrack6_fd >= 0) {
+    offer_fds_.emplace_back(std::string(l7::kFdRelabel6), relabel_.fd6);
+  }
+}
+
+auto LoadBpfRelabel(const std::string& object_path,
+                    const nlohmann::json& programs,
+                    const std::string& pin_root)
+    -> std::expected<RelabelPrograms, std::string> {
+  LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+  open_opts.pin_root_path = pin_root.c_str();
+  bpf_object* obj = bpf_object__open_file(object_path.c_str(), &open_opts);
+  if (obj == nullptr) {
+    return std::unexpected(
+        std::format("open {}: {}", object_path, std::strerror(errno)));
+  }
+  std::shared_ptr<void> keep(obj, [](void* o) {
+    bpf_object__close(static_cast<bpf_object*>(o));
+  });
+  if (int err = bpf_object__load(obj); err != 0) {
+    return std::unexpected(
+        std::format("load {}: {}", object_path, std::strerror(-err)));
+  }
+  RelabelPrograms out;
+  out.keep = keep;
+  for (auto [family, fd] :
+       {std::pair{"4", &out.fd4}, std::pair{"6", &out.fd6}}) {
+    auto name = programs.value(family, std::string());
+    bpf_program* prog =
+        name.empty() ? nullptr
+                     : bpf_object__find_program_by_name(obj, name.c_str());
+    if (prog == nullptr) {
+      return std::unexpected(std::format("{}: no program for IPv{}",
+                                         object_path, family));
+    }
+    *fd = bpf_program__fd(prog);
+  }
+  return out;
 }
 
 auto L7Host::LoadGuard(const ZoneBundleHandles& bundle,
