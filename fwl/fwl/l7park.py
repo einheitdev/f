@@ -1518,6 +1518,51 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
   return XDP_PASS;
 }
 
+// The bits of `l7_state` and `l7_guard` in the aligned 64 bits from
+// `state` on (`fwl_ct_mark`).
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define FWL_L7_W_STATE 48
+#define FWL_L7_W_GUARD 32
+#else
+#define FWL_L7_W_STATE 8
+#define FWL_L7_W_GUARD 16
+#endif
+
+// Ends the guard of an allowed flow whose server acknowledged past it
+// (`fwl_l7_reply`, the flow's entry `v` on the reverse key). The entry
+// is read once, as the 64 bits from `state` on, and the guard ended
+// with a compare-and-swap of those bits from what was read to the same
+// with the guard 0, only where the reverse key's entry is still the
+// element `v` after the read: an element the map took out of the entry
+// (a delete, or an update put whole over it) goes to the next entry it
+// makes, for any key, without waiting for this program, and through a
+// pointer to it the guard of another connection, allowed by another
+// hello, would end (FWL_V04_SPEC.md, "Conntrack entries are changed in
+// place"). Should the element still change hands between the second
+// lookup and the swap, the swap ends nothing unless the entry it went
+// to holds the 64 bits this one did; and where the key's entry is no
+// longer `v` after the swap, the guard is put back as it was, wherever
+// the element's 64 bits are still what the swap left (a guard kept on
+// ends at its own connection's next acknowledgment past it).
+static __always_inline void fwl_l7_guard_end(const struct fwl_l7_pkt *p,
+                                             struct fwl_conn_value *v) {
+  __u64 *w = (__u64 *)&v->state;
+  __u64 was = *(volatile __u64 *)w;
+  __u32 base = *(volatile __u32 *)&v->l7_base;
+  __u16 guard = (__u16)(was >> FWL_L7_W_GUARD);
+  if ((__u8)(was >> FWL_L7_W_STATE) != FWL_L7_ALLOW || !guard ||
+      (__s32)(p->ack_seq - (base + guard)) < 0)
+    return;
+  if (fwl_l7_ct(p, 1) != v) return;
+  __u64 ended = was & ~((__u64)0xFFFF << FWL_L7_W_GUARD);
+  if (__sync_val_compare_and_swap(w, was, ended) != was) return;
+  if (fwl_l7_ct(p, 1) == v) {
+    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);
+    return;
+  }
+  __sync_val_compare_and_swap(w, ended, was);
+}
+
 // The server-facing side, on the reverse key, before any reverse
 // translation: a denied flow's replies are dropped, TCP's and UDP's; a
 // TCP acknowledgment past the guard ends it; a terminated flow's
@@ -1538,11 +1583,8 @@ static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
     return 1;
   }
   if (v->l7_state == FWL_L7_TERMINATE) return fwl_l7_reply_up(ctx, &p);
-  if (v->l7_state == FWL_L7_ALLOW && v->l7_guard && (p.flags & 0x10) &&
-      (__s32)(p.ack_seq - (v->l7_base + v->l7_guard)) >= 0) {
-    v->l7_guard = 0;
-    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);
-  }
+  if (v->l7_state == FWL_L7_ALLOW && v->l7_guard && (p.flags & 0x10))
+    fwl_l7_guard_end(&p, v);
   return 0;
 }
 """.replace("RING_CASES", _ring_cases())
