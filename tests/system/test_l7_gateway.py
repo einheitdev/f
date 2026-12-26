@@ -1158,8 +1158,13 @@ class Bench:
       sh(f"tc qdisc del dev {dev} clsact")
     shutil.rmtree(os.path.join(self.pin, "f"), ignore_errors=True)
 
-  def start_l7(self, *extra, log_level="debug"):
-    """f-l7 as nobody, with no capability, connected and handed off."""
+  def start_l7(self, *extra, log_level="debug", expect="handoff taken"):
+    """f-l7 as nobody, with no capability, connected and handed off.
+
+    `expect` is the line of this start's log that says it is up: a
+    bundle with no Layer 7 ruleset has nothing to hand off, and f-l7 is
+    up once it is connected.
+    """
     self.stop_l7()
     self.l7_log = os.path.join(self.work, "f-l7.log")
     # This start's own lines: a restart's log goes on after the last's.
@@ -1172,13 +1177,12 @@ class Bench:
          self.stats, "--log-level", log_level] + list(extra),
         stdout=log, stderr=subprocess.STDOUT)
     for _ in range(60):
-      if ("handoff taken" in self.l7_text()[start:] or
-          self.l7.poll() is not None):
+      if expect in self.l7_text()[start:] or self.l7.poll() is not None:
         break
       time.sleep(0.1)
     # The heartbeat is in before a held flow needs it.
     time.sleep(0.3)
-    return "handoff taken" in self.l7_text()[start:]
+    return expect in self.l7_text()[start:]
 
   def l7_text(self):
     """f-l7's log so far."""
@@ -2120,9 +2124,12 @@ def scenario_status(b):
   check("an allowed name is not kept (l7_names = drops)",
         not any(f.get("name") == "www.good.example" for f in named), named)
   # The rule by where it is in the policy, as a drop event names it.
-  line = 1 + POLICY.splitlines().index(
-      'drop if pkt.dst_port in [443, 8443] and tls.sni ends_with '
-      '".bad.example"')
+  # Found by its condition, not its whole text: `churn` added a port to
+  # the rule (10ff0ae6), and the exact text no longer matched.
+  line = 1 + next(
+      i for i, text in enumerate(POLICY.splitlines())
+      if text.startswith("drop if pkt.dst_port in [")
+      and text.endswith('and tls.sni ends_with ".bad.example"'))
   denied = next((f for f in named if f.get("name") == "y.bad.example"), {})
   check("the denied connection's rule is named by file and line",
         denied.get("rule_at") == f"bundle.fw:{line}" and
@@ -2191,6 +2198,13 @@ def use_policy(b, text, name, *l7_args):
   bundle = b.compile(text, name)
   ok = check(f"fwd loads the {name} policy", b.start_fwd(bundle),
              b.fwd_text()[-2000:])
+  # A bundle with no Layer 7 ruleset (no l7.json) has nothing to hand
+  # off: f-l7 connects and waits. Until 10ff0ae6 the check read the
+  # whole log and found an earlier start's handoff.
+  if not os.path.exists(os.path.join(bundle, "l7.json")):
+    return check("f-l7 connects, with nothing to take",
+                 b.start_l7(*l7_args, expect="connected to fwd"),
+                 b.l7_text()[-2000:]) and ok
   return check("f-l7 takes it", b.start_l7(*l7_args),
                b.l7_text()[-2000:]) and ok
 
