@@ -193,8 +193,9 @@ class TestTheModelOfTheAnchor:
   def test_a_model_that_never_reopens(self, monkeypatch):
     real = interpreter.ConntrackTable.anchor
 
-    def anchor(self, packet, v6=False, segment=True, reopen=False):
-      return real(self, packet, v6, segment, False)
+    def anchor(self, packet, v6=False, segment=True, reopen=False,
+               tells=False):
+      return real(self, packet, v6, segment, False, tells)
     monkeypatch.setattr(interpreter.ConntrackTable, "anchor", anchor)
     assert _statuses(_REPLY)["interpreter"] == "fail"
 
