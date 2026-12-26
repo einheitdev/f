@@ -1305,6 +1305,60 @@ class TestTranslations:
       f.send("S", seq=500, stat="syn")
       assert b.ct(*key).l7_base == 501
 
+  @pytest.mark.parametrize("state", [
+    "pending", "rebased", "allow_guarded", "allow", "deny"])
+  @pytest.mark.parametrize("masq", [False, True])
+  def test_an_entry_deleted_in_any_state_passes_nothing_unread(
+      self, state, masq):
+    """`fwd`'s collector deletes an entry it read as idle a moment
+    before (`SweepConntrackMap`: read again, then deleted, with the
+    datapath free to use the entry in between). Whatever the entry was
+    by then, the flow's next segments are never passed unread: with no
+    entry its data is an orphan, and behind a masquerade the anchor its
+    segment makes again is one (`fwl_l7_orphaned`). An allowed flow is
+    lost so, never let through. A SYN after it is held again."""
+    import socket
+    import struct
+    port = 40060 + (["pending", "rebased", "allow_guarded", "allow",
+                     "deny"].index(state)) + (10 if masq else 0)
+    src = with_park(MASQ, "lan", 1) if masq else with_park(ROUTED, "lan", 0)
+    with l7_bench.L7Bench(emitter.emit(src)) as b:
+      if masq:
+        b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                  socket.inet_aton(WAN4))
+        f = Flow(b, C4, S4, port, 443, key=(WAN4, S4, port, 443),
+                 reply_from=(S4, WAN4, 443, port))
+      else:
+        f = Flow(b, C4, S4, port, 443)
+      f.beat()
+      f.send("S", seq=999, stat="syn")
+      f.send("A", seq=1000, ack=5001, stat="pending_pass")
+      f.send("PA", seq=1000, ack=5001, payload=HELLO, stat="copy")
+      seq = 1000
+      if state == "rebased":
+        f.send("S", seq=69999, stat="syn")
+        seq = 70000
+      elif state.startswith("allow"):
+        f.verdict(l7_abi.L7_ALLOW, guard=len(HELLO))
+        seq += len(HELLO)
+        if state == "allow":
+          f.reply("A", seq=5001, ack=seq, stat="guard_clear")
+      elif state == "deny":
+        f.verdict(l7_abi.L7_DENY)
+      assert b.ct_delete(*f.key)
+      for flags, payload in (("PA", REFUSED), ("A", b""), ("PA", REFUSED)):
+        s0 = b.stats()
+        got, _ = b.run(l7_bench.frame(C4, S4, port, 443, seq=seq,
+                                      ack=5001, flags=flags,
+                                      payload=payload))
+        moved = {k: v - s0[k] for k, v in b.stats().items() if v != s0[k]}
+        assert not b.events()
+        if payload or masq:
+          assert got == XdpAction.DROP, (flags, moved)
+        assert "untracked" not in moved and "decided" not in moved
+      f.send("S", seq=90000, stat="syn")
+      assert b.ct(*f.key).l7_base == 90001
+
   def test_port_forward(self):
     src = emitter.emit(with_park(PORT_FORWARD, "wan", 1,
                                  hold="pkt.proto == tcp and "
