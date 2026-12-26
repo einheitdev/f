@@ -528,12 +528,14 @@ auto GapOrphan(const ConnValue& v) -> bool;
 /// none (`CtMap::PutNew`): the verdict, or what was taken (`PutBack`)
 /// if that is not `Decidable` after all. The take and the put are the
 /// map's own operations, under the lock of the key's bucket, and the
-/// park writes a new connection's SYN under the same lock before it
-/// lets the SYN on (`fwl_l7_ct_put`, fwl/fwl/l7park.py): a SYN written
-/// before the take is what is taken and decided on; one written after
-/// the put is written over the verdict; and one in between finds no
-/// entry, and is either made new, which the put then does not write
-/// over (kGone), or dropped (`syn_raced`) and sent again by the client.
+/// park asks under the same lock whether a new connection's SYN is in
+/// its entry before it lets the SYN on (`fwl_l7_ct_claim`,
+/// fwl/fwl/l7park.py): a SYN written before the take is what is taken
+/// and decided on; one written after the put finds its own state; one in
+/// between finds no entry and makes the new connection's, which the put
+/// then does not write over (kGone); and one whose stores went into the
+/// entry taken, with an older connection's state put back over it, is
+/// dropped (`syn_raced`) and sent again by the client.
 /// A read, a check and a write back with BPF_EXIST (0.18.2) wrote an
 /// older connection's ALLOW over a new connection's SYN made in the
 /// microseconds between the two system calls; under load, about four
