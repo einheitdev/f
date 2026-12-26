@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -170,7 +171,7 @@ inline constexpr std::array<std::string_view, 9> kRefusalReasons = {
     "not_held", "no_inject",   "not_terminated"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 43> kStatNames = {
+inline constexpr std::array<std::string_view, 44> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -213,7 +214,8 @@ inline constexpr std::array<std::string_view, 43> kStatNames = {
     "lookup_drop",
     "sealed",
     "rule_moved",
-    "syn_reheld"};
+    "syn_reheld",
+    "syn_raced"};
 
 /// The slot of `link_refused`, which the link guard counts.
 inline constexpr uint32_t kStatLinkRefused = 31;
@@ -447,6 +449,23 @@ class CtMap {
   /// Replaces an existing entry only (BPF_EXIST); errno on failure.
   virtual auto UpdateExisting(std::span<const uint8_t> key,
                               const ConnValue& value) -> int = 0;
+  /// Takes the entry out of the map, as it is at that moment, into
+  /// `out` (BPF_MAP_LOOKUP_AND_DELETE_ELEM: the read and the delete
+  /// under the lock of the key's bucket); false if there is none, or
+  /// for a map that cannot.
+  virtual auto Take(std::span<const uint8_t> key, ConnValue* out) -> bool {
+    (void)key;
+    (void)out;
+    return false;
+  }
+  /// Puts `value` in only where the key has no entry (BPF_NOEXIST, under
+  /// the same lock); errno on failure, EEXIST where there is one.
+  virtual auto PutNew(std::span<const uint8_t> key, const ConnValue& value)
+      -> int {
+    (void)key;
+    (void)value;
+    return ENOTSUP;
+  }
   /// The key after `key` (the first with `key` empty) into `next`, which
   /// is as long as a key; false at the end, or for a map that cannot be
   /// walked.
@@ -476,23 +495,48 @@ enum class WriteResult {
 /// state at all.
 auto Decidable(const ConnValue& v, uint32_t base) -> bool;
 
-/// Writes `verdict` into the entry of the flow held from `base`: read,
-/// check that it is still that connection's (`Decidable`), change the
-/// L7 half, write back. Anything else is left as it is (kGone): a
-/// newer connection's state is never overwritten by an older one's
-/// verdict, which would hand it that verdict (0.18.1 and before).
+/// What f-l7 puts back of an entry it took out to decide and may not:
+/// the entry as it was, but one with no L7 state refused (DENY, rule
+/// none). Such an entry is a rewrite's anchor that a segment of a flow
+/// conntrack lost made, which the park refuses as an orphan
+/// (`fwl_l7_orphaned`) when it meets it: a refusal the park wrote while
+/// f-l7 had the entry out went into an entry no longer in the map, and
+/// putting the anchor back as it was would undo it.
+auto PutBack(const ConnValue& v) -> ConnValue;
+
+/// Writes `verdict` into the entry of the flow held from `base`. A
+/// newer connection's state is never written over by an older one's
+/// verdict, which would hand it that verdict (0.18.2 and before), and
+/// anything not `Decidable` is left as it is (kGone).
 ///
-/// The check and the write are two system calls. The map has no
-/// compare-and-write: BPF_F_LOCK needs a `bpf_spin_lock` in the value,
-/// which `ConnValue` does not have, and the datapath does not take
-/// one. So the read is the last thing before the write, and what the
-/// datapath changes between them is lost: a mark or the packet count,
-/// which costs at most a longer idle timeout (LAYER7_PHASE1.md, finding
-/// 9), or, should a new connection's SYN land in those microseconds, its
-/// PENDING state and base, which the write puts back as the old
-/// connection's, decided. That needs the client to have abandoned the
-/// held connection and opened another from the same port within the
-/// time between two system calls.
+/// A TCP flow's entry is read first, and left alone if it is not
+/// `Decidable`. Otherwise it is taken out of the map (`CtMap::Take`),
+/// decided on as taken, and an entry is put back only where the key has
+/// none (`CtMap::PutNew`): the verdict, or what was taken (`PutBack`)
+/// if that is not `Decidable` after all. The take and the put are the
+/// map's own operations, under the lock of the key's bucket, and the
+/// park writes a new connection's SYN under the same lock before it
+/// lets the SYN on (`fwl_l7_ct_put`, fwl/fwl/l7park.py): a SYN written
+/// before the take is what is taken and decided on; one written after
+/// the put is written over the verdict; and one in between finds no
+/// entry, and is either made new, which the put then does not write
+/// over (kGone), or dropped (`syn_raced`) and sent again by the client.
+/// A read, a check and a write back with BPF_EXIST (0.18.2) wrote an
+/// older connection's ALLOW over a new connection's SYN made in the
+/// microseconds between the two system calls; under load, about four
+/// in a hundred new connections a SYN opened as fast as a verdict was
+/// written were given it (fwl/tests/unit/test_l7_park.py,
+/// `TestVerdictsAcrossCpus`). For those microseconds the flow has no
+/// entry: its segments then are a lost flow's, dropped as orphans
+/// (FWL_V04_SPEC.md, "A held connection whose entry is gone"), which a
+/// held connection waiting for its verdict sends few of.
+///
+/// A UDP flow's is read, checked and written back (BPF_EXIST) as
+/// before: a new QUIC connection on the tuple opens with an Initial,
+/// which the datapath copies to f-l7 whatever the entry says
+/// (`fwl_l7_quic_guarded`), so an older verdict over its entry is not
+/// its own either way, and a datagram that met no entry would make a
+/// new flow of a held one.
 auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
                   const Verdict& verdict) -> WriteResult;
 
@@ -501,7 +545,9 @@ auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
 /// so that an f-l7 started later knows they will not come again. Only
 /// into the same connection, still pending: an entry with another base
 /// (a new SYN on the tuple) or already decided is left alone (kGone).
-/// Read, change, write back, as `WriteVerdict`.
+/// Written as `WriteVerdict` writes: put back with the old base over a
+/// new connection's SYN, the record would make the new connection's
+/// bytes the held one's.
 auto WriteReleased(CtMap& map, std::span<const uint8_t> key, uint32_t base,
                    uint16_t released) -> WriteResult;
 
@@ -524,6 +570,9 @@ class FdCtMap : public CtMap {
 
   auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool override;
   auto UpdateExisting(std::span<const uint8_t> key, const ConnValue& value)
+      -> int override;
+  auto Take(std::span<const uint8_t> key, ConnValue* out) -> bool override;
+  auto PutNew(std::span<const uint8_t> key, const ConnValue& value)
       -> int override;
   auto NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
       -> bool override;

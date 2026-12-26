@@ -268,6 +268,12 @@ STATS = (
   # as any new connection, never given the old one's verdict. Counted
   # here instead of `syn`.
   "syn_reheld",
+  # A SYN of a new connection that took its entry while f-l7 had the
+  # entry out of the map to write a verdict into it (`WriteVerdict`,
+  # src/l7_abi.cc): dropped, so that no older connection's verdict is
+  # ever this one's, and the client sends it again. A connection seen
+  # here was opened from the port of one held a moment before.
+  "syn_raced",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 

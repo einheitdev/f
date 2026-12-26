@@ -68,6 +68,9 @@ _PARSE_DEFS = """\
 // which it does not hold: the block's rules go on with every L7 rule
 // false for it.
 #define FWL_L7_LOCAL (-2)
+// EEXIST, which `bpf_map_update_elem` returns negated for an entry
+// BPF_NOEXIST finds there.
+#define FWL_L7_EEXIST 17
 // What `fwl_l7_term_wire` returns for a segment of a flow it terminated
 // before the block's rewrites: it goes up at the park
 // (`fwl_l7_term_up`), and the rewrites between leave it as it is.
@@ -456,11 +459,36 @@ static __always_inline __u32 fwl_l7_udp_base(__u64 now) {
   return (__u32)(now >> 10) | 1;
 }
 
-// A new entry for a SYN no block rewrite has tracked: `tracked` and
-// `opening`, PENDING from the client's first data byte. For a UDP
-// datagram: `tracked`, PENDING from this datagram on.
-static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
-    const struct fwl_l7_pkt *p, __u64 now) {
+// Writes the client's entry `v`: made new (`flags` BPF_NOEXIST), or put
+// whole in place of the one there (BPF_EXIST). The map's own update,
+// so under the lock of the key's bucket, which f-l7 takes to write a
+// verdict too (`WriteVerdict`, src/l7_abi.cc). The update's result: 0,
+// or -EEXIST (made new: there is one), -ENOENT (in place: there is
+// none), or another error.
+static __always_inline long fwl_l7_ct_put(const struct fwl_l7_pkt *p,
+                                          const struct fwl_conn_value *v,
+                                          __u64 flags) {
+  if (p->family == 4) {
+    struct fwl_conn_key k = {
+      .src_addr = p->saddr[0], .dst_addr = p->daddr[0],
+      .src_port = p->sport, .dst_port = p->dport, .proto = p->proto,
+    };
+    return bpf_map_update_elem(&conntrack, &k, v, flags);
+  }
+  struct fwl_conn_key6 k6 = {
+    .src_port = p->sport, .dst_port = p->dport, .proto = p->proto,
+  };
+  __builtin_memcpy(k6.src_addr, p->saddr, 16);
+  __builtin_memcpy(k6.dst_addr, p->daddr, 16);
+  return bpf_map_update_elem(&conntrack6, &k6, v, flags);
+}
+
+// Makes a new entry for a SYN no block rewrite has tracked: `tracked`
+// and `opening`, PENDING from the client's first data byte. For a UDP
+// datagram: `tracked`, PENDING from this datagram on. 0 when made
+// (`fwl_l7_ct_put`).
+static __always_inline long fwl_l7_ct_make(const struct fwl_l7_pkt *p,
+                                           __u64 now) {
   int udp = p->proto == IPPROTO_UDP;
   struct fwl_conn_value nv = {
     .last_seen_ns = now, .packets = 1, .state = udp ? 0x01 : 0x81,
@@ -468,21 +496,15 @@ static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
     .l7_base = udp ? fwl_l7_udp_base(now) : p->seq + 1,
     .l7_rule = FWL_L7_RULE_NONE,
   };
-  if (p->family == 4) {
-    struct fwl_conn_key k = {
-      .src_addr = p->saddr[0], .dst_addr = p->daddr[0],
-      .src_port = p->sport, .dst_port = p->dport, .proto = p->proto,
-    };
-    bpf_map_update_elem(&conntrack, &k, &nv, BPF_NOEXIST);
-    return bpf_map_lookup_elem(&conntrack, &k);
-  }
-  struct fwl_conn_key6 k6 = {
-    .src_port = p->sport, .dst_port = p->dport, .proto = p->proto,
-  };
-  __builtin_memcpy(k6.src_addr, p->saddr, 16);
-  __builtin_memcpy(k6.dst_addr, p->daddr, 16);
-  bpf_map_update_elem(&conntrack6, &k6, &nv, BPF_NOEXIST);
-  return bpf_map_lookup_elem(&conntrack6, &k6);
+  return fwl_l7_ct_put(p, &nv, BPF_NOEXIST);
+}
+
+// A new entry (`fwl_l7_ct_make`), and the entry there after it: the
+// new one, or one another CPU made first.
+static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
+    const struct fwl_l7_pkt *p, __u64 now) {
+  fwl_l7_ct_make(p, now);
+  return fwl_l7_ct(p, 0);
 }
 
 // The segment is to one of the box's own addresses, as fwd lists them:
@@ -1185,33 +1207,60 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     // it on (`fwl_l7_after`). The client then sends the data again as
     // ordinary segments, which are held (LAYER7_REDESIGN.md § 2.11).
     if (p.paylen) fwl_l7_mark_tfo();
-    if (v) {
-      v->last_seen_ns = now;
-      if (fwl_l7_syn_again(v, &p)) {
-        // The allowed connection's own SYN again (the server answers
-        // it with a challenge ACK): not a new connection.
-        fwl_l7_bump(FWL_L7_ST_SYN_LIVE);
+    if (!v) {
+      // Made new under the bucket's lock (`fwl_l7_ct_put`): f-l7 puts
+      // an entry it took out to write a verdict back only where there
+      // is none, so it cannot write over this one. Where one is there
+      // after all (another CPU's SYN, or f-l7's write, the moment it
+      // put its entry back), it is this SYN's to take as any entry on
+      // the tuple is, below.
+      long made = fwl_l7_ct_make(&p, now);
+      if (made == 0) {
+        fwl_l7_bump(FWL_L7_ST_SYN);
         return FWL_L7_GO;
       }
-      // A new connection, held from this SYN on; on an allowed entry
-      // its close marks did not say so (`syn_reheld`).
-      int reheld = v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state);
-      if (v->l7_state != FWL_L7_PENDING || fwl_l7_closed(v->state))
-        v->state = 0x81;
-      v->l7_base = p.seq + 1;
-      v->l7_guard = 0;
-      v->l7_released = 0;
-      v->l7_copies = 0;
-      v->l7_rule = FWL_L7_RULE_NONE;
-      v->l7_state = FWL_L7_PENDING;
-      fwl_l7_bump(reheld ? FWL_L7_ST_SYN_REHELD : FWL_L7_ST_SYN);
+      v = made == -FWL_L7_EEXIST ? fwl_l7_ct(&p, 0) : 0;
+      if (!v) {
+        fwl_l7_bump(FWL_L7_ST_CT_FULL);
+        return XDP_DROP;
+      }
+    }
+    v->last_seen_ns = now;
+    if (fwl_l7_syn_again(v, &p)) {
+      // The allowed connection's own SYN again (the server answers it
+      // with a challenge ACK): not a new connection.
+      fwl_l7_bump(FWL_L7_ST_SYN_LIVE);
       return FWL_L7_GO;
     }
-    if (!fwl_l7_ct_new(&p, now)) {
-      fwl_l7_bump(FWL_L7_ST_CT_FULL);
+    // A new connection, held from this SYN on; on an allowed entry its
+    // close marks did not say so (`syn_reheld`).
+    int reheld = v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state);
+    if (v->l7_state != FWL_L7_PENDING || fwl_l7_closed(v->state))
+      v->state = 0x81;
+    v->l7_base = p.seq + 1;
+    v->l7_guard = 0;
+    v->l7_released = 0;
+    v->l7_copies = 0;
+    v->l7_rule = FWL_L7_RULE_NONE;
+    v->l7_state = FWL_L7_PENDING;
+    // The new connection's state is written whole once more, under the
+    // bucket's lock, before its SYN goes on (`fwl_l7_ct_put`). f-l7
+    // writes a verdict by taking the entry out of the map, deciding on
+    // what it took, and putting an entry back only where there is none
+    // (`WriteVerdict`, src/l7_abi.cc). Put here before f-l7 took the
+    // entry, this state is what f-l7 reads, and it puts this back as it
+    // was; put after f-l7 put its entry back, it is written over that.
+    // In between the map has no entry, and the stores above, through a
+    // pointer looked up before f-l7 took the entry, went into one no
+    // longer in the map: the SYN is dropped, and the client sends it
+    // again (`syn_raced`). Through 0.18.2 an older connection's
+    // verdict, read before this SYN and written after it, became the
+    // new connection's, and its bytes went on unread.
+    if (fwl_l7_ct_put(&p, v, BPF_EXIST)) {
+      fwl_l7_bump(FWL_L7_ST_SYN_RACED);
       return XDP_DROP;
     }
-    fwl_l7_bump(FWL_L7_ST_SYN);
+    fwl_l7_bump(reheld ? FWL_L7_ST_SYN_REHELD : FWL_L7_ST_SYN);
     return FWL_L7_GO;
   }
   if (!v) {
@@ -1839,6 +1888,8 @@ _TC_SWAP = {
   "fwl_l7_hop_of": None,
   "fwl_l7_ct": None,
   "fwl_l7_ct_new": None,
+  "fwl_l7_ct_put": None,
+  "fwl_l7_ct_make": None,
   "fwl_l7_egress": _TC_EGRESS,
   "fwl_l7_copy": _TC_COPY,
   "fwl_l7_fill": None,
@@ -1970,15 +2021,43 @@ static __always_inline __u32 fwl_l7_udp_base(__u64 now) {
   return (__u32)(now >> 10) | 1;
 }
 
-// A new entry for a SYN no block rewrite has tracked: `tracked` and
-// `opening`, PENDING from the client's first data byte; for a UDP
-// datagram, `tracked` and PENDING from it on. Built in the scratch, as
-// the key is.
-static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
-    const struct fwl_l7_pkt *p, __u64 now) {
+// Writes the client's entry `v`, made new or in place (the XDP park's
+// `fwl_l7_ct_put`), keyed in the scratch.
+static __always_inline long fwl_l7_ct_put(const struct fwl_l7_pkt *p,
+                                          const struct fwl_conn_value *v,
+                                          __u64 flags) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
-  if (!s) return 0;
+  if (!s) return -1;
+  if (p->family == 4) {
+    struct fwl_conn_key *k = &s->k;
+    __builtin_memset(k, 0, sizeof(*k));
+    k->src_addr = p->saddr[0];
+    k->dst_addr = p->daddr[0];
+    k->src_port = p->sport;
+    k->dst_port = p->dport;
+    k->proto = p->proto;
+    return bpf_map_update_elem(&conntrack, k, v, flags);
+  }
+  struct fwl_conn_key6 *k6 = &s->k6;
+  __builtin_memset(k6, 0, sizeof(*k6));
+  k6->src_port = p->sport;
+  k6->dst_port = p->dport;
+  k6->proto = p->proto;
+  __builtin_memcpy(k6->src_addr, p->saddr, 16);
+  __builtin_memcpy(k6->dst_addr, p->daddr, 16);
+  return bpf_map_update_elem(&conntrack6, k6, v, flags);
+}
+
+// Makes a new entry for a SYN no block rewrite has tracked: `tracked`
+// and `opening`, PENDING from the client's first data byte; for a UDP
+// datagram, `tracked` and PENDING from it on. Built in the scratch, as
+// the key is. 0 when made.
+static __always_inline long fwl_l7_ct_make(const struct fwl_l7_pkt *p,
+                                           __u64 now) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return -1;
   struct fwl_conn_value *nv = &s->nv;
   __builtin_memset(nv, 0, sizeof(*nv));
   int udp = p->proto == IPPROTO_UDP;
@@ -1988,26 +2067,14 @@ static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
   nv->l7_state = FWL_L7_PENDING;
   nv->l7_base = udp ? fwl_l7_udp_base(now) : p->seq + 1;
   nv->l7_rule = FWL_L7_RULE_NONE;
-  if (p->family == 4) {
-    struct fwl_conn_key *k = &s->k;
-    __builtin_memset(k, 0, sizeof(*k));
-    k->src_addr = p->saddr[0];
-    k->dst_addr = p->daddr[0];
-    k->src_port = p->sport;
-    k->dst_port = p->dport;
-    k->proto = p->proto;
-    bpf_map_update_elem(&conntrack, k, nv, BPF_NOEXIST);
-    return bpf_map_lookup_elem(&conntrack, k);
-  }
-  struct fwl_conn_key6 *k6 = &s->k6;
-  __builtin_memset(k6, 0, sizeof(*k6));
-  k6->src_port = p->sport;
-  k6->dst_port = p->dport;
-  k6->proto = p->proto;
-  __builtin_memcpy(k6->src_addr, p->saddr, 16);
-  __builtin_memcpy(k6->dst_addr, p->daddr, 16);
-  bpf_map_update_elem(&conntrack6, k6, nv, BPF_NOEXIST);
-  return bpf_map_lookup_elem(&conntrack6, k6);
+  return fwl_l7_ct_put(p, nv, BPF_NOEXIST);
+}
+
+// A new entry (`fwl_l7_ct_make`), and the entry there after it.
+static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
+    const struct fwl_l7_pkt *p, __u64 now) {
+  fwl_l7_ct_make(p, now);
+  return fwl_l7_ct(p, 0);
 }
 """
 

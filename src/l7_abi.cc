@@ -5,7 +5,9 @@
 
 #include <bpf/bpf.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 
 namespace f::l7 {
@@ -166,19 +168,68 @@ auto Decidable(const ConnValue& v, uint32_t base) -> bool {
           v.l7_state == static_cast<uint8_t>(State::kAllow));
 }
 
-auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
-                  const Verdict& verdict) -> WriteResult {
-  ConnValue old{};
-  if (!map.Lookup(key, &old) || !Decidable(old, base)) {
-    return WriteResult::kGone;
+auto PutBack(const ConnValue& v) -> ConnValue {
+  if (v.l7_state != static_cast<uint8_t>(State::kNone)) {
+    return v;
   }
-  // Nothing between the read and the write but this: see the header.
-  int err = map.UpdateExisting(key, ApplyVerdict(old, verdict));
+  ConnValue out = v;
+  out.l7_state = static_cast<uint8_t>(State::kDeny);
+  out.l7_rule = kRuleNone;
+  return out;
+}
+
+namespace {
+
+/// Whether `key` (a ConnKey's or a ConnKey6's bytes) is a TCP flow's.
+auto IsTcpKey(std::span<const uint8_t> key) -> bool {
+  size_t at = key.size() == sizeof(ConnKey)    ? offsetof(ConnKey, proto)
+              : key.size() == sizeof(ConnKey6) ? offsetof(ConnKey6, proto)
+                                               : key.size();
+  return at < key.size() && key[at] == kIpProtoTcp;
+}
+
+/// The result of an update's errno.
+auto ResultOf(int err) -> WriteResult {
   if (err == 0) {
     return WriteResult::kWritten;
   }
-  // Reaped between the read and the write.
-  return err == ENOENT ? WriteResult::kGone : WriteResult::kFailed;
+  return err == ENOENT || err == EEXIST ? WriteResult::kGone
+                                        : WriteResult::kFailed;
+}
+
+/// `change` of the entry, for one `ok` holds of: taken out of the map
+/// and put back only where none is (`WriteVerdict`'s TCP write), or
+/// read and written back (its UDP write).
+template <typename Ok, typename Change>
+auto WriteDecided(CtMap& map, std::span<const uint8_t> key, Ok ok,
+                  Change change) -> WriteResult {
+  ConnValue read{};
+  if (!map.Lookup(key, &read) || !ok(read)) {
+    return WriteResult::kGone;
+  }
+  if (!IsTcpKey(key)) {
+    // Nothing between the read and the write but this: see the header.
+    return ResultOf(map.UpdateExisting(key, change(read)));
+  }
+  ConnValue took{};
+  if (!map.Take(key, &took)) {
+    return WriteResult::kGone;
+  }
+  if (!ok(took)) {
+    // Another connection's since the read, or refused: back as it was.
+    map.PutNew(key, PutBack(took));
+    return WriteResult::kGone;
+  }
+  return ResultOf(map.PutNew(key, change(took)));
+}
+
+}  // namespace
+
+auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
+                  const Verdict& verdict) -> WriteResult {
+  return WriteDecided(
+      map, key, [base](const ConnValue& v) { return Decidable(v, base); },
+      [&verdict](const ConnValue& v) { return ApplyVerdict(v, verdict); });
 }
 
 // A sequence number and a byte count, of different widths: not swapped
@@ -187,19 +238,21 @@ auto WriteVerdict(CtMap& map, std::span<const uint8_t> key, uint32_t base,
 auto WriteReleased(CtMap& map, std::span<const uint8_t> key, uint32_t base,
                    uint16_t released) -> WriteResult {
   ConnValue v{};
-  if (!map.Lookup(key, &v) || v.l7_base != base ||
-      v.l7_state != static_cast<uint8_t>(State::kPending)) {
-    return WriteResult::kGone;
-  }
-  if (v.l7_released >= released) {
+  if (map.Lookup(key, &v) && v.l7_base == base &&
+      v.l7_state == static_cast<uint8_t>(State::kPending) &&
+      v.l7_released >= released) {
     return WriteResult::kWritten;
   }
-  v.l7_released = released;
-  int err = map.UpdateExisting(key, v);
-  if (err == 0) {
-    return WriteResult::kWritten;
-  }
-  return err == ENOENT ? WriteResult::kGone : WriteResult::kFailed;
+  return WriteDecided(
+      map, key,
+      [base](const ConnValue& e) {
+        return e.l7_base == base &&
+               e.l7_state == static_cast<uint8_t>(State::kPending);
+      },
+      [released](ConnValue e) {
+        e.l7_released = std::max(e.l7_released, released);
+        return e;
+      });
 }
 
 auto WriteHeartbeat(CfgMap& map, uint64_t now_ns) -> bool {
@@ -219,6 +272,18 @@ auto FdCtMap::NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
 auto FdCtMap::UpdateExisting(std::span<const uint8_t> key,
                              const ConnValue& value) -> int {
   if (bpf_map_update_elem(fd_, key.data(), &value, BPF_EXIST) == 0) {
+    return 0;
+  }
+  return errno;
+}
+
+auto FdCtMap::Take(std::span<const uint8_t> key, ConnValue* out) -> bool {
+  return bpf_map_lookup_and_delete_elem(fd_, key.data(), out) == 0;
+}
+
+auto FdCtMap::PutNew(std::span<const uint8_t> key, const ConnValue& value)
+    -> int {
+  if (bpf_map_update_elem(fd_, key.data(), &value, BPF_NOEXIST) == 0) {
     return 0;
   }
   return errno;

@@ -9,12 +9,15 @@
 
 #include "f/l7_abi.h"
 
+#include <bpf/bpf.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <utility>
 #include <vector>
@@ -80,7 +83,10 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[41], "rule_moved");
   // A new connection on an allowed flow's tuple, held again, after
   // every older slot.
-  EXPECT_EQ(kStatNames.back(), "syn_reheld");
+  EXPECT_EQ(kStatNames[42], "syn_reheld");
+  // A new connection's SYN that met its entry taken out for a verdict,
+  // after every older slot.
+  EXPECT_EQ(kStatNames.back(), "syn_raced");
   EXPECT_EQ(kRefusalReasons.at(7), "no_inject");
   EXPECT_EQ(kCfgLinkMark, 2U);
   EXPECT_EQ(kCfgTerminateMark, 3U);
@@ -264,6 +270,38 @@ class FakeCtMap : public CtMap {
       return ENOENT;
     }
     it->second = value;
+    ++updates;
+    return 0;
+  }
+
+  auto Take(std::span<const uint8_t> key, ConnValue* out) -> bool override {
+    if (after_lookup) {
+      // The datapath between f-l7's read and its take.
+      std::exchange(after_lookup, nullptr)();
+    }
+    auto it = entries_.find(Bytes(key));
+    if (it == entries_.end()) {
+      return false;
+    }
+    *out = it->second;
+    entries_.erase(it);
+    ++takes;
+    if (while_out) {
+      // The datapath while the entry is out of the map.
+      std::exchange(while_out, nullptr)();
+    }
+    return true;
+  }
+
+  auto PutNew(std::span<const uint8_t> key, const ConnValue& value)
+      -> int override {
+    if (fail_with_ != 0) {
+      return fail_with_;
+    }
+    if (!entries_.emplace(Bytes(key), value).second) {
+      return EEXIST;
+    }
+    ++puts;
     return 0;
   }
 
@@ -278,6 +316,14 @@ class FakeCtMap : public CtMap {
   void ReapAfterLookup() { reap_after_lookup_ = true; }
 
   void FailWith(int err) { fail_with_ = err; }
+
+  /// Run once, between the first read and the take (`after_lookup`) or
+  /// while the entry is out of the map (`while_out`).
+  std::function<void()> after_lookup;
+  std::function<void()> while_out;
+  int updates = 0;
+  int takes = 0;
+  int puts = 0;
 
  private:
   std::map<std::vector<uint8_t>, ConnValue> entries_;
@@ -471,6 +517,181 @@ TEST(L7AbiTest, WriteReleasedLeavesAnotherConnectionAlone) {
   map.Entries()[key].l7_state = static_cast<uint8_t>(State::kDeny);
   EXPECT_EQ(WriteReleased(map, key, kBase, 100), WriteResult::kGone);
   EXPECT_EQ(map.Entries()[key].l7_released, 0);
+}
+
+auto TcpKey() -> std::vector<uint8_t> {
+  ConnKey k{};
+  k.src_port = kClientPort;
+  k.dst_port = kHttps;
+  k.proto = kIpProtoTcp;
+  return KeyBytes(k);
+}
+
+/// The entry a new connection's SYN on the tuple makes: PENDING from
+/// its own base.
+auto Newer() -> ConnValue {
+  ConnValue v = Pending();
+  v.l7_base = kBase + kGuard + 1000;
+  v.l7_copies = 0;
+  v.state = 0x81;
+  return v;
+}
+
+constexpr Verdict kAllowIt{.state = State::kAllow, .guard = kGuard, .rule = 0};
+
+TEST(L7AbiTest, ATcpVerdictIsTakenOutDecidedAndPutBack) {
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kWritten);
+  EXPECT_EQ(map.takes, 1);
+  EXPECT_EQ(map.puts, 1);
+  EXPECT_EQ(map.updates, 0);
+  EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(map.Entries()[key].l7_base, kBase);
+  EXPECT_EQ(map.Entries()[key].packets, kPackets);
+}
+
+TEST(L7AbiTest, ATcpVerdictForAnotherConnectionIsNeverTaken) {
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Newer();
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kGone);
+  EXPECT_EQ(map.takes, 0);
+  EXPECT_EQ(map.Entries()[key].l7_base, Newer().l7_base);
+}
+
+TEST(L7AbiTest, ASynBeforeTheTakeIsWhatIsTakenAndPutBack) {
+  // The new connection's SYN after f-l7's read and before its take:
+  // what is taken is the new connection's, put back as it was. Through
+  // 0.18.2 the read's ALLOW was written over it.
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.after_lookup = [&] { map.Entries()[key] = Newer(); };
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kGone);
+  ASSERT_EQ(map.Entries().count(key), 1U);
+  EXPECT_EQ(map.Entries()[key].l7_state,
+            static_cast<uint8_t>(State::kPending));
+  EXPECT_EQ(map.Entries()[key].l7_base, Newer().l7_base);
+  EXPECT_EQ(map.Entries()[key].l7_rule, kRuleNone);
+}
+
+TEST(L7AbiTest, ASynWhileTheEntryIsOutIsNeverWrittenOver) {
+  // The SYN finds no entry and the park makes one: the verdict is not
+  // put over it.
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.while_out = [&] { map.Entries()[key] = Newer(); };
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_state,
+            static_cast<uint8_t>(State::kPending));
+  EXPECT_EQ(map.Entries()[key].l7_base, Newer().l7_base);
+}
+
+TEST(L7AbiTest, AnEntryTakenWithNoL7StateGoesBackRefused) {
+  // A rewrite's anchor for a flow conntrack lost, which the park had
+  // yet to refuse as an orphan: put back refused, never as it was.
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.after_lookup = [&] {
+    ConnValue anchor{};
+    anchor.packets = 1;
+    anchor.state = 1;
+    map.Entries()[key] = anchor;
+  };
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(map.Entries()[key].l7_rule, kRuleNone);
+  EXPECT_EQ(map.Entries()[key].packets, 1U);
+}
+
+TEST(L7AbiTest, PutBackRefusesOnlyAnEntryWithNoL7State) {
+  for (auto s : {State::kPending, State::kAllow, State::kDeny,
+                 State::kTerminate}) {
+    ConnValue v = Pending();
+    v.l7_state = static_cast<uint8_t>(s);
+    v.l7_rule = kRule;
+    EXPECT_EQ(PutBack(v).l7_state, v.l7_state);
+    EXPECT_EQ(PutBack(v).l7_rule, kRule);
+  }
+  ConnValue none{};
+  EXPECT_EQ(PutBack(none).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(PutBack(none).l7_rule, kRuleNone);
+}
+
+TEST(L7AbiTest, ATcpEntryReapedBeforeTheTakeIsGone) {
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.after_lookup = [&] { map.Entries().erase(key); };
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kGone);
+  EXPECT_TRUE(map.Entries().empty());
+}
+
+TEST(L7AbiTest, ATcpVerdictThatCannotBePutBackFails) {
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.FailWith(E2BIG);
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kFailed);
+}
+
+TEST(L7AbiTest, AUdpVerdictIsReadAndWrittenBack) {
+  // QUIC: an Initial goes to f-l7 whatever the entry says.
+  FakeCtMap map;
+  ConnKey k{};
+  k.proto = kIpProtoUdp;
+  auto key = KeyBytes(k);
+  map.Entries()[key] = Pending();
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kWritten);
+  EXPECT_EQ(map.takes, 0);
+  EXPECT_EQ(map.updates, 1);
+}
+
+TEST(L7AbiTest, AReleaseIsWrittenAsAVerdictIs) {
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  EXPECT_EQ(WriteReleased(map, key, kBase, 100), WriteResult::kWritten);
+  EXPECT_EQ(map.takes, 1);
+  EXPECT_EQ(map.Entries()[key].l7_released, 100);
+  // Recorded already: nothing taken.
+  EXPECT_EQ(WriteReleased(map, key, kBase, 50), WriteResult::kWritten);
+  EXPECT_EQ(map.takes, 1);
+  // Put back with the held connection's base over a new connection's
+  // SYN, the record would make the new connection's bytes the held
+  // one's.
+  map.after_lookup = [&] { map.Entries()[key] = Newer(); };
+  EXPECT_EQ(WriteReleased(map, key, kBase, 200), WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_base, Newer().l7_base);
+  EXPECT_EQ(map.Entries()[key].l7_released, 0);
+}
+
+TEST(L7AbiTest, AKernelMapTakesAndPutsNew) {
+  // `FdCtMap` over a real hash map: what the take and the put are.
+  int fd = bpf_map_create(BPF_MAP_TYPE_HASH, "conntrack", sizeof(ConnKey),
+                          sizeof(ConnValue), 16, nullptr);
+  if (fd < 0) {
+    GTEST_SKIP() << "bpf_map_create failed (needs CAP_BPF)";
+  }
+  FdCtMap map(fd);
+  auto key = TcpKey();
+  ConnValue got{};
+  EXPECT_FALSE(map.Take(key, &got));
+  EXPECT_EQ(map.PutNew(key, Pending()), 0);
+  EXPECT_EQ(map.PutNew(key, Newer()), EEXIST);
+  ASSERT_TRUE(map.Take(key, &got));
+  EXPECT_EQ(got.l7_base, kBase);
+  EXPECT_FALSE(map.Lookup(key, &got));
+  EXPECT_EQ(map.PutNew(key, Pending()), 0);
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kWritten);
+  ASSERT_TRUE(map.Lookup(key, &got));
+  EXPECT_EQ(got.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(got.l7_guard, kGuard);
+  ::close(fd);
 }
 
 class FakeCfgMap : public CfgMap {
