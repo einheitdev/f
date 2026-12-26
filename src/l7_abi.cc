@@ -178,6 +178,12 @@ auto PutBack(const ConnValue& v) -> ConnValue {
   return out;
 }
 
+auto GapOrphan(const ConnValue& v) -> bool {
+  return v.l7_state == static_cast<uint8_t>(State::kDeny) &&
+         v.l7_rule == kRuleNone && v.l7_base == 0 &&
+         (v.state & kConnStateOpening) == 0;
+}
+
 namespace {
 
 /// Whether `key` (a ConnKey's or a ConnKey6's bytes) is a TCP flow's.
@@ -195,6 +201,37 @@ auto ResultOf(int err) -> WriteResult {
   }
   return err == ENOENT || err == EEXIST ? WriteResult::kGone
                                         : WriteResult::kFailed;
+}
+
+/// How often an entry is put back over an orphan's anchor that its
+/// flow's own segment made while the entry was out (`GapOrphan`).
+constexpr int kPutTries = 3;
+
+/// `value` put back for the flow `key` where it has no entry. Where it
+/// has one again, and that is an anchor a rewrite before the park made
+/// for a segment without SYN while the entry was out, which the park
+/// then refused as an orphan (DENY, rule none, no base, not `opening`):
+/// the flow's own segment, dropped. That anchor is taken out again and
+/// `value` put in its place, so that a segment in those microseconds
+/// costs its flow a retransmission and not the connection. A new
+/// connection's entry (a SYN's, PENDING from its base) is never taken.
+auto PutOver(CtMap& map, std::span<const uint8_t> key, const ConnValue& value)
+    -> int {
+  int err = map.PutNew(key, value);
+  for (int i = 1; i < kPutTries && err == EEXIST; ++i) {
+    ConnValue there{};
+    if (!map.Lookup(key, &there) || !GapOrphan(there) ||
+        !map.Take(key, &there)) {
+      break;
+    }
+    if (!GapOrphan(there)) {
+      // Not the anchor after all: back as it was.
+      map.PutNew(key, there);
+      break;
+    }
+    err = map.PutNew(key, value);
+  }
+  return err;
 }
 
 /// `change` of the entry, for one `ok` holds of: taken out of the map
@@ -217,10 +254,10 @@ auto WriteDecided(CtMap& map, std::span<const uint8_t> key, Ok ok,
   }
   if (!ok(took)) {
     // Another connection's since the read, or refused: back as it was.
-    map.PutNew(key, PutBack(took));
+    PutOver(map, key, PutBack(took));
     return WriteResult::kGone;
   }
-  return ResultOf(map.PutNew(key, change(took)));
+  return ResultOf(PutOver(map, key, change(took)));
 }
 
 }  // namespace

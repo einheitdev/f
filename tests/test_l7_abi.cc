@@ -608,6 +608,46 @@ TEST(L7AbiTest, AnEntryTakenWithNoL7StateGoesBackRefused) {
   EXPECT_EQ(map.Entries()[key].packets, 1U);
 }
 
+/// The anchor a masquerade makes for the held flow's own segment while
+/// its entry is out, as the park leaves it: refused as an orphan.
+auto Orphan() -> ConnValue {
+  ConnValue v{};
+  v.packets = 1;
+  v.state = 1;
+  v.l7_state = static_cast<uint8_t>(State::kDeny);
+  v.l7_rule = kRuleNone;
+  return v;
+}
+
+TEST(L7AbiTest, AHeldFlowsSegmentWhileTheEntryIsOutCostsNoConnection) {
+  // Its orphan's anchor is taken out again and the verdict put in its
+  // place.
+  FakeCtMap map;
+  auto key = TcpKey();
+  map.Entries()[key] = Pending();
+  map.while_out = [&] { map.Entries()[key] = Orphan(); };
+  EXPECT_EQ(WriteVerdict(map, key, kBase, kAllowIt), WriteResult::kWritten);
+  EXPECT_EQ(map.Entries()[key].l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(map.Entries()[key].l7_base, kBase);
+  EXPECT_EQ(map.takes, 2);
+}
+
+TEST(L7AbiTest, OnlyAnOrphansAnchorIsAGapOrphan) {
+  EXPECT_TRUE(GapOrphan(Orphan()));
+  ConnValue v = Orphan();
+  v.l7_base = kBase;
+  // f-l7's own refusal, or the park's of a connection it held.
+  EXPECT_FALSE(GapOrphan(v));
+  v = Orphan();
+  v.l7_rule = 0;
+  EXPECT_FALSE(GapOrphan(v));
+  v = Orphan();
+  v.state |= kConnStateOpening;
+  EXPECT_FALSE(GapOrphan(v));
+  EXPECT_FALSE(GapOrphan(Newer()));
+  EXPECT_FALSE(GapOrphan(Pending()));
+}
+
 TEST(L7AbiTest, PutBackRefusesOnlyAnEntryWithNoL7State) {
   for (auto s : {State::kPending, State::kAllow, State::kDeny,
                  State::kTerminate}) {

@@ -504,6 +504,19 @@ auto Decidable(const ConnValue& v, uint32_t base) -> bool;
 /// putting the anchor back as it was would undo it.
 auto PutBack(const ConnValue& v) -> ConnValue;
 
+/// The `state` mark a SYN that made or took an entry leaves on it,
+/// until the opener's next segment (`opening`, CT_OPENING).
+inline constexpr uint8_t kConnStateOpening = 0x80;
+
+/// Whether `v` is a rewrite's anchor that a segment without SYN made
+/// and the park refused as an orphan (`fwl_l7_orphaned`): DENY, rule
+/// none, no base, not `opening`. While f-l7 has a held flow's entry out
+/// of the map to write its verdict, the flow's own segment makes one
+/// behind a masquerade; f-l7 puts the verdict in its place
+/// (`WriteVerdict`). A new connection's entry is never one: its SYN
+/// makes it PENDING from its own base.
+auto GapOrphan(const ConnValue& v) -> bool;
+
 /// Writes `verdict` into the entry of the flow held from `base`. A
 /// newer connection's state is never written over by an older one's
 /// verdict, which would hand it that verdict (0.18.2 and before), and
@@ -529,7 +542,12 @@ auto PutBack(const ConnValue& v) -> ConnValue;
 /// `TestVerdictsAcrossCpus`). For those microseconds the flow has no
 /// entry: its segments then are a lost flow's, dropped as orphans
 /// (FWL_V04_SPEC.md, "A held connection whose entry is gone"), which a
-/// held connection waiting for its verdict sends few of.
+/// held connection waiting for its verdict sends few of; behind a
+/// masquerade such a segment makes an anchor the park refuses, and the
+/// put takes that out again and puts the verdict in its place
+/// (`GapOrphan`), so the segment costs a retransmission, not the
+/// connection (1 in 1.9 million allowed connections of the 6.6 churn
+/// bench before it did).
 ///
 /// A UDP flow's is read, checked and written back (BPF_EXIST) as
 /// before: a new QUIC connection on the tuple opens with an Initial,
