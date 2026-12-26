@@ -225,8 +225,8 @@ auto PutOver(CtMap& map, std::span<const uint8_t> key, const ConnValue& value)
       break;
     }
     if (!GapOrphan(there)) {
-      // Not the anchor after all: back as it was.
-      map.PutNew(key, there);
+      // Not the anchor after all: back as it was (`PutBack`).
+      map.PutNew(key, PutBack(there));
       break;
     }
     err = map.PutNew(key, value);
