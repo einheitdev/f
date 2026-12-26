@@ -310,3 +310,61 @@ def test_the_probe_scope_takes_the_icmp_keys_frame_back(tmp_path):
   # extension headers; 280 and 232 before it did): a 40-byte slot fewer
   # at least.
   assert prog.depth <= 304 - 40, prog.depth
+
+# A masquerading gateway that observes its clients' DNS and has a rule
+# by name on its LAN (tests/system/test_l7_gateway.py's `dnsobs`): the
+# XDP NAT's rewrites and the park's server-facing check inline into
+# one frame with the DNS observation's and the masquerade's.
+_GATEWAY_DNS = """\
+table blocked_names { kind = fqdn max = 100 source = "/x/blocked.txt" \
+writable = true }
+table resolved { kind = dns names = blocked_names max = 1024 ttl = 300 \
+ttl_min = 1 }
+table dns_servers { kind = cidr4 max = 16 source = "/x/dns4.txt" \
+writable = true }
+table dns_servers6 { kind = cidr6 max = 16 source = "/x/dns6.txt" \
+writable = true }
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if ident(pkt.dst_ip, resolved) == 1
+drop if ident(pkt.dst_ip6, resolved) == 1
+allow if pkt.proto == udp and pkt.dst_port == 53 and \
+pkt.dst_ip6 in dns_servers6 and conntrack(pkt).state in [new, established]
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+observe dns_responses into resolved if conntrack(pkt).state == \
+established and (pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6)
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+
+def test_the_parks_guard_end_and_the_nats_anchor_are_functions():
+  src = _code(emitter.emit_bundle(analyzer.analyze(parser.parse(
+      _GATEWAY_DNS)))["lan.bpf.c"])
+  assert "static __noinline void fwl_l7_guard_end(" in src
+  assert "static __noinline void fwl_l7_anchored(" in src
+  assert "static __always_inline void fwl_l7_anchored(" not in src
+
+def test_a_gateway_that_observes_dns_fits_on_both_kernels(tmp_path):
+  # 544 on 6.6 (448 rounded, 64 and 32) when the NAT's anchor (641b3161)
+  # and the guard's compare-and-swap (bfd295d2) were inlined into the
+  # LAN's program, which 6.6.164 refused ("combined stack size of 3
+  # calls is 544. Too large"); 512 / 480 with them functions of their
+  # own, as through 64bec477 (clang 19, 2026-12-26).
+  if shutil.which("llvm-objdump") is None:
+    pytest.skip("llvm-objdump not found")
+  src = emitter.emit_bundle(analyzer.analyze(parser.parse(_GATEWAY_DNS)))
+  try:
+    with bpf_runner.compile_c(src["lan.bpf.c"], work_dir=tmp_path) as c:
+      measured = sb.measure(c.obj_path)
+  except bpf_runner.BpfUnavailable as exc:
+    pytest.skip(str(exc))
+  assert sb.over(measured) == []
+  assert measured["6.6"]["fwl_prog"].bytes <= 512
