@@ -14,6 +14,7 @@ no interface.
 import dataclasses
 import ipaddress
 import json
+import mmap
 import os
 import random
 import struct
@@ -592,6 +593,126 @@ class TestSynOnAnEntry:
                                                       70001, 0)
 
 
+# The hello of a connection naming a refused site, as the second
+# connection on a tuple sends it.
+REFUSED = b"\x16\x03\x01" + b"refused-name" * 16
+
+
+@_SKIP_NO_BPF
+class TestAVerdictAndANewConnection:
+  """f-l7 decides a held connection while its client, having given it
+  up, opens another from the same port: the new connection's SYN makes
+  the entry PENDING again with its own base. A verdict read before that
+  SYN and written after it would be the new connection's, which was
+  never read. f-l7 takes the entry out of the map, decides on what it
+  took, and puts an entry back only where there is none
+  (`l7_bench.write_verdict`, as `WriteVerdict` in src/l7_abi.cc); the
+  park writes a SYN's new state whole under the same lock
+  (`fwl_l7_ct_put`). Each test is one order of the two."""
+
+  ISN2 = 1000 + len(HELLO) + 5000
+
+  def _held(self, b, port):
+    """A connection held from ISN 999, its hello copied to f-l7, and
+    then given up by its client (a RST)."""
+    f = Flow(b, C4, S4, port, 443)
+    f.beat()
+    f.send("S", seq=999, stat="syn")
+    f.reply("SA", seq=5000, ack=1000)
+    f.send("A", seq=1000, ack=5001, stat="pending_pass")
+    f.send("PA", seq=1000, ack=5001, payload=HELLO, action=XdpAction.DROP,
+           stat="copy")
+    f.send("RA", seq=1000 + len(HELLO), ack=5001, stat="pending_pass")
+    return f
+
+  def _second_is_held(self, f):
+    """The new connection's handshake and its hello, naming a refused
+    site: held from its own base and copied to f-l7, never passed."""
+    f.reply("SA", seq=7000, ack=self.ISN2 + 1)
+    f.send("A", seq=self.ISN2 + 1, ack=7001, stat="pending_pass")
+    _, _, events, e = f.send("PA", seq=self.ISN2 + 1, ack=7001,
+                             payload=REFUSED, action=XdpAction.DROP,
+                             stat="copy")
+    assert (e.l7_state, e.l7_base) == (l7_abi.L7_PENDING, self.ISN2 + 1)
+    assert [ev.base_seq for ev in events] == [self.ISN2 + 1]
+
+  def _allow(self, b, f, **kw):
+    return b.write_verdict(*f.key, base=1000, state=l7_abi.L7_ALLOW,
+                           guard=len(HELLO), **kw)
+
+  def test_read_then_written_back_the_verdict_was_the_new_ones(self,
+                                                               routed):
+    """The hazard, with the write of 0.18.2 (read, check, write back
+    with BPF_EXIST): the new connection's SYN between the read and the
+    write. The entry reads allowed from the held connection's base, the
+    new connection's SYN-ACK ends the guard, and its hello naming a
+    refused site goes on unread, as `decided`."""
+    f = self._held(routed, 40100)
+    read = routed.ct(*f.key)
+    f.send("S", seq=self.ISN2, stat="syn")
+    routed.ct_put(*f.key, dataclasses.replace(
+      read, l7_state=l7_abi.L7_ALLOW, l7_guard=len(HELLO), l7_copies=0,
+      l7_rule=0))
+    f.reply("SA", seq=7000, ack=self.ISN2 + 1, stat="guard_clear")
+    f.send("A", seq=self.ISN2 + 1, ack=7001, stat="decided")
+    _, _, events, _ = f.send("PA", seq=self.ISN2 + 1, ack=7001,
+                             payload=REFUSED, action=XdpAction.PASS,
+                             stat="decided")
+    assert not events
+
+  def test_the_syn_before_the_entry_is_taken(self, routed):
+    """Taken after the SYN, the entry is the new connection's: not
+    decided, put back as it was."""
+    f = self._held(routed, 40101)
+    got = self._allow(routed, f, before=lambda: f.send(
+      "S", seq=self.ISN2, stat="syn"))
+    assert got == "gone"
+    self._second_is_held(f)
+
+  def test_the_syn_while_the_entry_is_out(self, routed):
+    """No entry at the SYN: the park makes one, and f-l7 cannot put its
+    own back over it."""
+    f = self._held(routed, 40102)
+    got = self._allow(routed, f, between=lambda: f.send(
+      "S", seq=self.ISN2, stat="syn"))
+    assert got == "gone"
+    self._second_is_held(f)
+
+  def test_the_syn_after_the_verdict_is_written(self, routed):
+    f = self._held(routed, 40103)
+    assert self._allow(routed, f) == "written"
+    assert routed.ct(*f.key).l7_state == l7_abi.L7_ALLOW
+    # The held connection's RST was marked before the verdict.
+    f.send("S", seq=self.ISN2, stat="syn")
+    self._second_is_held(f)
+
+  def test_an_entry_taken_with_no_l7_state_goes_back_refused(self,
+                                                             routed):
+    """The entry went, and a rewrite's anchor with no L7 state took its
+    place, before f-l7 took it (the park had yet to meet it and refuse
+    it, `fwl_l7_orphaned`): put back refused, never as it was, so that
+    the park's refusal, written meanwhile into the entry f-l7 had out,
+    is not undone."""
+    f = self._held(routed, 40104)
+    got = self._allow(routed, f, before=lambda: routed.ct_put(
+      *f.key, l7_abi.CtValue(packets=1, state=0x01, l7_rule=0)))
+    assert got == "gone"
+    e = routed.ct(*f.key)
+    assert (e.l7_state, e.l7_rule) == (l7_abi.L7_DENY, l7_abi.RULE_NONE)
+    f.send("PA", seq=1000, ack=5001, payload=HELLO, action=XdpAction.DROP,
+           stat="deny_drop")
+
+  def test_a_verdict_for_an_entry_another_base_holds_is_not_taken(
+      self, routed):
+    """The first read already says the entry is another connection's:
+    left alone, never taken out."""
+    f = self._held(routed, 40105)
+    f.send("S", seq=self.ISN2, stat="syn")
+    before = routed.ct(*f.key)
+    assert self._allow(routed, f) == "gone"
+    assert routed.ct(*f.key) == before
+
+
 def _two_cpus() -> tuple[int, int] | None:
   """Two CPUs this process may run on, or None."""
   cpus = sorted(os.sched_getaffinity(0))
@@ -635,6 +756,64 @@ class TestMarksAcrossCpus:
       t.join()
       os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
     assert lost == 0, f"{lost} of 3000 server FINs lost"
+
+
+@_SKIP_NO_BPF
+@pytest.mark.skipif(_two_cpus() is None, reason="needs two CPUs")
+class TestVerdictsAcrossCpus:
+  """f-l7's verdict write in one process on one CPU, new connections'
+  SYNs on the tuple on another, each as fast as it goes: a SYN that the
+  park lets on is never left with an older connection's verdict in its
+  entry. A process each (forked, sharing the maps): threads would take
+  turns under the interpreter's lock."""
+
+  def test_a_new_connection_never_keeps_an_older_verdict(self, routed):
+    a, b = _two_cpus()
+    key = (C4, S4, 40160, 443)
+    routed.heartbeat(l7_bench_now())
+    # Shared with the child: [0] set to stop it, [1] what it wrote.
+    shared = mmap.mmap(-1, 16)
+    child = os.fork()
+    if child == 0:
+      # f-l7: decide whatever connection the entry holds, again and
+      # again, until told to stop.
+      os.sched_setaffinity(0, {b})
+      written = 0
+      try:
+        while not shared[0]:
+          e = routed.ct(*key)
+          if e is not None and routed.write_verdict(
+              *key, base=e.l7_base, state=l7_abi.L7_ALLOW,
+              guard=len(HELLO)) == "written":
+            written += 1
+      finally:
+        shared[8:16] = struct.pack("<Q", written)
+        os._exit(0)
+    os.sched_setaffinity(0, {a})
+    kept = raced = 0
+    rounds = 300000
+    try:
+      for i in range(rounds):
+        isn = (1000 + 7919 * i) & 0xFFFFFFFF
+        syn = l7_bench.frame(C4, S4, 40160, 443, seq=isn, flags="S")
+        got, _ = routed.run(syn)
+        if got != XdpAction.PASS:
+          raced += 1
+          continue
+        e = routed.ct(*key)
+        if (e is not None and e.l7_state == l7_abi.L7_ALLOW and
+            e.l7_base != (isn + 1) & 0xFFFFFFFF):
+          kept += 1
+    finally:
+      shared[0] = 1
+      os.waitpid(child, 0)
+      written = struct.unpack("<Q", shared[8:16])[0]
+      os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
+    print(f"{rounds} SYNs, {raced} raced, {kept} kept an older verdict, "
+          f"{written} verdicts written")
+    assert routed.stats()["syn_raced"] == raced
+    assert kept == 0, (
+      f"{kept} of {rounds} new connections kept an older verdict")
 
 
 @_SKIP_NO_BPF
@@ -1286,8 +1465,8 @@ _DEFECTS = {
   "heartbeat read backwards": (
     "return (__s64)(now - *hb) > (__s64)FWL_L7_HEARTBEAT_STALE_NS;",
     "return (__s64)(now - *hb) < (__s64)FWL_L7_HEARTBEAT_STALE_NS;"),
-  "no entry made at the SYN": ("if (!fwl_l7_ct_new(&p, now)) {",
-                               "if (1) {"),
+  "no entry made at the SYN": ("long made = fwl_l7_ct_make(&p, now);",
+                               "long made = -1;"),
   "a denied flow passes": (
     "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return XDP_DROP;",
     "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return FWL_L7_GO;"),

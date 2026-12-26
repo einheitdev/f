@@ -63,6 +63,25 @@ class FakeCt : public CtMap {
     return 0;
   }
 
+  auto Take(std::span<const uint8_t> key, ConnValue* out) -> bool override {
+    auto it = entries.find(Bytes(key.begin(), key.end()));
+    if (it == entries.end()) {
+      return false;
+    }
+    *out = it->second;
+    entries.erase(it);
+    return true;
+  }
+
+  auto PutNew(std::span<const uint8_t> key, const ConnValue& value)
+      -> int override {
+    if (!entries.emplace(Bytes(key.begin(), key.end()), value).second) {
+      return EEXIST;
+    }
+    ++writes;
+    return 0;
+  }
+
   std::map<Bytes, ConnValue> entries;
   int writes = 0;
 };

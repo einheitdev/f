@@ -18,6 +18,8 @@ none).
 from __future__ import annotations
 
 import ctypes
+import dataclasses
+import errno
 import ipaddress
 import struct
 import time
@@ -26,6 +28,7 @@ from fwl import bpf_runner
 from fwl import l7_abi
 from fwl.interpreter import XdpAction
 
+_BPF_NOEXIST = 1
 _BPF_EXIST = 2
 
 # The XDP actions, by the value a program returns.
@@ -278,6 +281,23 @@ _SAMPLE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                               ctypes.c_size_t)
 
 
+def decidable(v: l7_abi.CtValue, base: int) -> bool:
+  """`Decidable` (include/f/l7_abi.h): the entry is still the connection
+  held from `base`, and open to a verdict."""
+  return v.l7_base == base and v.l7_state in (l7_abi.L7_PENDING,
+                                              l7_abi.L7_ALLOW)
+
+
+def put_back(v: l7_abi.CtValue) -> l7_abi.CtValue:
+  """`PutBack` (src/l7_abi.cc): what f-l7 puts back of an entry it took
+  out and may not decide. As it was, but one with no L7 state is
+  refused (an orphan)."""
+  if v.l7_state != l7_abi.L7_NONE:
+    return v
+  return dataclasses.replace(v, l7_state=l7_abi.L7_DENY,
+                             l7_rule=l7_abi.RULE_NONE)
+
+
 class L7Bench:
   """Loaded `@xdp` objects sharing their maps, and f-l7's side of them.
 
@@ -494,6 +514,56 @@ class L7Bench:
       l7_base=old.l7_base, state=old.state, l7_state=state,
       l7_guard=guard, l7_copies=0, l7_rule=rule, l7_released=tag)
     return self._update(name, key, new.pack(), _BPF_EXIST) == 0
+
+  def take(self, src: str, dst: str, sport: int, dport: int,
+           proto: int = 6) -> l7_abi.CtValue | None:
+    """Take the flow's conntrack entry out of the map, as it is at that
+    moment (BPF_MAP_LOOKUP_AND_DELETE_ELEM, under the bucket's lock),
+    or None if there was none."""
+    name, key = ct_key(src, dst, sport, dport, proto)
+    k = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    v = (ctypes.c_ubyte * l7_abi.CT_VALUE_SIZE)()
+    fd = self._map_fd(name)
+    if self._lib.bpf_map_lookup_and_delete_elem(fd, k, v) != 0:
+      return None
+    return l7_abi.CtValue.unpack(bytes(v))
+
+  def put_new(self, src: str, dst: str, sport: int, dport: int,
+              value: l7_abi.CtValue, proto: int = 6) -> int:
+    """Put `value` in as the flow's entry only where it has none
+    (BPF_NOEXIST): 0, or the update's negated errno."""
+    name, key = ct_key(src, dst, sport, dport, proto)
+    return self._update(name, key, value.pack(), _BPF_NOEXIST)
+
+  def write_verdict(self, src: str, dst: str, sport: int, dport: int,
+                    base: int, state: int, guard: int = 0, rule: int = 0,
+                    tag: int = 0, *, before=None, between=None) -> str:
+    """f-l7's verdict write for a TCP flow held from `base`, step for
+    step as `WriteVerdict` in src/l7_abi.cc: "written", "gone" or
+    "failed". `before` runs after the first read, `between` while the
+    entry is out of the map: the datapath at those moments."""
+    old = self.ct(src, dst, sport, dport)
+    if old is None or not decidable(old, base):
+      return "gone"
+    if before is not None:
+      before()
+    took = self.take(src, dst, sport, dport)
+    if took is None:
+      return "gone"
+    if between is not None:
+      between()
+    if not decidable(took, base):
+      self.put_new(src, dst, sport, dport, put_back(took))
+      return "gone"
+    new = l7_abi.CtValue(
+      last_seen_ns=took.last_seen_ns, packets=took.packets,
+      l7_base=took.l7_base, state=took.state, l7_state=state,
+      l7_guard=guard, l7_copies=0, l7_rule=rule,
+      l7_released=tag if state == l7_abi.L7_ALLOW else 0)
+    err = self.put_new(src, dst, sport, dport, new)
+    if err == 0:
+      return "written"
+    return "gone" if err == -errno.EEXIST else "failed"
 
   def hop(self, src: str, dst: str, sport: int,
           dport: int) -> l7_abi.Hop | None:
