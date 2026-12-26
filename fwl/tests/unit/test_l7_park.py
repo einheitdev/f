@@ -1019,6 +1019,151 @@ class TestVerdictsAcrossCpus:
       f"{kept} of {rounds} new connections kept an older verdict")
 
 
+# A pause in a program, for an interleaving made on purpose: armed (0),
+# the program says it is there (1) and waits until it is let go (2).
+_PAUSE_C = r"""
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u64);
+} fwl_t_flag SEC(".maps");
+
+static long fwl_t_wait(__u64 i, void *c) {
+  __u32 z = 0;
+  __u64 *f = bpf_map_lookup_elem(&fwl_t_flag, &z);
+  return !f || *(volatile __u64 *)f == 2;
+}
+
+static __always_inline void fwl_t_pause(void) {
+  __u32 z = 0;
+  __u64 *f = bpf_map_lookup_elem(&fwl_t_flag, &z);
+  if (!f || *(volatile __u64 *)f != 0) return;
+  *(volatile __u64 *)f = 1;
+  bpf_loop(1 << 23, fwl_t_wait, 0, 0);
+}
+
+"""
+
+
+def _paused_at(src: str, at: str) -> str:
+  """`src` with a pause (`_PAUSE_C`) just before the line `at`."""
+  assert src.count(at) == 1, at
+  head = "static __always_inline int fwl_l7_parse("
+  src = src.replace(at, "  fwl_t_pause();\n" + at)
+  return src.replace(head, _PAUSE_C + head, 1)
+
+
+# Just after the server-facing check looks the flow's entry up.
+_REPLY_LOOKED_UP = "  if (!v || v->l7_state == FWL_L7_NONE) return 0;\n"
+# Just before it ends a guard, the entry looked up again.
+_REPLY_SWAP = "  __u64 ended = was & ~((__u64)0xFFFF << FWL_L7_W_GUARD);\n"
+# Just after the swap, before the entry is looked up a third time.
+_REPLY_SWAPPED = "  if (fwl_l7_ct(p, 1) == v) {\n"
+
+
+@_SKIP_NO_BPF
+@pytest.mark.skipif(_two_cpus() is None, reason="needs two CPUs")
+class TestAGuardAndAnElementGivenOn:
+  """The server-facing check ends an allowed flow's guard through the
+  pointer its lookup gave it. A replace of an entry from user space (a
+  reload's remap, the collector's delete and the next entry made) hands
+  the element it took out to the next entry made on that CPU, without
+  waiting for this program: here the check is paused after its lookup
+  of C1's entry, and C1 and then C2 are written whole on another CPU,
+  so C2's entry is in the element the check holds. Through 64bec477 it
+  ended C2's guard, which another hello was allowed by: C2's client
+  could then send other bytes in place of the decided ones."""
+
+  K1 = (C4, S4, 40090, 443)
+  K2 = (C4, S4, 40091, 443)
+
+  def _race(self, src, guard2=len(HELLO), write=None):
+    a, other = _two_cpus()
+    with l7_bench.L7Bench(src) as b:
+      b.heartbeat(l7_bench_now())
+      flag = struct.pack("<I", 0)
+      b.map_put("fwl_t_flag", flag, struct.pack("<Q", 9))
+      e1 = l7_abi.CtValue(state=0x01, l7_state=l7_abi.L7_ALLOW,
+                          l7_base=5000, l7_guard=len(HELLO), l7_rule=0)
+      e2 = dataclasses.replace(e1, l7_base=4000, l7_guard=guard2)
+      b.ct_put(*self.K1, e1)
+      b.ct_put(*self.K2, e2)
+      # Past both guards' ends.
+      ack = l7_bench.frame(S4, C4, 443, self.K1[2], seq=9,
+                           ack=5000 + len(HELLO), flags="A")
+      b.map_put("fwl_t_flag", flag, struct.pack("<Q", 0))
+      got = {}
+
+      def server():
+        os.sched_setaffinity(0, {a})
+        got["action"] = b.run(ack)[0]
+
+      t = threading.Thread(target=server)
+      os.sched_setaffinity(0, {other})
+      t.start()
+      try:
+        for _ in range(500000):
+          if struct.unpack("<Q", b._lookup("fwl_t_flag", flag, 8))[0] == 1:
+            break
+        else:
+          pytest.fail("the check never reached its pause")
+        if write is None:
+          b.ct_put(*self.K1, e1)
+          b.ct_put(*self.K2, e2)
+        else:
+          write(b)
+        b.map_put("fwl_t_flag", flag, struct.pack("<Q", 2))
+      finally:
+        t.join()
+        os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
+      assert got["action"] == XdpAction.PASS
+      c1, c2 = b.ct(*self.K1), b.ct(*self.K2)
+      cleared = b.stats()["guard_clear"]
+      # The next acknowledgment, unpaused, ends C1's own guard.
+      b.run(ack)
+      assert b.ct(*self.K1).l7_guard == 0
+      return c1, c2, cleared
+
+  def test_a_relabel_gives_no_element_on(self):
+    """f-l7's relabel after a reload (`l7_relabel.py`) changes both
+    entries in place: the check's pointer is still C1's, and it ends
+    C1's guard and nothing of C2's."""
+    src = _paused_at(emitter.emit(with_park(ROUTED, "lan", 0)),
+                     _REPLY_LOOKED_UP)
+
+    def relabel(b):
+      for k in (self.K1, self.K2):
+        assert b.relabel(*k, rule=0, tag=0, to_rule=1,
+                         to_tag=3) == l7_relabel.WRITTEN
+
+    c1, c2, cleared = self._race(src, write=relabel)
+    assert (c1.l7_guard, c1.l7_rule, c1.l7_released) == (0, 1, 3)
+    assert (c2.l7_guard, c2.l7_rule, c2.l7_released) == (len(HELLO), 1, 3)
+    assert cleared == 1
+
+  def test_the_element_given_on_before_the_check_reads_it(self):
+    src = _paused_at(emitter.emit(with_park(ROUTED, "lan", 0)),
+                     _REPLY_LOOKED_UP)
+    c1, c2, cleared = self._race(src)
+    assert c2.l7_guard == len(HELLO), "C2's guard ended by C1's server"
+    assert c1.l7_guard == len(HELLO) and cleared == 0
+
+  @pytest.mark.parametrize("at", ["swap", "swapped"])
+  def test_given_on_after_the_second_lookup(self, at):
+    """The element changes hands after the check has looked the entry
+    up again, before the swap or just after it. The swap ends C2's
+    guard only where C2's 64 bits from `state` on are C1's to the bit
+    (the same marks, guard length, copies, rule and tag), and then the
+    third lookup finds C1's entry elsewhere and puts the guard back."""
+    src = _paused_at(emitter.emit(with_park(ROUTED, "lan", 0)),
+                     {"swap": _REPLY_SWAP, "swapped": _REPLY_SWAPPED}[at])
+    for guard2 in (len(HELLO) + 1, len(HELLO)):
+      c1, c2, cleared = self._race(src, guard2=guard2)
+      assert (c1.l7_guard, c2.l7_guard, cleared) == (
+        len(HELLO), guard2, 0), guard2
+
+
 @_SKIP_NO_BPF
 class TestGuard:
   def _allowed(self, bench, cport, guard=len(HELLO), seq=1):
@@ -1814,8 +1959,8 @@ def _lifecycle(bench) -> None:
 _DEFECTS = {
   "guard ignored": ("if (off >= (__s32)v->l7_guard) {", "if (1) {"),
   "guard never cleared": (
-    "    v->l7_guard = 0;\n    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);",
-    "    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);"),
+    "  __u64 ended = was & ~((__u64)0xFFFF << FWL_L7_W_GUARD);",
+    "  __u64 ended = was;"),
   "heartbeat read backwards": (
     "return (__s64)(now - *hb) > (__s64)FWL_L7_HEARTBEAT_STALE_NS;",
     "return (__s64)(now - *hb) < (__s64)FWL_L7_HEARTBEAT_STALE_NS;"),
