@@ -2633,7 +2633,10 @@ def _build_conntrack_map_init(
 
   The value is a `struct fwl_conn_value` whose `state` is the entry's
   in `states` ((key, state) pairs), else `tracked` (0x01), what every
-  entry is made with. Empty maps are left out.
+  entry is made with. It has counted two packets: a seeded entry is a
+  flow tracked before the case, never the anchor a lost flow's one
+  segment just made, which the Layer 7 park refuses as an orphan
+  (`l7park.fwl_l7_orphaned`). Empty maps are left out.
   """
   import time
   out: dict[str, dict[bytes, bytes]] = {}
@@ -2641,7 +2644,7 @@ def _build_conntrack_map_init(
   given = dict(states)
   for key in seed:
     value = l7_abi.CtValue(
-      last_seen_ns=now_ns, packets=1,
+      last_seen_ns=now_ns, packets=2,
       state=given.get(key, pkt.CT_STATE_BITS["tracked"])).pack()
     name, kb = _ct_key_bytes(key)
     out.setdefault(name, {})[kb] = value

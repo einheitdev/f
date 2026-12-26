@@ -238,6 +238,39 @@ class TestTheModel:
     assert not l7_model.orphaned(v(packets=1, state=0x81))
     assert not l7_model.orphaned(v(packets=2, state=0x01))
     assert not l7_model.orphaned(v(packets=0, state=0x01))
+    # The rewrite before the park said so (`fwl_l7_anchor_said`): an
+    # orphan whatever the entry reads by the time the park reads it.
+    for packets, state in ((1, 0x01), (2, 0x01), (1, 0x81), (7, 0x81)):
+      assert l7_model.orphaned(v(packets=packets, state=state), True)
+    out, e = l7_model.park(v(packets=2, state=0x81),
+                           l7_model.Segment(l7_model.ACK, seq=7, paylen=5),
+                           5, 5, False, anchored=True)
+    assert out == l7_model.Outcome(True, stat="orphan")
+    assert e.l7_state == l7_abi.L7_DENY
+
+  def test_the_interpreter_tells_the_park_what_the_nat_found(self):
+    """The interpreter's conntrack says what the XDP NAT tells the park
+    (`ConntrackTable.anchored`): the anchor a segment without SYN made,
+    or found as one other such segment left it; not one a SYN made, nor
+    one that has counted more, nor a tc masquerade's."""
+    from fwl import interpreter
+    ct = interpreter.ConntrackTable()
+    pkt = {"proto": "tcp", "src_ip": 1, "dst_ip": 2, "src_port": 3,
+           "dst_port": 4}
+    key = ("tcp", 1, 2, 3, 4)
+    ct.anchor(dict(pkt, ack=True), tells=True)
+    assert ct.anchored == key
+    ct.anchor(dict(pkt, ack=True), tells=True)
+    assert ct.anchored == key
+    ct.anchor(dict(pkt, ack=True), tells=True)
+    assert ct.anchored is None
+    other = dict(pkt, src_port=5)
+    ct.anchor(dict(other, syn=True), tells=True)
+    assert ct.anchored is None
+    ct.anchor(dict(other, ack=True), tells=True)
+    assert ct.anchored is None
+    ct.anchor(dict(pkt, src_port=6, ack=True))
+    assert ct.anchored is None
 
   def test_an_orphan_is_dropped_and_refused(self):
     seg = l7_model.Segment(l7_model.ACK, seq=7, paylen=5)
@@ -1288,6 +1321,32 @@ masquerade
 allow
 """
 
+def _be32(addr: str) -> int:
+  """An IPv4 address as the C reads a __be32 of it on this machine."""
+  return struct.unpack("=I", ipaddress.IPv4Address(addr).packed)[0]
+
+
+def _write_before_park(src: str, key, stores: str) -> str:
+  """`src` with `stores` (C, through `fwl_t_v`) made on the conntrack
+  entry `key` (client, server, ports, after the rewrites) just before
+  the park reads it: what another CPU may write on the entry in that
+  moment, injected into the program at that point."""
+  c, s, cp, sp = key
+  at = "    int fwl_l7a = fwl_l7_park("
+  assert src.count(at) == 1
+  inject = (
+    "    {\n"
+    "      struct fwl_conn_key fwl_t_k = {\n"
+    f"        .src_addr = 0x{_be32(c):08x}u, .dst_addr = 0x{_be32(s):08x}u,\n"
+    f"        .src_port = {cp}, .dst_port = {sp}, .proto = 6,\n"
+    "      };\n"
+    "      struct fwl_conn_value *fwl_t_v =\n"
+    "          bpf_map_lookup_elem(&conntrack, &fwl_t_k);\n"
+    f"      if (fwl_t_v) {{ {stores} }}\n"
+    "    }\n")
+  return src.replace(at, inject + at)
+
+
 PORT_FORWARD = """\
 @xdp(wan)
 dnat to 10.0.0.5:8443 if pkt.proto == tcp and pkt.dst_port == 443
@@ -1422,6 +1481,77 @@ class TestTranslations:
         assert "untracked" not in moved and "decided" not in moved
       f.send("S", seq=90000, stat="syn")
       assert b.ct(*f.key).l7_base == 90001
+
+  @pytest.mark.parametrize("late", ["count", "opening", "both"])
+  def test_an_anchor_written_on_before_the_park_reads_it(self, late):
+    """A lost flow's segment behind a masquerade makes the flow's anchor
+    again, and between the rewrite and the park something else writes
+    on it (injected here before the park's call, as it can land on
+    another CPU in that moment): another segment's count, or a store
+    made late through a pointer to an element the map has since given
+    this anchor (`packets += 1`, or a reset of the marks, `v->state =
+    0x81`, which sets `opening`). Read off the anchor, that made it a
+    flow from before the park, passed unread as `untracked`. The
+    rewrite tells the park instead that its own segment made it
+    (`fwl_l7_anchored`): an orphan, dropped and refused."""
+    import socket
+    port = 40070 + ["count", "opening", "both"].index(late)
+    stores = {"count": "fwl_t_v->packets += 1;",
+              "opening": "fwl_t_v->state = 0x81;",
+              "both": "fwl_t_v->packets += 1; fwl_t_v->state = 0x81;"}
+    src = _write_before_park(emitter.emit(with_park(MASQ, "lan", 1)),
+                             (WAN4, S4, port, 443), stores[late])
+    with l7_bench.L7Bench(src) as b:
+      b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                socket.inet_aton(WAN4))
+      b.heartbeat(l7_bench_now())
+      key = (WAN4, S4, port, 443)
+      for flags, payload in (("PA", HELLO), ("A", b"")):
+        assert b.ct(*key) is None
+        s0 = b.stats()
+        got, _ = b.run(l7_bench.frame(C4, S4, port, 443, seq=2, ack=9,
+                                      flags=flags, payload=payload))
+        moved = {k: v - s0[k] for k, v in b.stats().items() if v != s0[k]}
+        assert (got, moved) == (XdpAction.DROP, {"orphan": 1}), flags
+        e = b.ct(*key)
+        assert (e.l7_state, e.l7_rule) == (l7_abi.L7_DENY,
+                                           l7_abi.RULE_NONE)
+        assert e.packets == (2 if late != "opening" else 1)
+        assert not b.events()
+        assert b.ct_delete(*key)
+
+  def test_an_anchor_another_cpu_made_a_moment_before(self):
+    """Two segments of one lost flow behind a masquerade on two CPUs at
+    once: one makes the anchor and has yet to reach the park when the
+    other's rewrite finds it (put here as that rewrite left it: one
+    packet, no SYN's `opening`, no L7 state). The second segment's own
+    rewrite says it found an orphan's anchor (`fwl_ct_anchor_lone`), and
+    the park refuses it: read off the anchor, its two packets made it a
+    flow from before the park, passed unread as `untracked`. An anchor
+    that has counted more, or that a SYN made, is one from before the
+    park and goes on."""
+    import socket
+    with l7_bench.L7Bench(emitter.emit(with_park(MASQ, "lan", 1))) as b:
+      b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                socket.inet_aton(WAN4))
+      b.heartbeat(l7_bench_now())
+      for port, packets, state, want in (
+          (40080, 1, 0x01, (XdpAction.DROP, {"orphan": 1})),
+          (40081, 2, 0x01, (XdpAction.PASS, {"untracked": 1})),
+          (40082, 1, 0x81, (XdpAction.PASS, {"untracked": 1}))):
+        key = (WAN4, S4, port, 443)
+        b.ct_put(*key, l7_abi.CtValue(last_seen_ns=l7_bench_now(),
+                                      packets=packets, state=state,
+                                      l7_rule=0))
+        s0 = b.stats()
+        got, _ = b.run(l7_bench.frame(C4, S4, port, 443, seq=2, ack=9,
+                                      flags="PA", payload=HELLO))
+        moved = {k: v - s0[k] for k, v in b.stats().items() if v != s0[k]}
+        assert (got, moved) == want, (port, packets, state)
+        e = b.ct(*key)
+        assert e.packets == packets + 1
+        assert e.l7_state == (l7_abi.L7_DENY if want[0] == XdpAction.DROP
+                              else l7_abi.L7_NONE)
 
   def test_port_forward(self):
     src = emitter.emit(with_park(PORT_FORWARD, "wan", 1,

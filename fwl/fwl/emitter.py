@@ -8700,6 +8700,31 @@ static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
 // anchor's alone: where the Layer 7 park keeps a verdict on the same
 // key, the park reads the SYN itself, and the new connection is never
 // given the old one's verdict.
+// What a Layer 7 park after the rewrite is told of the flow's anchor
+// (`FWL_L7_ANCHORED`, which l7park.py defines): whether this packet
+// made it, or found it as only a segment without SYN had left it (one
+// packet, not `opening`), and is itself such a segment. Either is the
+// anchor of a flow conntrack lost, an orphan to the park, which is
+// told here rather than reading it off the anchor once this packet has
+// counted on it: another CPU's packet, or a store made late through a
+// pointer to an element the map has since given this anchor, may have
+// counted on it or marked it by then (FWL_V04_SPEC.md, "Conntrack
+// entries are changed in place"). A block without a park is told
+// nothing, and its rewrite reads nothing more.
+#ifndef FWL_L7_ANCHORED
+#define FWL_L7_ANCHORED(k, orphan) ((void)(k), (void)(orphan))
+#endif
+
+static __always_inline int fwl_ct_anchor_segment(__u8 proto, __u8 tcp_fl) {
+  return proto == IPPROTO_TCP && !(tcp_fl & 0x02);
+}
+
+static __always_inline int fwl_ct_anchor_lone(
+    const struct fwl_conn_value *v, __u8 proto, __u8 tcp_fl) {
+  return fwl_ct_anchor_segment(proto, tcp_fl) && v->packets == 1 &&
+         !(v->state & 0x80);
+}
+
 static __always_inline void fwl_ct_anchor_seen(struct fwl_conn_value *v,
                                                __u8 proto, __u8 tcp_fl) {
   if (proto != IPPROTO_TCP) return;
@@ -8780,6 +8805,8 @@ static __always_inline int fwl_snat_egress(
   };
   struct fwl_conn_value *_ct_ev = bpf_map_lookup_elem(&conntrack, &_ct_nk);
   if (_ct_ev) {
+    // Read before this packet counts on it (`fwl_ct_anchor_lone`).
+    FWL_L7_ANCHORED(&_ct_nk, fwl_ct_anchor_lone(_ct_ev, proto, tcp_fl));
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
@@ -8790,7 +8817,10 @@ static __always_inline int fwl_snat_egress(
       .last_seen_ns = now, .packets = 1,
       .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
-    bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
+    long _ct_made =
+        bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
+    FWL_L7_ANCHORED(&_ct_nk, _ct_made == 0 &&
+                    fwl_ct_anchor_segment(proto, tcp_fl));
   }
   ip->saddr = new_saddr;
   fwl_fix_ip_csum4(ip, old_saddr, new_saddr);
@@ -8882,6 +8912,8 @@ static __always_inline int fwl_dnat_ingress(
   };
   struct fwl_conn_value *_ct_ev = bpf_map_lookup_elem(&conntrack, &_ct_nk);
   if (_ct_ev) {
+    // Read before this packet counts on it (`fwl_ct_anchor_lone`).
+    FWL_L7_ANCHORED(&_ct_nk, fwl_ct_anchor_lone(_ct_ev, proto, tcp_fl));
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
     // Every packet here is the opener's, on the anchor's own key, so
@@ -8892,7 +8924,10 @@ static __always_inline int fwl_dnat_ingress(
       .last_seen_ns = now, .packets = 1,
       .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
-    bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
+    long _ct_made =
+        bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
+    FWL_L7_ANCHORED(&_ct_nk, _ct_made == 0 &&
+                    fwl_ct_anchor_segment(proto, tcp_fl));
   }
   ip->daddr = new_daddr;
   fwl_fix_ip_csum4(ip, old_daddr, new_daddr);
@@ -13949,6 +13984,10 @@ def _emit_zone_source(
       )
     )
     nat_helpers = _NAT_HELPERS.replace("FWL_NAT_CFG_MAP", nat_cfg_name)
+    # A rewrite before the park tells it what it found of the flow's
+    # anchor (`l7park.fwl_l7_anchored`), defined with the park's helpers.
+    if park is not None and not target.is_tc:
+      nat_helpers = l7park.ANCHORED_DECL + nat_helpers
   nat_denat = "  fwl_nat_denat(ctx);\n" if nat_active else ""
   # The tc NAT shares the XDP NAT's table, tally and address slot.
   masq_helpers = ""

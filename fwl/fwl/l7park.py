@@ -126,6 +126,10 @@ struct fwl_l7_scratch {{
   __u32 hop;
   __u32 tfo;
   __u32 redir;
+  // What the block's rewrite before the park found of the flow's anchor
+  // (`fwl_l7_anchored`): its key, and 1 where it is an orphan's.
+  struct fwl_conn_key anchor;
+  __u32 anchored;
   // A held datagram's copy, built in `ev` and `data` and put in its
   // ring by `fwl_l7_after` once the rules have run on the datagram and
   // its link is on record (`fwl_l7_hold`): its length, 0 for none.
@@ -138,6 +142,14 @@ struct {{
   __type(key, __u32);
   __type(value, struct fwl_l7_scratch);
 }} {l7_abi.SCRATCH_MAP} SEC(".maps");
+"""
+
+# Before the XDP NAT's helpers, which call it (`FWL_L7_ANCHORED` in
+# `emitter._NAT_HELPERS`): its definition is with the park's.
+ANCHORED_DECL = """\
+static __always_inline void fwl_l7_anchored(const struct fwl_conn_key *k,
+                                            int orphan);
+#define FWL_L7_ANCHORED(k, orphan) fwl_l7_anchored((k), (orphan))
 """
 
 # Before the zone's redirect helpers, which call it.
@@ -446,6 +458,36 @@ static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
          !(v->state & 0xB4);
 }
 
+// Told by the block's XDP NAT, which runs before the park in the same
+// run of the program on this CPU (`FWL_L7_ANCHORED`): the anchor it
+// found or made for the flow keyed `k`, and whether that is an orphan's
+// (`emitter.fwl_ct_anchor_lone`). Kept in the scratch for the park; a
+// later rewrite of the same packet says again.
+static __always_inline void fwl_l7_anchored(const struct fwl_conn_key *k,
+                                            int orphan) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  s->anchor = *k;
+  s->anchored = orphan ? 1 : 0;
+}
+
+// Whether the XDP NAT said of this packet's anchor that it is an
+// orphan's (`fwl_l7_anchored`): the anchor it named is the segment's
+// own, as the park keys it, and what it said is taken. The NAT
+// translates IPv4 alone. `fwl_l7_wire` forgets what an earlier packet
+// was told before the rules run on this one.
+static __always_inline int fwl_l7_anchor_said(const struct fwl_l7_pkt *p) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s || !s->anchored || p->family != 4) return 0;
+  s->anchored = 0;
+  return s->anchor.src_addr == p->saddr[0] &&
+         s->anchor.dst_addr == p->daddr[0] &&
+         s->anchor.src_port == p->sport && s->anchor.dst_port == p->dport &&
+         s->anchor.proto == p->proto;
+}
+
 // An entry without an L7 state that the segment the park holds made
 // itself, without a SYN: a rewrite before the park (`masquerade`,
 // `snat`, a port forward) makes its anchor on any segment, and a
@@ -454,10 +496,21 @@ static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
 // sweep as its tuple was used again). It is an orphan, as a segment
 // with no entry is where no rewrite comes first, and is never passed
 // unread as a flow from before the park: one of those has counted more
-// than this packet, or was made by its SYN (`opening`, which only the
+// than one packet, or was made by its SYN (`opening`, which only the
 // opener's next segment clears, and that one counts a second packet).
-static __always_inline int fwl_l7_orphaned(const struct fwl_conn_value *v) {
-  return v->packets == 1 && !(v->state & 0x80);
+// The rewrite says so itself, for this packet (`fwl_l7_anchor_said`):
+// it made the anchor, or found it as one other segment without SYN
+// left it (the same lost flow's, on another CPU a moment before, whose
+// park had yet to refuse it), and the segment is one too. The count
+// and the marks are read here only where it says nothing (a rewrite
+// whose condition left this packet alone): read here, another CPU's
+// segment may have counted on the anchor since this one made it, and a
+// store made late through a pointer to an element the map has since
+// given this anchor may have counted on it or set `opening`
+// (FWL_V04_SPEC.md, "Conntrack entries are changed in place").
+static __always_inline int fwl_l7_orphaned(const struct fwl_conn_value *v,
+                                           const struct fwl_l7_pkt *p) {
+  return fwl_l7_anchor_said(p) || (v->packets == 1 && !(v->state & 0x80));
 }
 
 // The `l7_base` of a UDP flow: no sequence numbers, so a stamp of the
@@ -565,6 +618,7 @@ static __always_inline void fwl_l7_wire(struct xdp_md *ctx) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return;
+  s->anchored = 0;
   struct fwl_l7_pkt p = {};
   if (!fwl_l7_l4(fwl_l7_parse(ctx, &p))) {
     s->ev.wire.family = 0;
@@ -1299,7 +1353,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return FWL_L7_GO;
   }
   if (v->l7_state == FWL_L7_NONE) {
-    if (fwl_l7_orphaned(v)) {
+    if (fwl_l7_orphaned(v, &p)) {
       // Refused from now on: the segments after this one count more
       // packets, and would read as a flow from before the park.
       v->l7_rule = FWL_L7_RULE_NONE;
@@ -1806,6 +1860,14 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
 
 # An endpoints zone whose sources are not checked records no link: f-l7
 # sends its flows' packets by the raw socket, through the output path.
+# No XDP NAT runs before a tc park: nothing tells it of an anchor.
+_TC_ANCHOR_SAID = """\
+static __always_inline int fwl_l7_anchor_said(const struct fwl_l7_pkt *p) {
+  (void)p;
+  return 0;
+}
+"""
+
 _TC_WANT_HOP = """\
 static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
                                             const struct fwl_l7_pkt *p) {
@@ -1931,6 +1993,8 @@ _TC_SWAP = {
   # Defined beside the tc park's own `fwl_l7_ct_new` (`_TC_CT_NEW`).
   "fwl_l7_udp_base": None,
   "fwl_l7_park_udp": _TC_PARK_UDP,
+  "fwl_l7_anchored": None,
+  "fwl_l7_anchor_said": _TC_ANCHOR_SAID,
 }
 
 # One top-level function of HELPERS, with the comment above it.

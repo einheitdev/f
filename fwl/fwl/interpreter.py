@@ -632,6 +632,11 @@ class ConntrackTable:
     # since: their one packet is the one being evaluated
     # (`l7park.fwl_l7_orphaned` reads that off the entry's count).
     self._fresh: set[tuple] = set()
+    # What the XDP NAT told the park of the anchor of the packet being
+    # evaluated (`l7park.fwl_l7_anchored`): its key where it is an
+    # orphan's, the anchor made by this segment without SYN or found as
+    # one other such segment left it; None otherwise.
+    self.anchored: tuple | None = None
 
   def l7_value(self, key: tuple) -> "l7_abi.CtValue | None":
     """The entry `key` as the park reads it, or None when absent. Its
@@ -754,7 +759,8 @@ class ConntrackTable:
     self._fwd[key] = CT_TRACKED
 
   def anchor(self, packet: dict[str, Any], v6: bool = False,
-             segment: bool = True, reopen: bool = False) -> None:
+             segment: bool = True, reopen: bool = False,
+             tells: bool = False) -> None:
     """Track a flow the XDP NAT translated (`fwl_snat_egress`,
     `fwl_dnat_ingress`), or a masquerade at an endpoints zone's tc hook
     (`fwl_masq_snat`, and `fwl_masq6_snat` with `v6`): `packet` is the
@@ -768,12 +774,15 @@ class ConntrackTable:
     carries no TCP header and so leaves no mark. `reopen` (the
     masquerade's `fwl_masq_seen`, the XDP NAT's `fwl_ct_anchor_seen`):
     a SYN without ACK on an entry that reads closed starts it again,
-    `opening`, as a new connection on the tuple.
+    `opening`, as a new connection on the tuple. `tells` (the XDP NAT):
+    what it found of the anchor is told to a park after it
+    (`anchored`).
     """
     key = _ct_key(packet, v6)
     if key is None:
       return
     tcp = key[0] == "tcp"
+    lone = tcp and segment and not packet.get("syn", False)
     if key not in self._fwd:
       self._fwd[key] = CT_TRACKED
       if tcp and segment and packet.get("syn", False):
@@ -781,7 +790,10 @@ class ConntrackTable:
       elif tcp:
         self._fresh.add(key)
     else:
+      lone = lone and key in self._fresh
       self._fresh.discard(key)
+    if tells:
+      self.anchored = key if lone else None
     if not tcp or not segment:
       return
     state = self._fwd[key]
@@ -1623,6 +1635,9 @@ def _evaluate_policy(
   if replied:
     return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
+  # Nothing the XDP NAT told the park of an earlier packet stands for
+  # this one (`fwl_l7_wire`).
+  ct.anchored = None
   counters: dict[str, int] = {}
   log_events: list[LogEvent] = []
   # A Tier 2 rate_limit() can sit anywhere inside a nested condition,
@@ -3207,8 +3222,11 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   # (`_l7_term_wire`); what reaches the park is parked.
   term = (park.prewrite is None
           and _l7_terminates(program, view, ctx))
+  said = ctx.ct.anchored == key
+  ctx.ct.anchored = None
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
                            env.heartbeat(), _l7_fail(program),
+                           anchored=said,
                            tc=program.hook.is_tc,
                            local=_l7_to_box(key, env), term=term,
                            out=program.hook.kind == ast.HOOK_TC_EGRESS,
@@ -3751,7 +3769,7 @@ def _track_source_nat(action: ast.Action, ctx: "_Ctx",
   # such case (SNAT to self, DNAT of a frame with no L4 ports).
   if (ctx.work.get("src_ip"), ctx.work.get("dst_ip")) == before_src:
     return
-  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags}, reopen=True)
+  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags}, reopen=True, tells=True)
 
 
 def _new_syn(ctx: "_Ctx") -> bool:
