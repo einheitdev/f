@@ -594,6 +594,25 @@ class L7Bench:
       err = self.put_new(src, dst, sport, dport, value)
     return err
 
+  def relabel(self, src: str, dst: str, sport: int, dport: int, rule: int,
+              tag: int, to_rule: int = 0, to_tag: int = 0,
+              deny: bool = False) -> int:
+    """f-l7's relabel of a decided flow's entry after a reload, as
+    `FdCtMap::Relabel` asks it (src/l7_abi.cc): the relabel program
+    (`l7_relabel.py`, loaded onto these maps the first time) run on the
+    request. Its answer, `l7_relabel.WRITTEN`, `CHANGED`, `GONE` or
+    `BAD`."""
+    from fwl import emitter  # pylint: disable=import-outside-toplevel
+    from fwl import l7_relabel  # pylint: disable=import-outside-toplevel
+    family = ipaddress.ip_address(src).version
+    if not hasattr(self, "_relabel"):
+      text = emitter.emit_l7_relabel(pinned=False)
+      self._relabel = {f: self.load_onto(text, l7_relabel.PROGRAMS[f])
+                       for f in ("4", "6")}
+    _, key = ct_key(src, dst, sport, dport)
+    req = l7_relabel.request(key, rule, tag, to_rule, to_tag, deny)
+    return _test_run_xdp(self._relabel[str(family)], req)[0]
+
   def hop(self, src: str, dst: str, sport: int,
           dport: int) -> l7_abi.Hop | None:
     """The link the flow's segments last left by (`fwl_l7_hop`), or

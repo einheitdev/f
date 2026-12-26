@@ -205,9 +205,18 @@ class Service {
     next->handoff = std::move(handoff);
     const auto& h = next->handoff;
     next->ct4 = std::make_unique<f::l7::FdCtMap>(h.Fd(f::l7::kFdConntrack));
+    // What relabels a decided flow's entry in place after a reload
+    // (`SweepDecided`); an fwd that hands none leaves -1.
+    next->ct4->SetRelabel(h.Fd(f::l7::kFdRelabel4));
+    if (h.Fd(f::l7::kFdRelabel4) < 0) {
+      spdlog::warn("handoff: no relabel program; after a reload a decided "
+                   "flow's entry is written whole, and a new connection's "
+                   "SYN in that moment is written over");
+    }
     if (h.Fd(f::l7::kFdConntrack6) >= 0) {
       next->ct6 =
           std::make_unique<f::l7::FdCtMap>(h.Fd(f::l7::kFdConntrack6));
+      next->ct6->SetRelabel(h.Fd(f::l7::kFdRelabel6));
     }
     // The link-layer send wants both the socket and the map.
     int link = -1;

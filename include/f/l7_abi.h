@@ -50,6 +50,14 @@ enum class State : uint8_t {
 /// allowed uninspected.
 inline constexpr uint8_t kRuleNone = 0xFF;
 inline constexpr uint8_t kRuleBypass = 0xFE;
+/// The relabel program's request (fwl/fwl/l7_relabel.py): its size and
+/// the room it has for a key, and its answers (an XDP action each).
+inline constexpr size_t kRelabelRequestSize = 48;
+inline constexpr size_t kRelabelKeyMax = 40;
+inline constexpr uint32_t kRelabelBad = 0;
+inline constexpr uint32_t kRelabelChanged = 1;
+inline constexpr uint32_t kRelabelWritten = 2;
+inline constexpr uint32_t kRelabelGone = 3;
 
 /// Why a segment was copied: the flow is pending, or the segment
 /// reaches into an allowed flow's guarded range.
@@ -439,6 +447,35 @@ auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue;
 /// entry that is not allowed, or from before the tags.
 auto TagOf(const ConnValue& v) -> uint16_t;
 
+/// A relabel of an allowed entry (fwl/fwl/l7_relabel.py, `request`):
+/// the label f-l7 read (`rule`, `tag`: `l7_rule`, `l7_released`) and
+/// the one to write (`to_rule`, `to_tag`), or `deny`: failed closed
+/// (DENY, the guard and the tag 0, the rule kept). The key is the map's
+/// (a `ConnKey` or a `ConnKey6`), zero filled. This is the bytes the
+/// relabel program reads as its packet.
+struct RelabelRequest {
+  std::array<uint8_t, kRelabelKeyMax> key{};
+  uint8_t rule = 0;
+  uint8_t to_rule = 0;
+  uint16_t tag = 0;
+  uint16_t to_tag = 0;
+  uint8_t deny = 0;
+  uint8_t pad = 0;
+};
+static_assert(sizeof(RelabelRequest) == kRelabelRequestSize,
+              "fwl/fwl/l7_relabel.py REQUEST_FORMAT");
+
+/// What the relabel program answers (its return value), and the
+/// outcomes f-l7 adds: no program to ask, or it could not be run.
+enum class RelabelResult {
+  kWritten,
+  /// The entry is no longer allowed by that label: left as it is.
+  kChanged,
+  kGone,
+  kFailed,
+  kUnsupported,
+};
+
 /// One conntrack map (`conntrack` or `conntrack6`), by its key bytes.
 /// An interface so the verdict write is testable without a kernel.
 class CtMap {
@@ -474,6 +511,15 @@ class CtMap {
     (void)key;
     (void)next;
     return false;
+  }
+  /// Changes an allowed entry's label in place, as `r` asks, by the
+  /// relabel program fwd loaded (fwl/fwl/l7_relabel.py): a
+  /// compare-and-swap of the 64 bits from `state` on, made only while
+  /// they say ALLOW by the label `r` read. Nothing is taken out of the
+  /// map. kUnsupported for a map without the program.
+  virtual auto Relabel(const RelabelRequest& r) -> RelabelResult {
+    (void)r;
+    return RelabelResult::kUnsupported;
   }
 };
 
@@ -588,6 +634,9 @@ class FdCtMap : public CtMap {
  public:
   explicit FdCtMap(int fd) : fd_(fd) {}
 
+  /// The relabel program for this map, which fwd handed (-1: none).
+  void SetRelabel(int prog_fd) { relabel_fd_ = prog_fd; }
+
   auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool override;
   auto UpdateExisting(std::span<const uint8_t> key, const ConnValue& value)
       -> int override;
@@ -596,9 +645,14 @@ class FdCtMap : public CtMap {
       -> int override;
   auto NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
       -> bool override;
+  /// BPF_PROG_TEST_RUN of the relabel program on `r`. A run the kernel
+  /// refuses leaves the map without the program from then on
+  /// (kUnsupported), so the walk writes as it did before it.
+  auto Relabel(const RelabelRequest& r) -> RelabelResult override;
 
  private:
   int fd_;
+  int relabel_fd_ = -1;
 };
 
 class FdCfgMap : public CfgMap {

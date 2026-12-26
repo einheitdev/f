@@ -54,6 +54,10 @@ inline constexpr std::string_view kHandoffSocket = "/run/f/l7.sock";
 /// The names of the descriptors a handoff carries.
 inline constexpr std::string_view kFdConntrack = "conntrack";
 inline constexpr std::string_view kFdConntrack6 = "conntrack6";
+/// The relabel program of each conntrack map (fwl/fwl/l7_relabel.py),
+/// which f-l7 runs to relabel a decided flow's entry in place.
+inline constexpr std::string_view kFdRelabel4 = "relabel4";
+inline constexpr std::string_view kFdRelabel6 = "relabel6";
 inline constexpr std::string_view kFdCfg = "cfg";
 inline constexpr std::string_view kFdStats = "stats";
 inline constexpr std::string_view kFdRaw4 = "raw4";

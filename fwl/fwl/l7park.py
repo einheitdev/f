@@ -52,6 +52,7 @@ import re
 from fwl import l7_abi
 from fwl import l7_companion
 from fwl import l7_guard
+from fwl import l7_relabel
 from fwl import log_abi
 
 # What `fwl_l7_parse` found.
@@ -2834,6 +2835,10 @@ def manifest(program) -> dict | None:
              "program": l7_companion.PROGRAM}
       for zone in sorted(companions)
     },
+    # What f-l7 relabels a decided flow's entry by, in place, after a
+    # reload (l7_relabel.py), a program for each conntrack map; fwd
+    # hands f-l7 the programs, and without them f-l7 writes the entry.
+    "relabel": l7_relabel.manifest(),
     # `proxy to`: the ports each zone terminates (None for a port table)
     # and the sk_lookup program fwd attaches; absent where nothing
     # terminates.

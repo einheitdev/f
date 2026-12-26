@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -248,9 +249,42 @@ class WalkCt : public CtMap {
     if (it == entries.end()) {
       return ENOENT;
     }
+    if (before_write) {
+      before_write(it->second);
+    }
     it->second = value;
     ++writes;
     return 0;
+  }
+  /// As the relabel program does it (fwl/fwl/l7_relabel.py), where
+  /// `relabels`: in place, only while the entry is allowed by the label
+  /// asked.
+  auto Relabel(const RelabelRequest& r) -> RelabelResult override {
+    if (!relabels) {
+      return RelabelResult::kUnsupported;
+    }
+    auto it = entries.find(Bytes(r.key.begin(), r.key.begin() + kKey));
+    if (it == entries.end()) {
+      return RelabelResult::kGone;
+    }
+    if (before_write) {
+      before_write(it->second);
+    }
+    auto& v = it->second;
+    if (v.l7_state != static_cast<uint8_t>(State::kAllow) ||
+        v.l7_rule != r.rule || v.l7_released != r.tag) {
+      return RelabelResult::kChanged;
+    }
+    if (r.deny != 0) {
+      v.l7_state = static_cast<uint8_t>(State::kDeny);
+      v.l7_guard = 0;
+      v.l7_released = 0;
+    } else {
+      v.l7_rule = r.to_rule;
+      v.l7_released = r.to_tag;
+    }
+    ++relabelled;
+    return RelabelResult::kWritten;
   }
   auto NextKey(std::span<const uint8_t> key, std::span<uint8_t> next)
       -> bool override {
@@ -262,10 +296,15 @@ class WalkCt : public CtMap {
     std::memcpy(next.data(), it->first.data(), next.size());
     return true;
   }
+  static constexpr size_t kKey = sizeof(ConnKey);
   std::map<Bytes, ConnValue> entries;
   std::function<void(std::map<Bytes, ConnValue>&)> on_second_lookup;
+  /// The datapath, the moment before a write or a relabel lands.
+  std::function<void(ConnValue&)> before_write;
+  bool relabels = false;
   int lookups = 0;
   int writes = 0;
+  int relabelled = 0;
 };
 
 constexpr size_t kKeySize = sizeof(ConnKey);
@@ -378,6 +417,107 @@ TEST_F(SweepTest, AnEntryChangedUnderTheWalkIsLeft) {
   EXPECT_EQ(ct.writes, 0);
   EXPECT_EQ(ct.entries[Key(1)].l7_state,
             static_cast<uint8_t>(State::kPending));
+}
+
+// A new connection's SYN on the tuple, as the park writes it: PENDING
+// from its own base, the rule none, the tag 0.
+void NewConnection(ConnValue& v) {
+  v.l7_state = static_cast<uint8_t>(State::kPending);
+  v.l7_base = 70000;
+  v.l7_rule = kRuleNone;
+  v.l7_released = 0;
+  v.l7_guard = 0;
+}
+
+TEST_F(SweepTest, WrittenWholeASynJustBeforeTheWriteIsWrittenOver) {
+  // A map without the relabel program: the second read finds the entry
+  // as it was, and a SYN lands before the write, which puts the old
+  // connection's ALLOW back over the new one's PENDING.
+  ct.entries[Key(1)] = Allowed(1, kTb);
+  ct.before_write = NewConnection;
+  auto n = Sweep();
+  EXPECT_EQ(n.moved, 1U);
+  EXPECT_EQ(ct.entries[Key(1)].l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(ct.entries[Key(1)].l7_base, 1000U);
+}
+
+TEST_F(SweepTest, RelabelledInPlaceWhereTheMapHasTheProgram) {
+  ct.relabels = true;
+  now = Of({Gone()});
+  ct.entries[Key(1)] = Allowed(1, kTb);
+  ct.entries[Key(2)] = Allowed(2, kTc);
+  ct.entries[Key(3)] = Allowed(1, 0x7777);
+  ct.entries[Key(1)].l7_guard = 300;
+  auto n = Sweep();
+  EXPECT_EQ(n.moved, 1U);
+  EXPECT_EQ(n.gone, 1U);
+  EXPECT_EQ(n.unknown, 1U);
+  EXPECT_EQ(ct.relabelled, 3);
+  // Nothing written whole, and nothing read a second time.
+  EXPECT_EQ(ct.writes, 0);
+  EXPECT_EQ(ct.lookups, 3);
+  EXPECT_EQ(ct.entries[Key(1)].l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(ct.entries[Key(1)].l7_guard, 0);
+  EXPECT_EQ(ct.entries[Key(1)].l7_rule, 1);
+  EXPECT_EQ(ct.entries[Key(2)].l7_rule, 1);
+  EXPECT_EQ(ct.entries[Key(2)].l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(ct.entries[Key(3)].l7_state, static_cast<uint8_t>(State::kDeny));
+}
+
+TEST_F(SweepTest, RelabelledInPlaceASynBeforeTheRelabelIsLeftPending) {
+  ct.relabels = true;
+  ct.entries[Key(1)] = Allowed(1, kTb);
+  ct.entries[Key(2)] = Allowed(2, kTc);
+  ct.before_write = NewConnection;
+  auto n = Sweep();
+  EXPECT_EQ(n.skipped, 2U);
+  EXPECT_EQ(n.moved, 0U);
+  EXPECT_EQ(ct.writes, 0);
+  for (uint8_t k : {1, 2}) {
+    EXPECT_EQ(ct.entries[Key(k)].l7_state,
+              static_cast<uint8_t>(State::kPending));
+    EXPECT_EQ(ct.entries[Key(k)].l7_base, 70000U);
+  }
+}
+
+TEST_F(SweepTest, AnEntryGoneBeforeItsRelabelIsLeft) {
+  ct.relabels = true;
+  ct.entries[Key(1)] = Allowed(1, kTb);
+  class Gone : public WalkCt {
+   public:
+    auto Relabel(const RelabelRequest& r) -> RelabelResult override {
+      entries.erase(Bytes(r.key.begin(), r.key.begin() + kKey));
+      return WalkCt::Relabel(r);
+    }
+  } gone;
+  gone.relabels = true;
+  gone.entries = ct.entries;
+  std::array<const Ruleset*, 1> older{&old};
+  Remap r(now, older, {});
+  auto n = SweepDecided(gone, kKeySize, r);
+  EXPECT_EQ(n.skipped, 1U);
+  EXPECT_TRUE(gone.entries.empty());
+}
+
+TEST(FdCtMapTest, NoRelabelProgramIsUnsupported) {
+  FdCtMap map(-1);
+  EXPECT_EQ(map.Relabel(RelabelRequest{}), RelabelResult::kUnsupported);
+  // A descriptor that is no program: the run fails, and the map goes
+  // without the program from then on.
+  map.SetRelabel(0x7FFFFFFF);
+  EXPECT_EQ(map.Relabel(RelabelRequest{}), RelabelResult::kUnsupported);
+  EXPECT_EQ(map.Relabel(RelabelRequest{}), RelabelResult::kUnsupported);
+}
+
+TEST(RelabelRequestTest, ItIsTheProgramsPacket) {
+  // fwl/fwl/l7_relabel.py REQUEST_FORMAT "<40sBBHHBx".
+  EXPECT_EQ(sizeof(RelabelRequest), 48U);
+  EXPECT_EQ(offsetof(RelabelRequest, rule), 40U);
+  EXPECT_EQ(offsetof(RelabelRequest, to_rule), 41U);
+  EXPECT_EQ(offsetof(RelabelRequest, tag), 42U);
+  EXPECT_EQ(offsetof(RelabelRequest, to_tag), 44U);
+  EXPECT_EQ(offsetof(RelabelRequest, deny), 46U);
+  EXPECT_GE(kRelabelKeyMax, sizeof(ConnKey6));
 }
 
 TEST_F(SweepTest, AtMostSoManyKeysAreRead) {

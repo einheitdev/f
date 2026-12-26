@@ -3,6 +3,7 @@
 
 #include "f/l7/decided.h"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -28,6 +29,17 @@ constexpr uint8_t kRst = 0x04;
 
 auto Closed(uint8_t state) -> bool {
   return (state & kBothFins) == kBothFins || (state & kRst) != 0;
+}
+
+/// One entry written by the walk, counted by what was written.
+void Count(Remap::Outcome outcome, SweepCounts* n) {
+  if (outcome == Remap::Outcome::kMove) {
+    ++n->moved;
+  } else if (outcome == Remap::Outcome::kGone) {
+    ++n->gone;
+  } else {
+    ++n->unknown;
+  }
 }
 
 }  // namespace
@@ -211,7 +223,34 @@ auto SweepDecided(CtMap& map, size_t key_size, const Remap& remap,
     if (outcome == Remap::Outcome::kKeep) {
       continue;
     }
-    // Read again: what f-l7 or the datapath wrote since is not undone.
+    // In place, by the relabel program, where fwd handed one: only the
+    // label (or, failed closed, the state, the guard and the tag)
+    // changes, and only while the entry is allowed by the label read
+    // here. A new connection's SYN on the tuple since then made it
+    // PENDING, and it is left so.
+    RelabelRequest req;
+    std::copy(key.begin(), key.end(), req.key.begin());
+    req.rule = v.l7_rule;
+    req.tag = v.l7_released;
+    if (outcome == Remap::Outcome::kMove) {
+      req.to_rule = to.rule;
+      req.to_tag = to.tag;
+    } else {
+      req.deny = 1;
+    }
+    auto relabelled = map.Relabel(req);
+    if (relabelled != RelabelResult::kUnsupported) {
+      if (relabelled != RelabelResult::kWritten) {
+        ++n.skipped;
+        continue;
+      }
+      Count(outcome, &n);
+      continue;
+    }
+    // Without the program: read again, and written whole. What f-l7 or
+    // the datapath wrote since the first read is not undone, but a SYN
+    // between this read and the write is (FWL_V04_SPEC.md, "A decided
+    // flow across a reload").
     ConnValue now{};
     if (!map.Lookup(key, &now) || now.l7_state != v.l7_state ||
         now.l7_rule != v.l7_rule || now.l7_released != v.l7_released ||
@@ -232,13 +271,7 @@ auto SweepDecided(CtMap& map, size_t key_size, const Remap& remap,
       ++n.skipped;
       continue;
     }
-    if (outcome == Remap::Outcome::kMove) {
-      ++n.moved;
-    } else if (outcome == Remap::Outcome::kGone) {
-      ++n.gone;
-    } else {
-      ++n.unknown;
-    }
+    Count(outcome, &n);
   }
   return n;
 }

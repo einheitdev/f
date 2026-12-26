@@ -28,6 +28,7 @@ from . import l7_abi
 from . import l7park
 from . import l7_companion
 from . import l7_guard
+from . import l7_relabel
 from . import l7_lookup
 from . import l7_rules
 from . import l7ruleset
@@ -14896,6 +14897,10 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   # terminated flow's SYN to f-l7's listener (l7_lookup.py).
   if terminating:
     files[l7_lookup.SOURCE] = emit_l7_lookup()
+  # What f-l7 relabels a decided flow's entry by, in place, after a
+  # reload (l7_relabel.py): wherever some zone holds flows.
+  if l7park.manifest(program) is not None:
+    files[l7_relabel.SOURCE] = emit_l7_relabel()
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
@@ -15312,6 +15317,24 @@ def emit_l7_guard(pinned: bool = True, endpoints: bool = False) -> str:
     f'char _license[] SEC("license") = "GPL";\n'
   )
   _check_map_scopes(src, MapNames(zone="fwl_l7_guard" if pinned else None))
+  return src
+
+
+def emit_l7_relabel(pinned: bool = True) -> str:
+  """The relabel (`l7_relabel.py`): the conntrack maps, each the zone
+  objects' own declaration, pinned (but where `pinned` is False, for the
+  tests), and a program for each."""
+  pin = functools.partial(_maybe_pin, pinned=pinned)
+  src = (
+    f"{_HEADER}\n"
+    f"{l7_abi.c_defines()}\n"
+    f"{pin(_CONNTRACK_DECL)}\n"
+    f"{pin(_CONNTRACK6_DECL)}\n"
+    f"{l7_relabel.PROGRAM_C}\n"
+    f'char _license[] SEC("license") = "GPL";\n'
+  )
+  _check_map_scopes(src, MapNames(
+    zone="fwl_l7_relabel" if pinned else None))
   return src
 
 

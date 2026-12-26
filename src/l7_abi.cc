@@ -326,6 +326,28 @@ auto FdCtMap::PutNew(std::span<const uint8_t> key, const ConnValue& value)
   return errno;
 }
 
+auto FdCtMap::Relabel(const RelabelRequest& r) -> RelabelResult {
+  if (relabel_fd_ < 0) {
+    return RelabelResult::kUnsupported;
+  }
+  LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = &r,
+              .data_size_in = sizeof(r), .repeat = 1);
+  if (bpf_prog_test_run_opts(relabel_fd_, &opts) != 0) {
+    relabel_fd_ = -1;
+    return RelabelResult::kUnsupported;
+  }
+  switch (opts.retval) {
+    case kRelabelWritten:
+      return RelabelResult::kWritten;
+    case kRelabelChanged:
+      return RelabelResult::kChanged;
+    case kRelabelGone:
+      return RelabelResult::kGone;
+    default:
+      return RelabelResult::kFailed;
+  }
+}
+
 auto FdCfgMap::Update(uint32_t slot, uint64_t value) -> int {
   if (bpf_map_update_elem(fd_, &slot, &value, BPF_ANY) == 0) {
     return 0;
