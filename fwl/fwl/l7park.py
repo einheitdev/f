@@ -431,11 +431,19 @@ static __always_inline int fwl_l7_closed(__u8 state) {
 // its own, whatever the entry's close marks say (a mark lost, or reset
 // by a NAT anchor on the same key, `fwl_ct_anchor_seen`), and is held
 // and read as any new connection: a verdict by name is one
-// connection's, never the next one's on the tuple.
+// connection's, never the next one's on the tuple. Nor is a SYN on an
+// entry that reads `opening` (0x80): the allowed connection's client
+// sent its hello, a segment without SYN, which ended it, and only a
+// SYN's new entry or a reset of the marks (`v->state = 0x81`) sets it
+// again. Such a reset, written late through a pointer to an element
+// the map had meanwhile given to another connection's entry (a hash
+// map hands an element it took out to the next update that needs one),
+// would otherwise clear a closed allowed connection's close marks, and
+// its client's next SYN with the same ISN would pass as this one.
 static __always_inline int fwl_l7_syn_again(const struct fwl_conn_value *v,
                                             const struct fwl_l7_pkt *p) {
   return v->l7_state == FWL_L7_ALLOW && v->l7_base == p->seq + 1 &&
-         !(v->state & 0x34);
+         !(v->state & 0xB4);
 }
 
 // An entry without an L7 state that the segment the park holds made
@@ -459,12 +467,11 @@ static __always_inline __u32 fwl_l7_udp_base(__u64 now) {
   return (__u32)(now >> 10) | 1;
 }
 
-// Writes the client's entry `v`: made new (`flags` BPF_NOEXIST), or put
-// whole in place of the one there (BPF_EXIST). The map's own update,
-// so under the lock of the key's bucket, which f-l7 takes to write a
-// verdict too (`WriteVerdict`, src/l7_abi.cc). The update's result: 0,
-// or -EEXIST (made new: there is one), -ENOENT (in place: there is
-// none), or another error.
+// Makes the client's entry `v` (`flags` BPF_NOEXIST): the map's own
+// update, so under the lock of the key's bucket, which f-l7 takes to
+// write a verdict too (`WriteVerdict`, src/l7_abi.cc). The update's
+// result: 0, -EEXIST where there is an entry, or another error. Never a
+// replace (`fwl_l7_ct_claim`).
 static __always_inline long fwl_l7_ct_put(const struct fwl_l7_pkt *p,
                                           const struct fwl_conn_value *v,
                                           __u64 flags) {
@@ -505,6 +512,31 @@ static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
     const struct fwl_l7_pkt *p, __u64 now) {
   fwl_l7_ct_make(p, now);
   return fwl_l7_ct(p, 0);
+}
+
+// Whether the client's entry is, under the lock of its bucket, the new
+// connection a SYN made it from `p->seq + 1`: PENDING from that base.
+// f-l7 writes a verdict by taking the entry out of the map, deciding on
+// what it took, and putting an entry back only where there is none
+// (`WriteVerdict`, src/l7_abi.cc). First a new entry for the SYN,
+// BPF_NOEXIST (`fwl_l7_ct_make`): where f-l7 has the entry out, that
+// makes the new connection's, which f-l7 then does not put over; where
+// there is an entry, it changes nothing. Then that entry is read: the
+// SYN's own stores, made before the update took the lock, are there
+// unless f-l7 took the entry first and put its own back, an older
+// connection's decided state; that is not PENDING from this base, and
+// the SYN is refused. The entry is never replaced: a replace hands the
+// element it took out to the next update on this CPU, for any key, and
+// another CPU's stores through a pointer to it, a moment late, would
+// land in that key's entry (FWL_V04_SPEC.md, "Conntrack entries are
+// changed in place").
+static __always_inline int fwl_l7_ct_claim(const struct fwl_l7_pkt *p,
+                                           __u64 now) {
+  long made = fwl_l7_ct_make(p, now);
+  if (made == 0) return 1;
+  if (made != -FWL_L7_EEXIST) return 0;
+  struct fwl_conn_value *v = fwl_l7_ct(p, 0);
+  return v && v->l7_state == FWL_L7_PENDING && v->l7_base == p->seq + 1;
 }
 
 // The segment is to one of the box's own addresses, as fwd lists them:
@@ -1243,20 +1275,14 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     v->l7_copies = 0;
     v->l7_rule = FWL_L7_RULE_NONE;
     v->l7_state = FWL_L7_PENDING;
-    // The new connection's state is written whole once more, under the
-    // bucket's lock, before its SYN goes on (`fwl_l7_ct_put`). f-l7
-    // writes a verdict by taking the entry out of the map, deciding on
-    // what it took, and putting an entry back only where there is none
-    // (`WriteVerdict`, src/l7_abi.cc). Put here before f-l7 took the
-    // entry, this state is what f-l7 reads, and it puts this back as it
-    // was; put after f-l7 put its entry back, it is written over that.
-    // In between the map has no entry, and the stores above, through a
-    // pointer looked up before f-l7 took the entry, went into one no
-    // longer in the map: the SYN is dropped, and the client sends it
-    // again (`syn_raced`). Through 0.18.2 an older connection's
-    // verdict, read before this SYN and written after it, became the
-    // new connection's, and its bytes went on unread.
-    if (fwl_l7_ct_put(&p, v, BPF_EXIST)) {
+    // Before the SYN goes on, the entry is asked under the bucket's
+    // lock whether it is the new connection's (`fwl_l7_ct_claim`):
+    // f-l7 may have had it out of the map, to write an older
+    // connection's verdict, while these stores went in. Otherwise the
+    // client sends the SYN again (`syn_raced`). Through 0.18.2 an older
+    // connection's verdict, read before this SYN and written after it,
+    // became the new connection's, and its bytes went on unread.
+    if (!fwl_l7_ct_claim(&p, now)) {
       fwl_l7_bump(FWL_L7_ST_SYN_RACED);
       return XDP_DROP;
     }
@@ -2021,8 +2047,8 @@ static __always_inline __u32 fwl_l7_udp_base(__u64 now) {
   return (__u32)(now >> 10) | 1;
 }
 
-// Writes the client's entry `v`, made new or in place (the XDP park's
-// `fwl_l7_ct_put`), keyed in the scratch.
+// Makes the client's entry `v` (the XDP park's `fwl_l7_ct_put`), keyed
+// in the scratch.
 static __always_inline long fwl_l7_ct_put(const struct fwl_l7_pkt *p,
                                           const struct fwl_conn_value *v,
                                           __u64 flags) {

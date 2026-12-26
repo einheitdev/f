@@ -130,10 +130,12 @@ def syn_again(entry: CtValue, seg: Segment) -> bool:
   retransmitted, its sequence number the one the entry was held from
   and neither end's FIN nor a RST marked. Any other SYN on an allowed
   entry starts a connection of its own, whatever the close marks say,
-  and is held as any: a verdict is one connection's."""
+  and is held as any: a verdict is one connection's. Nor on an entry
+  that reads `opening`: the allowed connection's hello ended that, and
+  only a reset of the marks sets it again."""
   return (entry.l7_state == l7_abi.L7_ALLOW
           and entry.l7_base == (seg.seq + 1) & 0xFFFFFFFF
-          and not entry.state & 0x34)
+          and not entry.state & 0xB4)
 
 
 def quic_guarded(payload: bytes) -> bool:

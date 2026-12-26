@@ -515,9 +515,39 @@ class TestSynOnAnEntry:
     f = Flow(routed, C4, S4, 40010, 443)
     f.beat()
     f.send("S", seq=1)
+    f.send("PA", seq=2, payload=HELLO, stat="copy")
     f.verdict(l7_abi.L7_ALLOW)
     f.send("S", seq=1, stat="syn_live", action=XdpAction.PASS)
     assert routed.ct(*f.key).l7_state == l7_abi.L7_ALLOW
+
+  def test_its_isn_on_an_entry_that_reads_opening_is_held(self, routed):
+    """`opening` on an allowed entry is a reset of its marks
+    (`v->state = 0x81`), never the allowed connection: its hello ended
+    it. A SYN with the allowed connection's ISN there is a new
+    connection, held. Written late through a recycled element, that
+    reset would otherwise clear a closed connection's close marks."""
+    f = Flow(routed, C4, S4, 40019, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.send("PA", seq=2, payload=HELLO, stat="copy")
+    f.verdict(l7_abi.L7_ALLOW)
+    f.send("FA", seq=2 + len(HELLO))
+    e = routed.ct(*f.key)
+    routed.ct_put(*f.key, dataclasses.replace(e, state=0x81))
+    _, _, _, e = f.send("S", seq=1, stat="syn_reheld",
+                        action=XdpAction.PASS)
+    assert e.l7_state == l7_abi.L7_PENDING
+
+  def test_the_park_never_replaces_or_deletes_an_entry(self):
+    """The park writes entries in place and makes new ones; it never
+    puts one whole over another (BPF_EXIST) nor deletes one: either
+    hands the element it took out to the next update that needs one,
+    for any key, and another CPU's stores through a pointer to it would
+    land in that key's entry (`fwl_l7_ct_claim`)."""
+    for text in (l7park.HELPERS, l7park.TC_HELPERS):
+      for map_name in ("conntrack", "conntrack6"):
+        assert f"bpf_map_delete_elem(&{map_name}" not in text
+      assert "BPF_EXIST)" not in text
 
   def test_another_isn_on_a_live_allowed_flow_is_held(self, routed):
     """A SYN with a new ISN on an allowed entry no FIN closed (a close
