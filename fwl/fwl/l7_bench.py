@@ -589,7 +589,7 @@ class L7Bench:
       if there is None:
         break
       if not gap_orphan(there):
-        self.put_new(src, dst, sport, dport, there)
+        self.put_new(src, dst, sport, dport, put_back(there))
         break
       err = self.put_new(src, dst, sport, dport, value)
     return err
