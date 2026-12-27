@@ -1707,15 +1707,87 @@ class Health:
     except Exception as exc:  # noqa: BLE001 - an Event never fails a pass
       LOG.warning("firewall: cannot post the %s Event: %s", reason, exc)
 
-def facts(resolution, skipped=None, partial=None):
+# What the node's policy says of a FirewallPolicy while the bundle that
+# carries its version is compiled and loaded (`facts`, "pending").
+COMPILING = ("the node's policy with this version is being compiled and "
+             "loaded")
+# ... and while the tables of the running bundle are written with it
+# (a version that changes no text).
+WRITING = "the node's tables with this version are being written"
+TAKING_OUT = "in force until the node's policy without it is loaded"
+REMOVING = "deleted; " + TAKING_OUT
+# Its in-force words then.
+WAS_DELETED = "the deleted version"
+
+def _not_loaded(failure):
+  """Why a version the node's policy should carry is not in force,
+  after a pass whose compile or load failed (reconcile.Reconciler's
+  `failure`)."""
+  why, detail = failure or ("", "")
+  said = {"compile_failed": "fwl refused the node's policy with it",
+          "load_failed": "fd refused to load the node's policy with it"}
+  head = said.get(why, "the node's policy with it is not loaded")
+  return head + (f" ({detail.splitlines()[-1][:200]})"
+                 if detail and detail.strip() else "")
+
+def facts(resolution, skipped=None, partial=None, carried=None,
+          loading=False, failure=None, bundle=None):
   """The `firewall` fact of /status. A policy whose rules by name are
   not in force on the node (`partial`) is not in force as written, and
-  is listed with the refused, with what of it is."""
+  is listed with the refused, with what of it is.
+
+  `carried`: {name: digest} of the policies the datapath fd runs
+  carries (reconcile.Reconciler.carried), the bundle `bundle`; a
+  policy is `enforced` only when it carries the version the agent
+  wants in force (the current one, or the one that last passed its
+  check), so never before fd has loaded the bundle with it. Until then
+  it is `pending` while that bundle is compiled and loaded (`loading`:
+  True, or the reason to give, WRITING), else refused, saying why
+  (`failure`, the compile or load that failed) and what of it is in
+  force. A policy deleted is pending (then refused) while the running
+  bundle still carries it. `carried` None: what the bundle carries is
+  not known, and the resolution alone is said.
+  """
   skipped = skipped or {}
   partial = partial or {}
   out = {"policies": len(resolution.status), "enforced": [],
-         "refused": []}
+         "refused": [], "pending": []}
+  if bundle is not None:
+    out["bundle"] = bundle
+  if carried is not None and loading:
+    out["loading"] = True
+  pending = loading if isinstance(loading, str) else COMPILING
+
+  def behind(name, words):
+    # The version wanted is not the one the running bundle carries.
+    if loading:
+      out["pending"].append({"name": name, "reason": pending,
+                             "in_force": words})
+    else:
+      out["refused"].append({"name": name, "reason": _not_loaded(failure),
+                             "in_force": words})
+
   for name, st in sorted(resolution.status.items()):
+    want = (None if name in skipped
+            else st.digest if st.state == "enforced"
+            else st.in_force if st.state == "previous" else None)
+    have = (carried or {}).get(name)
+    if carried is not None and want is not None and have != want:
+      behind(name, "the previous version" if have else "none")
+      continue
+    if carried is not None and want is None and have is not None:
+      # Refused or left out now, and still in the running bundle.
+      why = skipped.get(name) or st.reason
+      if loading:
+        out["pending"].append({"name": name, "in_force":
+                               "the previous version",
+                               "reason": f"{why}; {TAKING_OUT}"})
+      else:
+        out["refused"].append({"name": name, "in_force":
+                               "the previous version", "reason":
+                               f"{why}; " + _not_loaded(failure).replace(
+                                 " with it", " without it")})
+      continue
     if name in skipped:
       out["refused"].append({"name": name, "reason": skipped[name],
                              "in_force": "none on this node"})
@@ -1729,6 +1801,15 @@ def facts(resolution, skipped=None, partial=None):
         "name": name, "reason": st.reason,
         "in_force": ("the previous version" if st.state == "previous"
                      else "none")})
+  for name in sorted(set(carried or ()) - set(resolution.status)):
+    if loading:
+      out["pending"].append({"name": name, "reason": REMOVING,
+                             "in_force": WAS_DELETED})
+    else:
+      out["refused"].append({
+        "name": name, "in_force": WAS_DELETED,
+        "reason": "deleted; " + _not_loaded(failure).replace(
+          " with it", " without it")})
   return out
 
 # ---------------------------------------------------------------------------

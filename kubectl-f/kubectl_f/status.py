@@ -281,9 +281,14 @@ def _firewall(doc):
   # written, and not refused either.
   partial = sum(1 for r in rows if r.get("in_force") == PARTIAL)
   refused = len(rows) - partial
-  if not enforced and not rows:
+  # Agents since 0.19: a version the node's policy is being compiled
+  # and loaded with, not yet in the datapath (or a deleted one still
+  # in it).
+  pending = len(fw.get("pending") or ())
+  if not enforced and not rows and not pending:
     return "-"
   return (f"{enforced} in force"
+          + (f", {pending} pending" if pending else "")
           + (f", {partial} PARTIAL" if partial else "")
           + (f", {refused} REFUSED" if refused else ""))
 

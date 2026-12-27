@@ -134,6 +134,31 @@ def fd_facts(fd, timeout=3.0):
   accel = (st.get("endpoints") or {}).get("accelerate")
   if accel:
     out["accelerate"] = accel
+  # The bundle in the packet path (fd's bundle guard), which the
+  # FirewallPolicies said in force must be carried by.
+  running = (st.get("bundle") or {}).get("running")
+  if running:
+    out["bundle"] = running
+  return out
+
+def firewall_against_fd(fact, running):
+  """The `firewall` fact (f_agent.firewall.facts) as the bundle fd
+  says runs (`running`, fd's `bundle.running`) makes it: when that is
+  not the bundle the agent's fact is about (fd started again on its
+  last-known-good), nothing listed enforced is known to be in force,
+  and each is refused, saying so. Unchanged while the agent is loading
+  a bundle (fd may already run it), or when either side does not
+  say."""
+  mine = (fact or {}).get("bundle")
+  if not fact or not mine or not running or running == mine or (
+      fact.get("loading")):
+    return fact
+  out = dict(fact)
+  out["refused"] = list(fact.get("refused") or ()) + [
+    {"name": n, "in_force": "unknown",
+     "reason": f"fd runs the bundle {running}, not {mine}, which the "
+     f"agent loaded with it"} for n in fact.get("enforced") or ()]
+  out["enforced"] = []
   return out
 
 def acceleration(asked, fd):
@@ -262,6 +287,9 @@ def document(state, stats, fd):
   doc = {"schema": SCHEMA}
   doc.update(state.facts())
   doc["fd"] = fd_facts(fd)
+  if "firewall" in doc:
+    doc["firewall"] = firewall_against_fd(doc["firewall"],
+                                          doc["fd"].get("bundle"))
   asked = (doc.get("nodeport_acceleration") or {}).get("asked", "off")
   doc["nodeport_acceleration"] = acceleration(asked, doc["fd"])
   age = stats.last_sync_age() if stats is not None else None
@@ -300,8 +328,8 @@ def _count(n, one, many):
   return f"{n} {one if n == 1 else many}"
 
 def policy_counts(doc):
-  """`3 NetworkPolicies, 1 FirewallPolicy in force and 1 refused, 1
-  FQDNPolicy`: what the node's policy holds."""
+  """`3 NetworkPolicies, 1 FirewallPolicy in force, 1 pending and 1
+  refused, 1 FQDNPolicy`: what the node's policy holds."""
   policy = doc.get("policy") or {}
   fw = doc.get("firewall") or {}
   rows = fw.get("refused") or ()
@@ -309,6 +337,7 @@ def policy_counts(doc):
   partial = sum(1 for r in rows
                 if r.get("in_force") == "all of it but its rules by name")
   refused = len(rows) - partial
+  pending = len(fw.get("pending") or ())
   fq = (doc.get("fqdn") or {}).get("policies", 0)
   return (_count(policy.get("network_policies", 0), "NetworkPolicy",
                  "NetworkPolicies")
@@ -316,6 +345,9 @@ def policy_counts(doc):
                           "FirewallPolicies") + " in force"
           + (f", {partial} in force but for their rules by name"
              if partial else "")
+          + (f", {pending} pending (the node's policy with "
+             + ("it" if pending == 1 else "them")
+             + " is being loaded)" if pending else "")
           + (f" and {refused} refused" if refused else "")
           + ", " + _count(fq, "FQDNPolicy", "FQDNPolicies"))
 

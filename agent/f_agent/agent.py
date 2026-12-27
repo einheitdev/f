@@ -618,8 +618,11 @@ class Agent:
       n: getattr(p, "uid", "") for n, p in
       (getattr(cluster, "firewall_policies", None) or {}).items()},
       partial=partial)
-    self.state.set("firewall", firewall.facts(fw, skipped, partial))
-    self.state.set("fqdn", fqdn.facts(cluster, plan))
+    # In force once fd runs the bundle that carries each version: while
+    # this pass compiles and loads one, the versions it brings are
+    # pending, and the running bundle's stay as they are.
+    self.note_firewall(fw, skipped, partial,
+                       loading=self._will_load(plan))
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
     config = self.rec.config
@@ -651,6 +654,12 @@ class Agent:
                                             "tables_refused", str(exc))
       self.note_policy(cluster, False, "tables_refused", affected)
       raise
+    finally:
+      # What fd runs now, whatever became of the pass.
+      self.note_firewall(fw, skipped, partial)
+    # The FQDNPolicies are in force with the pass's tables (and its
+    # text, when they change it): said once fd holds them.
+    self.state.set("fqdn", fqdn.facts(cluster, plan))
     if self.cgroup_feed is not None:
       # What this pass wrote of the hostNetwork pods' cgroups, and which
       # it wants still: the watch writes those as they appear.
@@ -911,6 +920,29 @@ class Agent:
       # The node's network is f's from here: pods may come.
       if self.taints is not None:
         self.taints.update(me.taints)
+
+  def _will_load(self, plan):
+    """What this pass's sync is about to do for the FirewallPolicies
+    (firewall.facts' `loading`): compile a text and have fd load it
+    (True), write the running text's tables (WRITING), or neither (a
+    text already refused: False)."""
+    will = getattr(self.rec, "will_load", None)
+    if will is None:
+      return False
+    if will(plan):
+      return True
+    loaded = getattr(self.rec, "loaded", None) or {}
+    return (firewall.WRITING
+            if loaded.get("text_hash") == plan.text_hash else False)
+
+  def note_firewall(self, fw, skipped, partial, loading=False):
+    """The `firewall` fact of /status: the pass's FirewallPolicies
+    against what the bundle fd runs carries (firewall.facts)."""
+    carried = getattr(self.rec, "carried", None)
+    version, have = carried() if carried is not None else (None, None)
+    self.state.set("firewall", firewall.facts(
+      fw, skipped, partial, carried=have, loading=loading,
+      failure=getattr(self.rec, "failure", None), bundle=version))
 
   def note_policy(self, cluster, in_force, reason, affected):
     """The pass's NetworkPolicy outcome, for /status."""

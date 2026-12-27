@@ -440,7 +440,12 @@ class Reconciler:
                    "tables": set(self.have),
                    "sizes": dict(mine.get("sizes") or {}),
                    "staged": mine.get("staged"),
-                   "fwl_version": str(doc.get("fwl_version") or "")}
+                   "fwl_version": str(doc.get("fwl_version") or ""),
+                   # None from an agent before the record had it: not
+                   # known until a pass writes the bundle's tables.
+                   "firewall": (dict(mine["firewall"])
+                                if isinstance(mine.get("firewall"), dict)
+                                else None)}
     LOG.info("adopted bundle %s: %d tables, compiled by fwl %s", version,
              len(self.have), self.loaded["fwl_version"] or "before 0.18.2")
 
@@ -575,7 +580,8 @@ class Reconciler:
     self.loaded = {"version": version, "text_hash": plan.text_hash,
                    "tables": set(plan.tables), "sizes": dict(plan.sizes),
                    "staged": staged,
-                   "fwl_version": self._compiled_by(bundle)}
+                   "fwl_version": self._compiled_by(bundle),
+                   "firewall": dict(getattr(plan, "firewall", None) or {})}
     self.roles = dict(plan.roles)
     self._record(plan)
     LOG.info("bootstrap: staged %s (%s) as current", version,
@@ -905,7 +911,8 @@ class Reconciler:
     self.stats.set("last_compile_seconds", time.monotonic() - t0)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
                    "tables": new, "sizes": dict(plan.sizes),
-                   "fwl_version": self._compiled_by(bundle)}
+                   "fwl_version": self._compiled_by(bundle),
+                   "firewall": dict(getattr(plan, "firewall", None) or {})}
     for n in old - new:
       self.have.pop(n, None)
     for n in resized:
@@ -914,6 +921,36 @@ class Reconciler:
     LOG.info("policy: loaded %s (compile #%d of this agent)", version,
              self.compiles)
     return True
+
+  def will_load(self, plan):
+    """Whether `sync(plan)` compiles a text and has fd load it: the
+    text changed and was not refused already, or the running one is
+    compiled again for this agent's fwl."""
+    if self.loaded is None or plan.text_hash != self.loaded["text_hash"]:
+      return plan.text_hash not in self.failed
+    return self.recompile_due() is not None
+
+  def carried(self):
+    """(the running bundle's version, {name: digest} of the
+    FirewallPolicies its datapath carries): those in its text, at the
+    version whose tables the reconciler last wrote. (None, None) before
+    a bundle; the dict None when not known (a bundle adopted from an
+    agent that did not record it, until a pass writes its tables)."""
+    if not self.loaded:
+      return None, None
+    fw = self.loaded.get("firewall")
+    return self.loaded["version"], (dict(fw) if fw is not None else None)
+
+  def _carry(self, plan):
+    """The running text is `plan`'s and its tables are written: the
+    FirewallPolicies in it are in force at the versions `plan` has.
+    A policy whose tables alone changed (its text did not) is in force
+    from here, as fd writes a table batch into the maps the running
+    programs read before it answers."""
+    fw = dict(getattr(plan, "firewall", None) or {})
+    if self.loaded.get("firewall") != fw:
+      self.loaded["firewall"] = fw
+      self._record(plan)
 
   def _refused(self, plan):
     self.failed = (self.failed + [plan.text_hash])[-4:]
@@ -926,6 +963,8 @@ class Reconciler:
            "text_hash": plan.text_hash, "roles": plan.roles,
            "selectors": plan.selectors,
            "sizes": self.loaded.get("sizes") or {}}
+    if self.loaded.get("firewall") is not None:
+      doc["firewall"] = self.loaded["firewall"]
     # What a bootstrap staged ("empty" or "cluster"); the agent's own
     # loads say nothing.
     if self.loaded.get("staged"):
@@ -1053,6 +1092,8 @@ class Reconciler:
     stats["entries"] = self.write_tables(plan, between=relabel,
                                          grow_isolation=current,
                                          deltas_ok=not changed)
+    if plan.text_hash == self.loaded["text_hash"]:
+      self._carry(plan)
     for host in stale:
       try:
         os.unlink(os.path.join(self.paths.record_dir, f"{host}.json"))

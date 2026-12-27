@@ -224,6 +224,20 @@ def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
   # The agent's words (f_agent.firewall.facts, test_firewall_l7.py).
   assert status.PARTIAL == "all of it but its rules by name"
 
+def test_a_policy_whose_bundle_is_still_loading_is_pending():
+  # Agents since 0.19 say a version in force only once fd runs the
+  # bundle with it (f_agent.firewall.facts, test_firewall_inforce.py).
+  doc = agent_doc("a", firewall={"policies": 2, "enforced": ["x"],
+                                 "refused": [], "pending": [
+    {"name": "y", "in_force": "none",
+     "reason": "the node's policy with this version is being compiled "
+     "and loaded"}]})
+  assert status._firewall(doc) == "1 in force, 1 pending"
+  doc = agent_doc("a", firewall={"policies": 0, "enforced": [],
+                                 "refused": [], "pending": [
+    {"name": "gone", "in_force": "the deleted version"}]})
+  assert status._firewall(doc) == "0 in force, 1 pending"
+
 def test_an_agent_of_another_release_is_noted():
   docs = {"f-a": agent_doc("a"), "f-b": agent_doc("b")}
   k = cluster(docs, pods=[f_pod("a", image_tag="0.11.0"),

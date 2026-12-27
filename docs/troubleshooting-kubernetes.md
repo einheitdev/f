@@ -85,6 +85,8 @@ $ kubectl f policy test my-policy.yaml
 
 `kubectl f policy test` runs the same checks as the agents, offline, so a refused policy can be fixed before it is applied again ([kubernetes.md § When a FirewallPolicy is refused](kubernetes.md#when-a-firewallpolicy-is-refused)).
 
+`1 pending` in the FIREWALL column (*since 0.19*) is a policy the node is compiling and loading its policy with: it is in force once `fd` has loaded it, a second or a few later, and the column then counts it `in force`. One that stays pending longer than a pass or two is a node whose agent is stuck in the compile or the load; its log says which (`policy: compiling ...`, `policy: loaded ...`). A refusal of the node's policy with it (`fwl refused the node's policy with it`, `fd refused to load the node's policy with it`) is a text the policy's own check passed and the compiler or the kernel did not: [kubernetes.md § When a policy cannot be enforced](kubernetes.md#when-a-policy-cannot-be-enforced).
+
 ## A Service does not answer on one node
 
 The SERVICES column counts the Services each node holds; `N NOT` means the node's Service tables are full and those Services do not work there (raise `services-max`). On the node, `kubectl -n kube-system exec <f pod> -c fd -- einheit-f show endpoints` lists the pods' interfaces and `einheit-f show tables` the tables and how full they are.
