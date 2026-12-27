@@ -922,7 +922,8 @@ class Explainer:
       block, packet, conntrack=st.ct, nat=st.nat,
       table_data=st.view.tables, endpoint_ident=ident,
       endpoint_addrs=addrs, services=st.svc, endpoints=st.endpoints,
-      carried_ident=carried, tunnel_key=tunnel_key, trace=trace)
+      carried_ident=carried, tunnel_key=tunnel_key, trace=trace,
+      box=self._box(node))
     verdict = {"XDP_PASS": "allow", "XDP_DROP": "drop",
                "XDP_REDIRECT": "redirect"}[res.action.value]
     out = dict(packet)
@@ -1039,8 +1040,18 @@ class Explainer:
       nat=copy.deepcopy(before[1]), table_data=tables,
       endpoint_ident=ident, endpoint_addrs=addrs,
       services=copy.deepcopy(before[2]),
-      endpoints=st.endpoints, carried_ident=carried, tunnel_key=tunnel_key)
+      endpoints=st.endpoints, carried_ident=carried, tunnel_key=tunnel_key,
+      box=self._box(st.view.name))
     return res.action.value == "XDP_DROP"
+
+  def _box(self, node):
+    """The node's own addresses, as fd writes them for `pkt.to_box`:
+    its InternalIPs (the model's; the kernel may list more)."""
+    n = self.cluster.nodes.get(node)
+    if n is None:
+      return frozenset()
+    return frozenset(ipaddress.ip_address(a) for a in
+                     tuple(n.internal_ips) + tuple(n.internal_ips6))
 
   def _reasons(self, st, metas, trace):
     """(checks, why) from a hook's trace: each rule evaluated, and in
@@ -1073,10 +1084,18 @@ class Explainer:
 
   # -- routes ------------------------------------------------------------
 
-  def _cross(self, a, b, packet, hops):
+  def _cross(self, a, b, packet, hops, to_pod=False):
     """From node `a` to node `b`: the tunnel's hooks, or the uplinks'.
     The packet as `b` receives it, its carried identity, and the drop
-    when one hook dropped it."""
+    when one hook dropped it. `to_pod`: to a pod of `b`'s, which with
+    WireGuard goes through the nodes' WireGuard devices: the uplinks
+    carry it only encrypted, inside the node's own UDP, which no rule
+    of theirs reads as the packet (its envelope is the node's, and a
+    hostNetwork pod's rules there leave it alone:
+    `translate.hostnet_unless`), and nothing at the devices decides a
+    pod's packet."""
+    if self.config.wireguard and to_pod:
+      return packet, None, None
     if self.config.tunnel:
       h = self._hop(a, translate.TUNNEL_ZONE, "tc_egress", packet)
       if h is not None:
@@ -1137,7 +1156,8 @@ class Explainer:
     if node != at:
       if depth:
         return ("leaves", f"sent on to node {node} (not followed)", packet)
-      packet, carried, dropped = self._cross(at, node, packet, hops)
+      packet, carried, dropped = self._cross(at, node, packet, hops,
+                                             to_pod=kind == "pod")
       if dropped is not None:
         return "dropped", _where(dropped), packet
       if self._place(_dst(packet))[0:2] != (kind, name):
@@ -1220,7 +1240,7 @@ class Explainer:
     legs = [self._leg("forward", src, first, arrival)]
     fwd = legs[0]
     if reply and fwd.delivered and fwd.final is not None:
-      legs.append(self._reply(src, fwd))
+      legs.append(self._reply(src, fwd, dst))
     verdict = ("allowed" if all(g.delivered for g in legs) else
                "dropped" if not fwd.delivered else "reply dropped")
     if len(legs) > 1 and legs[1].delivered:
@@ -1429,8 +1449,12 @@ class Explainer:
         out.append(rule)
     return out
 
-  def _reply(self, src, fwd):
-    """The answer to the forward leg's packet, back to `src`."""
+  def _reply(self, src, fwd, dst=None):
+    """The answer to the forward leg's packet, back to `src`. From a
+    hostNetwork pod (`dst` is one): its answer carries the cgroup its
+    socket is in, as its own packets do (the accepted socket is made in
+    the listener's cgroup), so the rules that select it decide the
+    answer at the uplink as the pod's veth would."""
     got = fwd.final
     back = _packet(self.fwl, got["proto"], _dst(got), _src(got),
                    got["dst_port"], got["src_port"], syn=True, ack=True)
@@ -1439,7 +1463,11 @@ class Explainer:
       who = End("pod", name, _dst(got), node)
       return self._leg("reply", who, back)
     if kind == "node":
-      return self._leg("reply", End("node", name, _dst(got), node), back)
+      who = End("node", name, _dst(got), node)
+      if dst is not None and dst.host_pod and dst.node == name:
+        who = dataclasses.replace(who, host_pod=dst.host_pod)
+        self._host_pod(who, back)
+      return self._leg("reply", who, back)
     # The far end is outside: the reply arrives where the forward left.
     left = fwd.hops[-1].node if fwd.hops else src.node
     return self._leg("reply", End("ip", _dst(got), _dst(got)), back,
@@ -1936,6 +1964,9 @@ def config_from_args(args):
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),
     routing=args.routing, sockets=args.socket_lb, ipv6=args.ipv6,
+    encryption=getattr(args, "encryption", "none"),
+    wireguard_port=getattr(args, "wireguard_port",
+                           translate.Config.wireguard_port),
     drop_events=args.drop_events, services_max=args.services_max,
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")

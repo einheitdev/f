@@ -2070,6 +2070,7 @@ def node_config(args, environ=None):
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),
     routing=args.routing, encryption=args.encryption,
+    wireguard_port=args.wireguard_port,
     sockets=args.socket_lb, ipv6=args.ipv6,
     drop_events=args.drop_events,
     flow_records=args.flow_records,

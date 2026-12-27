@@ -94,7 +94,8 @@ def test_the_widest_shapes_are_the_ones_measured():
   assert len(names) == len(set(names))
   for base, _ in tsb.widest():
     for v in ("", "-l7", "-fwl7", "-node", "-fwl7-node", "-proxy",
-              "-fwl7-node-hostnet", f"-node-hostnet{tsb.HOSTNET}"):
+              "-fwl7-node-hostnet", f"-node-hostnet{tsb.HOSTNET}",
+              "-fwl7-node-hostnetpkt", f"-node-hostnetpkt{tsb.HOSTNET}"):
       assert base + v in names
   assert "native-none-fqdn-sni-fwl7-node" in names
   # The covering set is the stack test's alone.
@@ -116,7 +117,8 @@ def test_the_hostnet_uplink_egress_is_measured(loaded):
   # The uplink's @tc_egress that walks the sockets' cgroups, beside the
   # node's own rules by name.
   for base, _ in tsb.widest():
-    for v in ("-fwl7-node-hostnet", f"-node-hostnet{tsb.HOSTNET}"):
+    for v in ("-fwl7-node-hostnet", f"-node-hostnet{tsb.HOSTNET}",
+              "-fwl7-node-hostnetpkt", f"-node-hostnetpkt{tsb.HOSTNET}"):
       progs = loaded[base + v]["uplink.tc_egress"]
       assert progs["fwl_tc_egress"].insns > 10_000, base + v
 

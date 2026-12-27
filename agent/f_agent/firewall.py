@@ -87,8 +87,14 @@ veth, and its sockets are the node's, so its drops by name go at the
 end of the uplink's @tc_egress as well, selecting the pod by the cgroup
 kubelet made for it (fwl's `pkt.cgroup in`, a table of the pod's cgroup
 ids, `<prefix>_cg`, which the agent finds under the node's root cgroup:
-cgroups.py). Where the node cannot (cgroup v1, the pod's cgroup not
-there yet, no uplink) it says so, `PARTIAL`
+cgroups.py). Its rules above the first rule by name, and its `default
+drop`, decide the pod's packets there too
+(`Embedded.hostnet_packet_lines`): each as the veth reads it, the
+cgroup table where the veth reads the selector. Where the node cannot
+(cgroup v1, the pod's cgroup not there yet, no uplink), or a rule
+cannot mean for the pod what it means at a veth (it reads the sender's
+address, the node's for such a pod: `Embedded.hostnet_unreadable`; a
+@tc_egress(pods) block, what is delivered), it says so, `PARTIAL`
 (`translate._hostnet`).
 
 **Handing connections to a proxy** (docs/kubernetes.md, "Handing
@@ -301,6 +307,10 @@ class Rule:
   Layer 7), read per packet at the top of the hook. `named`: a `proxy
   to` that reads a name, whose connections it does not hand over are
   connected onward from the node (`Embedded.l7_lines`' `onward`).
+  `reads_source`: it reads the sender's address (`pkt.src_ip`,
+  `pkt.src_ip6`, a rate limit `per=src_ip`), which for a hostNetwork
+  pod is the node's (`Embedded.hostnet_unreadable`). `carried`: an
+  allow above the rules by name that they carry as `not (A)`.
   """
   index: int
   line: int
@@ -310,6 +320,13 @@ class Rule:
   proxy: str = ""
   head: str | None = None
   named: bool = False
+  reads_source: bool = False
+  carried: bool = False
+
+# A condition true of every frame that names an IPv6 field: a block
+# with it parses IPv6, and tracks IPv6 flows where it reads conntrack
+# (`Embedded.hostnet_packet_lines`).
+PARSE6 = "pkt.dst_ip6 in [::/0] or not pkt.dst_ip6 in [::/0]"
 
 # Where a rule by name's selector goes, filled in per node (the tables
 # it names depend on the node's families).
@@ -427,6 +444,66 @@ class Embedded:
         continue
       out.append(comment(self.name, r))
       out.append(r.emitted.replace(SRC_GUARD, guard, 1))
+    return out
+
+  def pods_packet_rules(self):
+    """Its rules of @tc_ingress(pods) that decide every packet: those
+    above its first rule by name, and its `default drop`, each a rule
+    of its own in the node's text (an allow is the negated guard of the
+    rules after it, not a rule). Not a `proxy to`'s drop where the node
+    has no Layer 7: that is about handing connections over."""
+    return [r for r in self.rules(*L7_BLOCK)
+            if r.emitted is not None and not r.by_name]
+
+  def delivered_rules(self):
+    """Its rules of @tc_egress(pods), what is delivered to the selected
+    pods, each a rule of its own in the node's text."""
+    return [r for r in self.rules(POD_ZONE, "tc_egress")
+            if r.emitted is not None]
+
+  def hostnet_unreadable(self):
+    """(the rules above its first rule by name, its allows among them,
+    that read the sender's address; its rules by name, and the allows
+    they carry, that do) of @tc_ingress(pods). A hostNetwork pod sends
+    from the node's address, so such a rule cannot be read for it as
+    it is for a pod at its veth (`translate._hostnet`)."""
+    packet, named = [], []
+    for r in self.rules(*L7_BLOCK):
+      if not r.reads_source:
+        continue
+      if r.by_name:
+        named.append(r)
+        continue
+      packet.append(r)
+      if r.carried:
+        named.append(r)
+    return packet, named
+
+  def hostnet_packet_lines(self, unless=(), parse6=False):
+    """Its rules of @tc_ingress(pods) that decide every packet
+    (`pods_packet_rules`), each after its comment, for the uplink's
+    @tc_egress, selecting the hostNetwork pods it selects on the node
+    by their cgroups (`cgroup_table`) where the veth selects pods by
+    identity: each is the rule as the veth reads it, the allows above
+    it carried in alike. `unless`: packets the rules leave alone,
+    written as `not (U)` after the selector (`translate._hostnet`: the
+    pod's packets the node carries to another node's pods, which leave
+    the uplink encapsulated, the pod's socket still theirs). `parse6`:
+    the first rule also names an IPv6 field, in a condition true of
+    every frame, so that the block reads IPv6 as the veth's does: one
+    that names none tracks no IPv6 flow, and its IPv6 answers would
+    read `new` (fwl's `_tracks_v6`)."""
+    guard = f"pkt.cgroup in {self.cgroup_table()}"
+    for u in unless:
+      guard += f" and not ({u})"
+    selector = f"pkt.endpoint in {self.prefix}"
+    out = []
+    for r in self.pods_packet_rules():
+      first = guard
+      if parse6 and not out:
+        first += f" and ({PARSE6})"
+      out.append(comment(self.name, r))
+      out.append(r.emitted.replace(selector, first, 1))
     return out
 
   def named_proxies(self):
@@ -1151,6 +1228,17 @@ def _check_allow(cond, later, learned, where, line):
                       f"{', '.join(clash)}, which a later rule remembers "
                       "into")
 
+# What reads the sender's address: its fields, and a rate limit keyed
+# by it.
+_SOURCE_FIELDS = ("pkt.src_ip", "pkt.src_ip6")
+
+def reads_source(tokens):
+  """Whether a rule's tokens read the sender's address: `pkt.src_ip`,
+  `pkt.src_ip6`, or a rate limit `per=src_ip`."""
+  return any(str(t) in _SOURCE_FIELDS
+             or (t.type == "RL_FIELD" and str(t) == "src_ip")
+             for t in tokens)
+
 def _embed_block(zp, rules, renames, learned, guard_table, where,
                  by_name=None):
   """The block's rules as the node's policy writes them (module
@@ -1193,10 +1281,11 @@ def _embed_block(zp, rules, renames, learned, guard_table, where,
                         + " and ".join(parts), by_name=True,
                         proxy=upstream,
                         head="drop if " + " and ".join(head),
-                        named=any(t.type == "L7_FIELD" for t in cond)))
+                        named=any(t.type == "L7_FIELD" for t in cond),
+                        reads_source=reads_source(cond)))
         continue
       out.append(Rule(index, line, text, "drop if " + " and ".join(parts),
-                      by_name=True))
+                      by_name=True, reads_source=reads_source(cond)))
       continue
     if rt[0].type == "DEFAULT":
       if rt[1].type == "DROP":
@@ -1234,7 +1323,9 @@ def _embed_block(zp, rules, renames, learned, guard_table, where,
       allows.append(_join(cond, renames, held))
       if carry.get(index):
         tail_allows.append(_join(cond, renames))
-      out.append(Rule(index, line, text, None))
+      out.append(Rule(index, line, text, None,
+                      reads_source=reads_source(cond),
+                      carried=bool(carry.get(index))))
       continue
     parts = [guard] + [f"not ({a})" for a in allows]
     if cond:
@@ -1242,7 +1333,8 @@ def _embed_block(zp, rules, renames, learned, guard_table, where,
     emitted = f"{_join(action, renames, held)} if {' and '.join(parts)}"
     if mod:
       emitted += f" {_join(mod, renames, held)}"
-    out.append(Rule(index, line, text, emitted))
+    out.append(Rule(index, line, text, emitted,
+                    reads_source=reads_source(rt)))
   return out
 
 def _test_source(text, fwl):

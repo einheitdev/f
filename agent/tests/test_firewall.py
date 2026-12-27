@@ -1228,8 +1228,14 @@ def test_the_documented_policies_pass_their_own_tests():
               "  pass  the blocklist\n"
               "  @tc_egress(pods): 4 rules in the node's policy") in section
       assert firewall.format_check(c) in section
+    if c.name == "agents-out":
+      # The rule the page says the uplink reads for its hostNetwork
+      # pods is the one the agent writes.
+      said = section.split("On the uplink's `@tc_egress` the agent "
+                           "writes `", 1)[1].split("`", 1)[0]
+      assert said in c.embedded.hostnet_packet_lines()
   assert names == ["ssh-guard", "node-ssh", "no-tiktok", "nodes-no-tiktok",
-                   "agents-no-tiktok", "shop-egress"]
+                   "agents-no-tiktok", "agents-out", "shop-egress"]
 
 def test_the_documented_ban_is_one_budget_for_the_node():
   """The page's ssh-guard counts the four SYNs on four CPUs as one

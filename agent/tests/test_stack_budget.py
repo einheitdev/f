@@ -54,6 +54,15 @@ box's own sockets) measured on 2026-12-16: the uplink's @tc_egress and
 @tc_ingress (its server-facing check) fit, beside every other policy
 by name, and the pods' hooks cost what they did without it (`-node`).
 
+A pods block's per-packet rules for the hostNetwork pods it selects
+(`FW_PKT`, `FW_PKT_DEFAULT`; the `-hostnetpkt` shapes), at the uplink's
+@tc_egress under the pods' cgroups, measured on 2026-12-27: that
+program uses 50 maps with the pair beside the node's own rules by name
+(46 without), 54 with four of `FW_PKT_DEFAULT`; its @tc_ingress, which
+tracks the node's own connections for them (`pkt.to_box`), keeps its
+48, and its stack goes from 448 / 416 to 480 / 464 (the IPv6
+conntrack probe's keys); the pods' hooks are as they were.
+
 A `proxy to` by name (`FW_PROXY_NAME`) measured on 2026-12-15: with
 its bound on the cluster read from the masquerade's `cluster` and
 `cluster6`, the widest pods' @tc_ingress beside eight FQDNPolicy name
@@ -207,6 +216,61 @@ def fw_l7(name="by-name"):
 # selector and `ours`, and its l7src, f-l7's alone, none).
 HOSTNET = 4
 
+# The widest pods block that decides a hostNetwork pod's packets at the
+# uplink as well as by name (translate._hostnet): per-packet drops of
+# each form (a port list, a destination outside a fed table, a
+# protocol), each reading the established shortcut and the allow above
+# it, then the rules by name with the allow carried in. And one with a
+# `default drop` (no rule by name may follow it). On the uplink each
+# reads the pod's cgroups before anything else. Two maps each in the
+# pods' @tc_ingress, as FW_L7: its selector and `ours`.
+FW_PKT = textwrap.dedent("""\
+  table blocked {
+    kind = fqdn
+    max = 100000
+    source = "/x"
+  }
+  table ours {
+    kind = cidr4
+    max = 1024
+    source = "/y"
+  }
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.proto == tcp and pkt.dst_port in [25, 465, 587]
+  drop if pkt.proto == udp and pkt.dst_port == 53 and not pkt.dst_ip in ours
+  allow if pkt.dst_ip in ours
+  drop if pkt.proto == udp and pkt.dst_port == 443
+  drop if pkt.dst_port in [443, 8443] and tls.sni == "www.tiktok.com"
+  drop if pkt.dst_port in [443, 8443] and tls.sni in blocked
+  drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
+  """)
+
+FW_PKT_DEFAULT = textwrap.dedent("""\
+  table ours {
+    kind = cidr4
+    max = 1024
+    source = "/y"
+  }
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == tcp and pkt.dst_port in [25, 465, 587]
+  allow if pkt.dst_ip in ours
+  allow if pkt.proto == udp and pkt.dst_port == 123
+  default drop
+  """)
+
+def fw_pkt(name="pkt", policy=FW_PKT):
+  """FW_PKT (or `policy`), checked."""
+  c = firewall.check(firewall.FirewallPolicy(name, {
+    "podSelector": {}, "policy": policy,
+    "tables": {"blocked": ["*.tiktok.com"], "ours": ["10.0.0.0/8"]}
+    if policy == FW_PKT else {"ours": ["10.0.0.0/8"]}}))
+  assert c.ok, firewall.format_check(c)
+  return c.embedded
+
 # The widest FirewallPolicy with `proxy to` (firewall.py, "Handing
 # connections to a proxy"): a drop by name and the rest of two ports
 # handed to an upstream, every pod selected. While it hands connections
@@ -244,14 +308,16 @@ def fw_proxy(policy=FW_PROXY):
   assert c.ok, firewall.format_check(c)
   return c.embedded
 
-def render(shape, sni_slots=0, fw=(), proxy=(), hostnet=()):
+def render(shape, sni_slots=0, fw=(), proxy=(), hostnet=(),
+           hostnet_pkt=()):
   """The agent's policy text for one shape ({option: setting}); with
   `sni_slots`, as FQDNPolicies with tls make it (`sni_slots` sets of
   names); with `fw`, the FirewallPolicies (firewall.Embedded) whose
   rules by name the node holds for f-l7; with `proxy`, those of them
   whose `proxy to` hands connections over (the rest reset them); with
   `hostnet`, those of them that decide the hostNetwork pods they select
-  by name at the uplink, by the pods' cgroups."""
+  by name at the uplink, by the pods' cgroups; with `hostnet_pkt`,
+  those whose rules that decide every packet decide those pods' too."""
   cfg = {k: v for k, v in shape.items()
          if k not in _RENDER and k != "flow"}
   cfg["flow_records"], cfg["flow_sample"] = shape["flow"]
@@ -266,7 +332,8 @@ def render(shape, sni_slots=0, fw=(), proxy=(), hostnet=()):
       fw_l7=[e.name for e in fw],
       fw_proxy={e.name: {u.name: u.address for u in e.upstreams}
                 for e in proxy},
-      fw_hostnet=[e.name for e in hostnet])
+      fw_hostnet=[e.name for e in hostnet],
+      fw_hostnet_pkt=[e.name for e in hostnet_pkt])
 
 def widest():
   """(name, shape) of the widest of each routing, encryption and FQDN
@@ -350,6 +417,18 @@ def all_shapes():
     many = [fw_l7(f"by-name-{i}") for i in range(HOSTNET)]
     yield (f"{name}-node-hostnet{HOSTNET}",
            render(shape, fw=many + [fw_node()], hostnet=many))
+    # Their per-packet rules too (FW_PKT, FW_PKT_DEFAULT): every rule a
+    # walk up the socket's cgroups, the uplink's @tc_ingress tracking
+    # the node's own connections for them. And HOSTNET of
+    # FW_PKT_DEFAULT (beside FW_PKT too, whose head reads more, the
+    # pods' @tc_ingress is past its 64 maps, hostNetwork pods or not).
+    k, d = fw_pkt(), fw_pkt("pkt-default", FW_PKT_DEFAULT)
+    yield (f"{name}-fwl7-node-hostnetpkt",
+           render(shape, fw=[k, d, fw_node()], hostnet=[k],
+                  hostnet_pkt=[k, d]))
+    many = [fw_pkt(f"pkt-{i}", FW_PKT_DEFAULT) for i in range(HOSTNET)]
+    yield (f"{name}-node-hostnetpkt{HOSTNET}",
+           render(shape, fw=many + [fw_node()], hostnet_pkt=many))
     if shape["fqdn_on"]:
       yield (f"{name}-sni-fwl7-node",
              render(shape, SNI_SLOTS, fw=[fw_l7(), fw_node()]))
@@ -717,3 +796,22 @@ def test_hostnet_policies_cost_the_uplink_their_maps_alone(measured):
     assert many["uplink.tc_egress"] <= MAPS_MAX, name
     assert many["uplink.tc_egress"] == (
       measured.maps[f"{name}-node"]["uplink.tc_egress"] + 2 * HOSTNET), name
+
+def test_hostnet_packet_rules_fit_the_uplink(measured):
+  # Per-packet rules for the hostNetwork pods a pods block selects: the
+  # tables they read and the cgroup table in the uplink's @tc_egress,
+  # and in its @tc_ingress the node's own addresses (`pkt.to_box`) and
+  # conntrack, tracking the connections the node accepts. Within the
+  # 64; the pods' hooks are as they were.
+  for name, _shape in widest():
+    base = measured.maps[f"{name}-fwl7-node"]
+    for v in ("-fwl7-node-hostnetpkt", f"-node-hostnetpkt{HOSTNET}"):
+      got = measured.maps[name + v]
+      print(f"{name + v:44} uplink.tc_egress {got['uplink.tc_egress']:3} "
+            f"uplink.tc_ingress {got['uplink.tc_ingress']:3} "
+            f"(without: {base['uplink.tc_egress']}, "
+            f"{base['uplink.tc_ingress']})")
+      for obj in ("uplink.tc_egress", "uplink.tc_ingress"):
+        assert got[obj] <= MAPS_MAX, (name + v, obj, got[obj])
+      for obj in ("pods.tc_ingress", "pods.tc_egress"):
+        assert got[obj] <= MAPS_MAX, (name + v, obj)
