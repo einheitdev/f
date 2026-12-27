@@ -993,7 +993,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   they go among the uplink's @tc_egress FirewallPolicy rules, after the
   policy's own of that hook, selecting the pods by the same table
   (`firewall.Embedded.hostnet_packet_lines`), the node's envelopes
-  around the pods' packets left alone (`hostnet_unless`).
+  around the pods' packets left alone (`hostnet_unless`); with a
+  tunnel, at its device's @tc_egress as well, where the pods' packets
+  to other nodes' pods leave before they are encapsulated
+  (`_hostnet_tunnel_lines`).
   """
   sizes = sizes or {}
   sni_slots = sni_slots if fqdn_on else 0
@@ -1235,9 +1238,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       f"redirect to {config.zone}",
       "",
       f"@tc_egress({TUNNEL_ZONE})",
-      "allow",
-      "",
     ]
+    hostnet_tun = _hostnet_tunnel_lines(firewall, fw_hostnet_pkt, dual)
+    out += hostnet_tun if hostnet_tun else ["allow"]
+    out.append("")
   out += [
     "# What a pod sends: its egress policy, then the destination's",
     "# ingress policy, before conntrack admits the flow. Both read the",
@@ -1431,6 +1435,40 @@ def _track_the_nodes_own(config, admits=False, dual=False):
     + ("" if admits else " The rest passes untracked."),
     "allow if " + " and ".join(cond),
   ] + (["allow"] if admits else [])
+
+def _hostnet_tunnel_lines(firewall, hostnet, dual=False):
+  """The tunnel device's @tc_egress for the policies `hostnet` names
+  (`_hostnet`): their rules of the pods' @tc_ingress that decide every
+  packet, as at the uplink, for what the hostNetwork pods they select
+  send to other nodes' pods. The stack routes those packets into the
+  tunnel's device, from the node's address, with the pod's socket, and
+  the device's @tc_egress reads them before they are encapsulated: at
+  the uplink they leave inside the node's VXLAN, which the rules leave
+  alone (`hostnet_unless`). After every policy's rules, an `allow` of
+  the packets of the pods they select, which tracks the flows admitted
+  there as the uplink's `allow` does, so their next packets read
+  `established`; everything else crossing the device (the pods'
+  packets, judged and tracked at their veths; the node's own) falls
+  off the block's end, untracked as before, and is given its key.
+  Empty where none of them is here: the block is `allow`, as
+  before."""
+  out, admit = [], []
+  parse6 = dual
+  for fw in firewall:
+    if fw.name not in hostnet:
+      continue
+    lines = fw.hostnet_packet_lines(parse6=parse6)
+    if not lines:
+      continue
+    parse6 = False
+    out += [f"# FirewallPolicy {fw.name}: what its pods block decides per "
+            "packet, for the hostNetwork pods it selects, by their "
+            "cgroups, to other nodes' pods through the tunnel"] + lines
+    admit.append(f"allow if pkt.cgroup in {fw.cgroup_table()}")
+  if admit:
+    out += ["# Their packets that pass are tracked, as at the uplink; the "
+            "rest is not."] + admit
+  return out
 
 def _firewall_lines(firewall, zone, hook, fw_l7=None, hostnet=(),
                     unless=(), dual=False):
@@ -2101,6 +2139,19 @@ def hook_maps(text, zone, hook):
   src = files.get(f"{zone}.{hook}.bpf.c", "")
   return len(set(_MAP_DECL.findall(src)))
 
+def hostnet_maps(text, tunnel=False):
+  """(the most maps an object of `text` that decides hostNetwork pods'
+  packets declares (`hook_maps`), whose: `uplink` or `tunnel device`):
+  the uplink's @tc_egress, and with `tunnel` the tunnel device's
+  (`_hostnet_tunnel_lines`)."""
+  from fwl import analyzer, emitter, parser  # noqa: PLC0415
+  files = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))
+  hooks = [("uplink", UPLINK_ZONE)]
+  if tunnel:
+    hooks.append(("tunnel device", TUNNEL_ZONE))
+  return max((len(set(_MAP_DECL.findall(
+    files.get(f"{z}.tc_egress.bpf.c", "")))), w) for w, z in hooks)
+
 def _node_firewall(cluster, config, dual, firewall):
   """(policies for this node's text, {name: why} of those left out).
 
@@ -2415,7 +2466,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   hostnet_on = [fw.name for fw in fw_here
                 if fw.name in fw_hostnet or fw.name in fw_hostnet_pkt]
   if hostnet_on:
-    used = hook_maps(text, UPLINK_ZONE, "tc_egress")
+    used, where = hostnet_maps(text, config.tunnel)
     while used > MAPS_MAX and hostnet_on:
       name = hostnet_on.pop()
       for on in (fw_hostnet, fw_hostnet_pkt):
@@ -2426,13 +2477,14 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       roles.pop(fw.cgroup_table(), None)
       over = used
       text = text_of(fw_proxy)
-      used = hook_maps(text, UPLINK_ZONE, "tc_egress")
+      over_at = where
+      used, where = hostnet_maps(text, config.tunnel)
       if not hostnet_uids.get(name):
         # It selects no hostNetwork pod here: nothing to say.
         continue
       why = (f"its rules do not decide the connections of the "
              f"hostNetwork pods it selects on this node: with them the "
-             f"uplink's program would use {over} maps, and the kernel "
+             f"{over_at}'s program would use {over} maps, and the kernel "
              f"allows {MAPS_MAX}")
       hostnet[name] = (f"{hostnet[name]}; and {why}" if name in hostnet
                        else why)

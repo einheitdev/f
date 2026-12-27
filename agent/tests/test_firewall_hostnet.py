@@ -522,6 +522,137 @@ def test_beside_its_rules_by_name_both_decide(tmp_path):
                                 box_addresses=["172.18.0.2"]))
   tl._run(path)
 
+def _tunnel_egress(text):
+  """The rules of the tunnel device's @tc_egress, its header left out."""
+  return tl._block(text, hook="tc_egress", zone="overlay").split("\n", 1)[1]
+
+def _tunnel_case(p, steps, socket_cgroups=()):
+  """A .pkt case of the node's text at the tunnel device's @tc_egress:
+  `steps` as `_steps` gives them, every one at that hook."""
+  words = set(_tunnel_egress(p.text).replace("(", " ").replace(")", " ")
+              .split()) | {"nodes", "nodes6"}
+  tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
+  seq = []
+  for name, builder, action in steps:
+    seq.append("\n".join([f'  - name: "{name}"', f"    builder: {builder}",
+                          f"    expected: {{ bpf_action: {action} }}"]))
+  tdata = "\n".join(f"  {n}: {json.dumps(v)}" for n, v in tables.items())
+  return f"""name: "the node's text at the tunnel's device"
+source_fw: |
+{textwrap.indent(p.text, "  ")}
+hook: tc_egress
+ingress_zone: overlay
+table_data:
+{tdata}
+socket_cgroups: {list(socket_cgroups)}
+sequence:
+{chr(10).join(seq)}
+"""
+
+# The other node's pods `ours` names: the lower half of its range.
+THEIRS = "10.244.2.0/25"
+
+def _tunnel_steps(mine, dual):
+  syn = _syn
+  ack = ('tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=41001, '
+         'dst_port=443, ack=true, seq=1001, ack_seq=7001)')
+  out = [
+    ("the pod's SYN to a pod there on 25", syn("10.244.2.10", 25), "drop"),
+    ("to one it may reach on 443", syn("10.244.2.10", 443, 41001), "allow"),
+    ("its next segment, established", ack, "allow"),
+    ("to a pod it may not reach: the default drops it",
+     syn("10.244.2.200", 443, 41002), "drop"),
+    ("a datagram to it", _udp("10.244.2.200", 53), "drop"),
+  ]
+  if dual:
+    out += [
+      ("over IPv6 on 25", ('tcp6(src_ip="fd00:172:18::2", '
+                           'dst_ip="fd00:10:244:2::a", src_port=41005, '
+                           'dst_port=25, syn=true, seq=1000)'), "drop"),
+      ("over IPv6 on 443, which `ours` (IPv4) does not name: the "
+       "default drops it", (
+         'tcp6(src_ip="fd00:172:18::2", dst_ip="fd00:10:244:2::a", '
+         'src_port=41006, dst_port=443, syn=true, seq=1000)'), "drop"),
+    ]
+  if not mine:
+    out = [(n.replace("the pod's", "another socket's"), b, "allow")
+           for n, b, _a in out]
+  return out
+
+class TestTunnel:
+  """Through the tunnel: its device's @tc_egress decides the selected
+  pods' packets to other nodes' pods before they are encapsulated."""
+
+  def _plan(self, dual=False, **over):
+    over.setdefault("tables", {"ours": ["203.0.113.0/24", THEIRS]})
+    c = _cluster(packets(**over))
+    if dual:
+      c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+      c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+      c.nodes["n1"].internal_ips6 = (NODE6,)
+      c.nodes["n2"].internal_ips6 = ("fd00:172:18::3",)
+    return _plan(c, routing="tunnel", l7=False)
+
+  def test_its_rules_are_at_the_tunnels_device(self):
+    p = self._plan()
+    assert p.firewall_partial == {}
+    e = tf.checked(packets())
+    cg = e.cgroup_table()
+    est = "conntrack(pkt).state in [ established , related ]"
+    tun = [ln for ln in _tunnel_egress(p.text).split("\n")
+           if ln and not ln.startswith("#")]
+    assert tun == [
+      f"drop if pkt.cgroup in {cg} and not ({est}) and "
+      "(pkt.proto == tcp and pkt.dst_port == 25)",
+      f"drop if pkt.cgroup in {cg} and not ({est}) and not "
+      f"(pkt.dst_ip in {e.prefix}_ours)",
+      f"allow if pkt.cgroup in {cg}"]
+    # Each after the comment naming the policy's rule.
+    lines = p.text.split("\n")
+    at = lines.index(tun[1])
+    assert firewall.origin(lines, at + 1) == {
+      "policy": "agents-out", "index": "default", "line": 12,
+      "text": "default drop"}
+    # At the uplink the VXLAN around them is still left alone.
+    assert all("pkt.dst_port == 8472" in ln for ln in _cg_lines(p.text))
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_without_one_here_the_device_allows_as_before(self):
+    c = _cluster(packets())
+    for k in ("shop/agent", "shop/other"):
+      del c.pods[k]
+    p = _plan(c, routing="tunnel", l7=False)
+    assert _tunnel_egress(p.text).strip() == "allow"
+    # Without spec.hostNetwork too.
+    p = _plan(_cluster(_without()), routing="tunnel", l7=False)
+    assert _tunnel_egress(p.text).strip() == "allow"
+
+  def test_each_policy_before_any_admits(self):
+    c = _cluster(packets("a"), packets("b"))
+    p = _plan(c, routing="tunnel", l7=False)
+    tun = [ln for ln in _tunnel_egress(p.text).split("\n")
+           if ln and not ln.startswith("#")]
+    allows = [i for i, ln in enumerate(tun) if ln.startswith("allow")]
+    assert allows == [len(tun) - 2, len(tun) - 1]
+
+  def test_past_the_maps_the_tunnel_device_says_so(self, monkeypatch):
+    monkeypatch.setattr(translate, "MAPS_MAX", 0)
+    c = _cluster(packets())
+    p = _plan(c, routing="tunnel", l7=False)
+    assert "pkt.cgroup" not in p.text
+    assert "program would use" in p.firewall_partial["agents-out"]
+
+  @pytest.mark.parametrize("dual", [False, True])
+  @pytest.mark.parametrize("mine", [True, False], ids=["the-pod", "another"])
+  def test_the_device_decides_the_pods_packets(self, tmp_path, dual, mine):
+    p = self._plan(dual)
+    assert p.firewall_partial == {}
+    chain = (200, AGENT_CG, 300) if mine else (200, 301)
+    path = tmp_path / "tun.pkt"
+    path.write_text(_tunnel_case(p, _tunnel_steps(mine, dual),
+                                 socket_cgroups=chain))
+    tl._run(path)
+
 class TestExplain:
   """f-agent explain from and to a selected hostNetwork pod."""
 
@@ -582,21 +713,31 @@ class TestExplain:
                         "pod shop/other:8080/tcp")
     assert rc == 0, doc["headline"]
 
-  @pytest.mark.parametrize("config", [
-    translate.Config(masquerade=True, routing="tunnel"),
-    translate.Config(masquerade=True, encryption="wireguard"),
-  ], ids=["tunnel", "wireguard"])
-  def test_to_another_nodes_pod_through_the_envelope_is_not_decided(
-      self, config):
-    # Natively routed it leaves the uplink as it is, and is decided;
-    # through the tunnel or WireGuard it leaves inside the node's
-    # envelope, which the rules leave alone.
+  def test_to_another_nodes_pod_through_the_tunnel_is_decided(self):
+    # Natively routed it leaves the uplink as it is; through the tunnel
+    # it is decided at the tunnel's device, before it is encapsulated.
+    c = _cluster(packets())
+    for config in (None, translate.Config(masquerade=True,
+                                          routing="tunnel")):
+      rc, doc = self._ask(c, "pod shop/agent", "pod other/sshd:22/tcp",
+                          config)
+      assert rc == 1 and doc["headline"].startswith(
+        "DROPPED by FirewallPolicy agents-out, its default"), doc["headline"]
+    hop = doc["legs"][0]["hops"][-1]
+    assert (hop["zone"], hop["hook"]) == ("overlay", "tc_egress")
+    # The other hostNetwork pod's, as the node's, is allowed.
+    rc, doc = self._ask(c, "pod shop/other", "pod other/sshd:22/tcp",
+                        translate.Config(masquerade=True, routing="tunnel"))
+    assert rc == 0, doc["headline"]
+
+  def test_to_another_nodes_pod_through_wireguard_is_not_decided(self):
+    # It leaves the uplink inside the node's WireGuard, which the rules
+    # leave alone.
     c = _cluster(packets())
     rc, doc = self._ask(c, "pod shop/agent", "pod other/sshd:22/tcp",
-                        config)
+                        translate.Config(masquerade=True,
+                                         encryption="wireguard"))
     assert rc == 0, doc["headline"]
-    rc, doc = self._ask(c, "pod shop/agent", "pod other/sshd:22/tcp")
-    assert rc == 1 and "FirewallPolicy agents-out" in doc["headline"]
 
 def _without(policy=PACKETS, **over):
   """`packets` without spec.hostNetwork: as every policy before it."""
