@@ -96,7 +96,10 @@ spec:
               kubectl describe firewallpolicy shows the
               FirewallPolicyRefused Event with the reason
               (FirewallPolicyPartlyEnforced for state partial: its
-              drops by name are not enforced on the node).
+              drops by name are not enforced on the node). State
+              pending for this long: the node's agent is stuck loading
+              the version, or f-l7 does not take its rules by name;
+              unknown: fd runs another bundle than the agent loaded.
             runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#ffirewallpolicynotenforced
         - alert: FLoadBalancerPending
           expr: f_agent_lb_services_pending > 0

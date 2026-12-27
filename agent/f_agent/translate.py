@@ -555,6 +555,9 @@ class Plan:
   # Those in its text whose rules by name it leaves out, name -> why
   # (no Layer 7, or an FQDNPolicy's tls holds the pods' connections).
   firewall_partial: dict = dataclasses.field(default_factory=dict)
+  # FQDNPolicies its text and tables hold: `namespace/name` -> the
+  # spec's digest (fqdn.spec_digest).
+  fqdn: dict = dataclasses.field(default_factory=dict)
   # A FirewallPolicy selects a hostNetwork pod on the node whose cgroup
   # kubelet has not made yet (or the agent did not find): the agent
   # translates again soon, so the pod's connections are decided by name
@@ -2447,6 +2450,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
               wanted=dict(planner.wanted),
               firewall={fw.name: fw.digest for fw in fw_here},
               firewall_skipped=fw_skipped, firewall_partial=fw_partial,
+              fqdn={p.key: fqdn.spec_digest(p)
+                    for p in fqdn_policies.values()},
               cgroups_pending=pending,
               cgroup_wants=cgroup_wants(
                 fw_here, set(fw_hostnet) | set(fw_hostnet_pkt),

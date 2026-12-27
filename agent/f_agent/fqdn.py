@@ -68,6 +68,7 @@ import ipaddress
 import json
 import re
 
+from f_agent import firewall as fwpol
 from f_agent import identity as ids
 
 GROUP = "f.einheit.dev"
@@ -502,15 +503,46 @@ def spec_digest(policy):
                                    default=str).encode()).hexdigest()[:16]
 
 
-def facts(cluster, plan):
+def by_name(policy):
+  """Whether f-l7 decides some of an FQDNPolicy's connections by name:
+  its `tls` asks for the SNI to match, or lets it suffice."""
+  require, suffices = tls_of(policy, [])
+  return require or suffices
+
+
+def facts(cluster, plan, carried=None, loading=False, failure=None,
+          bundle=None):
   """The `fqdn` fact of /status: how many FQDNPolicies the node's
-  policy holds, and what the translation said of them (a name that is
-  not one, a port that allows nothing). They are in force when the
-  NetworkPolicies are: one table holds both (the `policy` fact)."""
+  policy holds, what the translation said of them (a name that is not
+  one, a port that allows nothing), and which are in force.
+
+  As a FirewallPolicy's (firewall.facts): `carried`, {namespace/name:
+  digest} of those the bundle fd runs (`bundle`) carries
+  (reconcile.Reconciler.carried("fqdn")); one is `enforced` only once
+  it carries the policy's current version, `pending` while the bundle
+  or the tables with it are compiled, loaded or written (`loading`),
+  else refused, saying why (`failure`) and what of it is in force; a
+  deleted one is pending (then refused) while the running bundle
+  still carries it. `carried` None (not known): each one in the
+  node's policy is said in force, as the NetworkPolicies are (the
+  `policy` fact). `digests`: the version of each one enforced."""
   policies = getattr(cluster, "fqdn_policies", None) or {}
   said = [w for w in getattr(plan, "warnings", None) or ()
           if str(w).startswith("FQDNPolicy ")]
-  return {"policies": len(policies), "warnings": said[:20]}
+  out = {"policies": len(policies), "warnings": said[:20],
+         "enforced": [], "pending": [], "refused": []}
+  if bundle is not None:
+    out["bundle"] = bundle
+  if carried is not None and loading:
+    out["loading"] = True
+  v = fwpol.Versions(out, carried, loading, failure)
+  keys = {p.key: p for p in policies.values()}
+  for key in sorted(keys):
+    digest = spec_digest(keys[key])
+    if v.want(key, digest):
+      v.enforced(key, digest)
+  v.deleted(keys)
+  return out
 
 
 # What a name class looks like, for `explain` and the metrics.

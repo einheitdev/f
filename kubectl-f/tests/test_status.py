@@ -91,6 +91,30 @@ def test_wait_ends_when_every_agent_holds_the_apis_policies():
   assert late == [] and took == 1.0
   assert status.verdict(report) == 0
 
+def test_wait_waits_while_a_node_says_a_policy_pending():
+  # Agents since 0.19: the pass took the API's policies (the digest), and
+  # the bundle, the tables or f-l7's ruleset with one are still loading.
+  pending = [{"name": "demo/f", "reason": "f-l7 is taking the node's "
+              "ruleset and tables with this version"}]
+  docs = {"f-a": agent_doc("a", policy={"in_force": True,
+                                        "digest": "6cbfd4b68da2cb7b"},
+                           fqdn={"policies": 1, "enforced": [],
+                                 "pending": pending, "refused": []}),
+          "f-b": agent_doc("b", policy={"in_force": True,
+                                        "digest": "6cbfd4b68da2cb7b"})}
+  k = cluster(docs)
+  for o in (NETPOL, FQDN, FIREWALL):
+    k.put(o)
+  clock = Clock()
+
+  def later(s):
+    clock.sleep(s)
+    docs["f-a"]["fqdn"] = {"policies": 1, "enforced": ["demo/f"],
+                           "pending": [], "refused": []}
+  _report, late, took = status.wait(k, "kube-system", 30, clock=clock,
+                                    sleep=later)
+  assert late == [] and took == 1.0
+
 def test_wait_gives_up_and_names_the_nodes_behind():
   docs = {"f-a": agent_doc("a", policy={"in_force": True,
                                         "digest": "old"}),
@@ -214,6 +238,19 @@ def test_firewall_and_fqdn_policies_are_counted_per_node():
   # An agent older than the facts: not known, not zero.
   assert status._fqdn(agent_doc("c")) == "?"
   assert status._firewall(agent_doc("c")) == "-"
+
+def test_fqdn_policies_are_counted_by_state_from_agents_since_0_19():
+  doc = agent_doc("a", fqdn={"policies": 3, "enforced": ["d/x"],
+                             "pending": [{"name": "d/y"}],
+                             "refused": [{"name": "d/z"}]})
+  assert status._fqdn(doc) == "1 in force, 1 pending, 1 REFUSED"
+  # In force by version, not by the NetworkPolicies' outcome.
+  doc = agent_doc("a", fqdn={"policies": 1, "enforced": ["d/x"],
+                             "pending": [], "refused": []},
+                  policy={"in_force": False, "not_in_force": ["d/n"]})
+  assert status._fqdn(doc) == "1 in force"
+  assert status._fqdn(agent_doc("a", fqdn={
+    "policies": 0, "enforced": [], "pending": [], "refused": []})) == "-"
 
 def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
   doc = agent_doc("a", firewall={"policies": 3, "enforced": ["x"],

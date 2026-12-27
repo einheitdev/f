@@ -449,7 +449,7 @@ def test_start_metrics_serves_flows():
   made = {}
 
   class Exporter:
-    def __init__(self, fd, stats, extra=None, routes=None):
+    def __init__(self, fd, stats, extra=None, routes=None, derived=None):
       made.update(extra=extra, routes=routes)
 
     def start(self, port, host=None):

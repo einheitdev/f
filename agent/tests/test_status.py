@@ -122,7 +122,7 @@ def test_the_exporter_serves_status_beside_metrics():
   made = {}
 
   class Exporter:
-    def __init__(self, fd, stats, extra=None, routes=None):
+    def __init__(self, fd, stats, extra=None, routes=None, derived=None):
       made["routes"] = routes
 
     def start(self, port, host=None):
@@ -213,7 +213,9 @@ def test_a_pass_records_the_policy_and_services(setup):  # noqa: F811
                              "digest": status.cluster_digest(
                                _cluster(policy=False))}
   assert facts["services"] == {"total": 0, "unprogrammed": []}
-  assert facts["fqdn"] == {"policies": 0, "warnings": []}
+  assert facts["fqdn"] == {"policies": 0, "warnings": [], "enforced": [],
+                           "pending": [], "refused": [], "digests": {},
+                           "bundle": rec.loaded["version"]}
   assert facts["config"] == {"unknown_keys": []}
   # No CNI directory in this harness: said, not hidden.
   assert facts["cni"]["configured"] is False

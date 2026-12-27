@@ -415,6 +415,11 @@ class Agent:
     # The translation's warnings as last said: a NetworkPolicy change
     # compiles nothing, so they are said here, when they change.
     self.warned = ()
+    # {(kind, name): (digest, generation)}: the versions with rules by
+    # name a pass put in force, and the table generation fd sends f-l7
+    # with them, which f-l7 is to hold before /status says them in
+    # force (status.by_name_against_fd).
+    self.l7_waits = {}
     # The node's WireGuard device (wireguard.Device): kept with
     # `encryption: wireguard`, removed once without it when an earlier
     # run left one. And what puts the node's key on its Node object.
@@ -621,8 +626,9 @@ class Agent:
     # In force once fd runs the bundle that carries each version: while
     # this pass compiles and loads one, the versions it brings are
     # pending, and the running bundle's stay as they are.
-    self.note_firewall(fw, skipped, partial,
-                       loading=self._will_load(plan))
+    loading = self._will_load(plan)
+    self.note_firewall(fw, skipped, partial, loading=loading)
+    self.note_fqdn(cluster, plan, loading=loading)
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
     config = self.rec.config
@@ -647,19 +653,24 @@ class Agent:
       self.warned = warnings
       for w in warnings:
         LOG.warning("policy: %s", w)
+    had = self._carried_now()
+    refusal = None
     try:
       stats = self.rec.sync(plan, records, node.link_exists)
     except reconcile.TableWriteError as exc:
+      refusal = ("tables_refused", str(exc))
       affected = self.policy_health.observe(cluster, False,
                                             "tables_refused", str(exc))
       self.note_policy(cluster, False, "tables_refused", affected)
       raise
     finally:
-      # What fd runs now, whatever became of the pass.
-      self.note_firewall(fw, skipped, partial)
-    # The FQDNPolicies are in force with the pass's tables (and its
-    # text, when they change it): said once fd holds them.
-    self.state.set("fqdn", fqdn.facts(cluster, plan))
+      # What fd runs now, whatever became of the pass: the
+      # FirewallPolicies and FQDNPolicies at the versions its bundle
+      # and tables carry, and those with rules by name f-l7 is still
+      # to take.
+      self.note_by_name(fw, cluster, had)
+      self.note_firewall(fw, skipped, partial, refusal=refusal)
+      self.note_fqdn(cluster, plan, refusal=refusal)
     if self.cgroup_feed is not None:
       # What this pass wrote of the hostNetwork pods' cgroups, and which
       # it wants still: the watch writes those as they appear.
@@ -935,14 +946,92 @@ class Agent:
     return (firewall.WRITING
             if loaded.get("text_hash") == plan.text_hash else False)
 
-  def note_firewall(self, fw, skipped, partial, loading=False):
-    """The `firewall` fact of /status: the pass's FirewallPolicies
-    against what the bundle fd runs carries (firewall.facts)."""
+  def _carried(self, kind):
+    """(bundle, {name: digest}) the running bundle carries of `kind`
+    (reconcile.Reconciler.carried), (None, None) when not known."""
     carried = getattr(self.rec, "carried", None)
-    version, have = carried() if carried is not None else (None, None)
-    self.state.set("firewall", firewall.facts(
+    if carried is None:
+      return None, None
+    try:
+      return carried(kind)
+    except TypeError:
+      # A reconciler that knows the FirewallPolicies alone.
+      return carried() if kind == "firewall" else (None, None)
+
+  def _carried_now(self):
+    """{kind: {name: digest}} the running bundle carries now."""
+    return {k: dict(self._carried(k)[1] or {})
+            for k in reconcile.VERSIONED}
+
+  def note_firewall(self, fw, skipped, partial, loading=False,
+                    refusal=None):
+    """The `firewall` fact of /status: the pass's FirewallPolicies
+    against what the bundle fd runs carries (firewall.facts);
+    `refusal`, a table write fd refused."""
+    version, have = self._carried("firewall")
+    fact = firewall.facts(
       fw, skipped, partial, carried=have, loading=loading,
-      failure=getattr(self.rec, "failure", None), bundle=version))
+      failure=refusal or getattr(self.rec, "failure", None),
+      bundle=version)
+    self.state.set("firewall", self._with_waits("firewall", fact))
+
+  def note_fqdn(self, cluster, plan, loading=False, refusal=None):
+    """The `fqdn` fact of /status: the cluster's FQDNPolicies against
+    what the bundle fd runs carries (fqdn.facts)."""
+    version, have = self._carried("fqdn")
+    fact = fqdn.facts(
+      cluster, plan, carried=have, loading=loading,
+      failure=refusal or getattr(self.rec, "failure", None),
+      bundle=version)
+    self.state.set("fqdn", self._with_waits("fqdn", fact))
+
+  def _with_waits(self, kind, fact):
+    """`fact` with `l7_waits`, {name: generation}, of the versions it
+    says enforced that f-l7 is to hold at that table generation first
+    (status.by_name_against_fd)."""
+    digests = fact.get("digests") or {}
+    waits = {name: gen for (k, name), (dg, gen) in self.l7_waits.items()
+             if k == kind and digests.get(name) == dg}
+    if waits:
+      fact["l7_waits"] = waits
+    return fact
+
+  def note_by_name(self, fw, cluster, had):
+    """After a sync: the versions with rules by name it put in force
+    (the running bundle carries them now, and did not before, `had`),
+    each kept in `l7_waits` with the table generation fd sends f-l7
+    with them, asked of fd now. f-l7 decides by the ruleset and the
+    tables fd hands it, a moment after fd answers the load and the
+    table writes; /status says those versions in force once f-l7 says
+    it holds that generation. Not asked when f-l7 is not there to
+    wait for (off, or not connected: the zones' fail mode decides
+    every held connection)."""
+    now = self._carried_now()
+    for key, (dg, _gen) in list(self.l7_waits.items()):
+      if now.get(key[0], {}).get(key[1]) != dg:
+        del self.l7_waits[key]
+    named = set()
+    for p in fw.in_force():
+      if getattr(p, "by_name", list)():
+        named.add(("firewall", p.name))
+    for p in (getattr(cluster, "fqdn_policies", None) or {}).values():
+      if fqdn.by_name(p):
+        named.add(("fqdn", p.key))
+    fresh = {(k, n): now[k][n] for k, n in named
+             if n in now.get(k, {}) and had.get(k, {}).get(n) != now[k][n]}
+    call = getattr(self.fd, "call", None)
+    if not fresh or call is None:
+      return
+    try:
+      gen = node_status.l7_target(call("l7", timeout=3.0))
+    except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
+      LOG.debug("l7: cannot ask fd which table generation f-l7 gets: %s",
+                exc)
+      gen = None
+    if gen is None:
+      return
+    for key, dg in fresh.items():
+      self.l7_waits[key] = (dg, gen)
 
   def note_policy(self, cluster, in_force, reason, affected):
     """The pass's NetworkPolicy outcome, for /status."""
@@ -1926,6 +2015,7 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
   except ValueError as exc:
     LOG.error("metrics: off: %s", exc)
     return None
+  state = state or node_status.NodeState(args.node_name)
   exporter = make(fd, stats,
                   extra=[metrics.process_samples]
                   + ([drops.samples] if drops is not None else [])
@@ -1934,9 +2024,12 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
                           else _drops_off,
                           "/flows": flows.route if flows is not None
                           else flow_records.flows_off,
-                          "/status": node_status.route(
-                            state or node_status.NodeState(args.node_name),
-                            stats, fd)})
+                          "/status": node_status.route(state, stats,
+                                                       fd)},
+                  # The FirewallPolicies and FQDNPolicies by state, as
+                  # /status says them against what fd answers.
+                  derived=[functools.partial(node_status.policy_samples,
+                                             state)])
   try:
     exporter.start(args.metrics_port, host)
   except OSError as exc:

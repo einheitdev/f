@@ -43,7 +43,7 @@ def test_enforced_only_when_the_running_bundle_carries_the_version():
     assert facts["enforced"] == []
     assert facts["pending"] == [{"name": "ssh-guard",
                                  "reason": firewall.COMPILING,
-                                 "in_force": words}]
+                                 "in_force": words, "state": "pending"}]
     assert facts["loading"]
 
 def test_a_version_of_tables_alone_is_pending_while_they_are_written():
@@ -64,7 +64,8 @@ def test_a_compile_or_load_that_failed_is_said_with_what_is_in_force():
                            failure=failure)
     assert facts["enforced"] == [] and facts["pending"] == []
     assert facts["refused"] == [{"name": "ssh-guard", "reason": said,
-                                 "in_force": "the previous version"}]
+                                 "in_force": "the previous version",
+                                 "state": "previous"}]
   facts = firewall.facts(res, carried={}, failure=("compile_failed", ""))
   assert facts["refused"][0]["in_force"] == "none"
   assert "loading" not in facts
@@ -73,11 +74,12 @@ def test_a_deleted_policy_is_pending_until_the_bundle_without_it():
   carried = {"gone": "1" * 16}
   facts = firewall.facts(resolve(), carried=carried, loading=True)
   assert facts["pending"] == [{"name": "gone", "reason": firewall.REMOVING,
-                               "in_force": firewall.WAS_DELETED}]
+                               "in_force": firewall.WAS_DELETED,
+                               "state": "pending"}]
   facts = firewall.facts(resolve(), carried=carried,
                          failure=("load_failed", "no"))
   assert facts["refused"] == [{
-    "name": "gone", "in_force": firewall.WAS_DELETED,
+    "name": "gone", "in_force": firewall.WAS_DELETED, "state": "previous",
     "reason": "deleted; fd refused to load the node's policy without it "
     "(no)"}]
   # Gone once the running bundle does not carry it.
@@ -91,10 +93,11 @@ def test_one_left_out_now_is_in_force_until_the_bundle_without_it():
                          loading=True)
   assert facts["pending"] == [{
     "name": "ssh-guard", "in_force": "the previous version",
-    "reason": "no uplink; " + firewall.TAKING_OUT}]
+    "reason": "no uplink; " + firewall.TAKING_OUT, "state": "pending"}]
   facts = firewall.facts(res, {"ssh-guard": "no uplink"}, carried={})
   assert facts["refused"] == [{"name": "ssh-guard", "reason": "no uplink",
-                               "in_force": "none on this node"}]
+                               "in_force": "none on this node",
+                               "state": "skipped"}]
 
 def test_a_version_refused_by_its_check_is_said_as_before():
   reg = firewall.Registry()
@@ -111,7 +114,7 @@ def test_partial_stays_partial_once_carried():
                          carried={"ssh-guard": digest(fp())})
   assert facts["refused"] == [{"name": "ssh-guard", "reason": "no Layer 7",
                                "in_force": "all of it but its rules by "
-                               "name"}]
+                               "name", "state": "partial"}]
 
 # --- status: against the bundle fd says runs ---------------------------------
 
@@ -121,7 +124,7 @@ def test_fd_running_another_bundle_takes_enforced_back():
   out = status.firewall_against_fd(fact, "agent-b0")
   assert out["enforced"] == []
   assert out["refused"] == [{
-    "name": "ssh-guard", "in_force": "unknown",
+    "name": "ssh-guard", "in_force": "unknown", "state": "unknown",
     "reason": "fd runs the bundle agent-b0, not agent-b1, which the agent "
     "loaded with it"}]
   assert status.firewall_against_fd(fact, "agent-b1") is fact
@@ -295,7 +298,7 @@ def test_the_agent_says_in_force_only_once_fd_loaded_it(tmp_path):
   assert during["enforced"] == [] and during["loading"]
   assert during["pending"] == [{"name": "ssh-guard",
                                 "reason": firewall.COMPILING,
-                                "in_force": "none"}]
+                                "in_force": "none", "state": "pending"}]
   assert [s for w, s in fd.seen if w == "load"] == [during]
   # Once fd answered the load: in force, in the bundle fd runs.
   after = a.state.facts()["firewall"]
@@ -311,7 +314,8 @@ def test_the_agent_says_a_deleted_policy_gone_once_fd_loaded_without(
   (during,) = seen
   assert during["pending"] == [{"name": "ssh-guard",
                                 "reason": firewall.REMOVING,
-                                "in_force": firewall.WAS_DELETED}]
+                                "in_force": firewall.WAS_DELETED,
+                                "state": "pending"}]
   after = a.state.facts()["firewall"]
   assert after["pending"] == [] and after["refused"] == []
 
@@ -323,7 +327,7 @@ def test_the_agent_says_a_load_fd_refused_and_what_runs(tmp_path):
   after = a.state.facts()["firewall"]
   assert after["enforced"] == [] and after["pending"] == []
   assert after["refused"] == [{
-    "name": "ssh-guard", "in_force": "none",
+    "name": "ssh-guard", "in_force": "none", "state": "refused",
     "reason": "fd refused to load the node's policy with it (verifier "
     "said no)"}]
   # And again at the next pass, which does not try the text again.
@@ -342,7 +346,8 @@ def test_the_agent_says_a_tables_version_in_force_once_written(tmp_path):
   batches = [s for w, s in fd.seen if w == "batch"]
   assert batches and all(
     s["pending"] == [{"name": "ssh-guard", "reason": firewall.WRITING,
-                      "in_force": "the previous version"}] for s in batches)
+                      "in_force": "the previous version",
+                      "state": "pending"}] for s in batches)
   assert a.state.facts()["firewall"]["enforced"] == ["ssh-guard"]
 
 def test_a_pass_with_nothing_new_never_says_pending(tmp_path):

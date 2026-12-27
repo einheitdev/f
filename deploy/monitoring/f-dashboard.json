@@ -246,7 +246,7 @@
     {
       "type": "stat",
       "title": "FirewallPolicies not enforced",
-      "description": "Per node, summed: previous, refused or skipped (f_agent_firewall_policies).",
+      "description": "Per node, summed: previous, refused, skipped, partial or unknown (f_agent_firewall_policies); pending, a version still being loaded, is left out.",
       "id": 5,
       "datasource": {
         "type": "prometheus",
@@ -261,7 +261,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(f_agent_firewall_policies{instance=~\"$instance\", state!=\"enforced\"}) or vector(0)",
+          "expr": "sum(f_agent_firewall_policies{instance=~\"$instance\", state!~\"enforced|pending\"}) or vector(0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",

@@ -280,6 +280,15 @@ def start_attempts(compiled_dir, version):
   except (OSError, ValueError, AttributeError, TypeError):
     return 0
 
+# The policies whose versions a bundle carries, by kind: the
+# FirewallPolicies in a node's text (translate.Plan.firewall) and the
+# FQDNPolicies its text and tables hold (Plan.fqdn).
+VERSIONED = ("firewall", "fqdn")
+
+def _versions(plan):
+  """{kind: {name: digest}} of the policies `plan` carries (VERSIONED)."""
+  return {k: dict(getattr(plan, k, None) or {}) for k in VERSIONED}
+
 def bundle_holds(bundle):
   """Whether the compiled bundle at `bundle` holds connections for f-l7:
   fwl writes its `l7.json` (f-l7's ruleset) only for a policy that
@@ -445,7 +454,10 @@ class Reconciler:
                    # known until a pass writes the bundle's tables.
                    "firewall": (dict(mine["firewall"])
                                 if isinstance(mine.get("firewall"), dict)
-                                else None)}
+                                else None),
+                   "fqdn": (dict(mine["fqdn"])
+                            if isinstance(mine.get("fqdn"), dict)
+                            else None)}
     LOG.info("adopted bundle %s: %d tables, compiled by fwl %s", version,
              len(self.have), self.loaded["fwl_version"] or "before 0.18.2")
 
@@ -581,7 +593,7 @@ class Reconciler:
                    "tables": set(plan.tables), "sizes": dict(plan.sizes),
                    "staged": staged,
                    "fwl_version": self._compiled_by(bundle),
-                   "firewall": dict(getattr(plan, "firewall", None) or {})}
+                   **_versions(plan)}
     self.roles = dict(plan.roles)
     self._record(plan)
     LOG.info("bootstrap: staged %s (%s) as current", version,
@@ -912,7 +924,7 @@ class Reconciler:
     self.loaded = {"version": version, "text_hash": plan.text_hash,
                    "tables": new, "sizes": dict(plan.sizes),
                    "fwl_version": self._compiled_by(bundle),
-                   "firewall": dict(getattr(plan, "firewall", None) or {})}
+                   **_versions(plan)}
     for n in old - new:
       self.have.pop(n, None)
     for n in resized:
@@ -930,26 +942,29 @@ class Reconciler:
       return plan.text_hash not in self.failed
     return self.recompile_due() is not None
 
-  def carried(self):
-    """(the running bundle's version, {name: digest} of the
-    FirewallPolicies its datapath carries): those in its text, at the
-    version whose tables the reconciler last wrote. (None, None) before
-    a bundle; the dict None when not known (a bundle adopted from an
-    agent that did not record it, until a pass writes its tables)."""
+  def carried(self, kind="firewall"):
+    """(the running bundle's version, {name: digest} of the policies of
+    `kind` -- "firewall", the FirewallPolicies, or "fqdn", the
+    FQDNPolicies by `namespace/name` -- its datapath carries): those in
+    its text and tables, at the version whose tables the reconciler
+    last wrote. (None, None) before a bundle; the dict None when not
+    known (a bundle adopted from an agent that did not record it, until
+    a pass writes its tables)."""
     if not self.loaded:
       return None, None
-    fw = self.loaded.get("firewall")
-    return self.loaded["version"], (dict(fw) if fw is not None else None)
+    have = self.loaded.get(kind)
+    return self.loaded["version"], (dict(have) if have is not None
+                                    else None)
 
   def _carry(self, plan):
     """The running text is `plan`'s and its tables are written: the
-    FirewallPolicies in it are in force at the versions `plan` has.
-    A policy whose tables alone changed (its text did not) is in force
-    from here, as fd writes a table batch into the maps the running
-    programs read before it answers."""
-    fw = dict(getattr(plan, "firewall", None) or {})
-    if self.loaded.get("firewall") != fw:
-      self.loaded["firewall"] = fw
+    FirewallPolicies and FQDNPolicies in it are in force at the
+    versions `plan` has. A policy whose tables alone changed (its text
+    did not) is in force from here, as fd writes a table batch into
+    the maps the running programs read before it answers."""
+    now = _versions(plan)
+    if any(self.loaded.get(k) != v for k, v in now.items()):
+      self.loaded.update(now)
       self._record(plan)
 
   def _refused(self, plan):
@@ -963,8 +978,9 @@ class Reconciler:
            "text_hash": plan.text_hash, "roles": plan.roles,
            "selectors": plan.selectors,
            "sizes": self.loaded.get("sizes") or {}}
-    if self.loaded.get("firewall") is not None:
-      doc["firewall"] = self.loaded["firewall"]
+    for kind in VERSIONED:
+      if self.loaded.get(kind) is not None:
+        doc[kind] = self.loaded[kind]
     # What a bootstrap staged ("empty" or "cluster"); the agent's own
     # loads say nothing.
     if self.loaded.get("staged"):

@@ -31,6 +31,7 @@ OPS = {
   "drops": 29,
   "flows": 30,
   "table_forget": 31,
+  "l7": 36,
   "set_gateway": 38,
 }
 

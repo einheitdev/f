@@ -127,6 +127,10 @@ def fd_facts(fd, timeout=3.0):
     st = fd.call("status", timeout=timeout)
   except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
     return {"up": False, "error": str(exc)}
+  return fd_facts_of(st)
+
+def fd_facts_of(st):
+  """fd_facts of fd's `status` reply `st`."""
   if not isinstance(st, dict) or st.get("error"):
     return {"up": False, "error": str((st or {}).get("error", "no reply"))}
   out = {"up": True, "version": st.get("fd_version", ""),
@@ -139,26 +143,157 @@ def fd_facts(fd, timeout=3.0):
   running = (st.get("bundle") or {}).get("running")
   if running:
     out["bundle"] = running
+  l7 = l7_facts(st.get("l7"))
+  if l7 is not None:
+    out["l7"] = l7
+  return out
+
+def l7_facts(l7):
+  """What /status needs of fd's f-l7 section (fd's `status` reply's
+  `l7`, or its `l7` op's answer): whether f-l7 is up and connected,
+  and the table generation fd sent it, whether more is due, and the
+  one f-l7 says it holds (`held`, None from an f-l7 or fd that does
+  not say it after every update). None when fd says no such section."""
+  if not isinstance(l7, dict):
+    return None
+  sends = ((l7.get("handoff") or {}).get("table_sends")) or {}
+  held = sends.get("held")
+  return {"enabled": bool(l7.get("enabled")),
+          "connected": bool(l7.get("connected")),
+          "state": l7.get("state"),
+          "generation": int(sends.get("generation") or 0),
+          "pending": bool(sends.get("pending")),
+          "held": int(held) if isinstance(held, int) else None}
+
+def l7_target(l7):
+  """The table generation that holds every table write fd answered so
+  far, from fd's f-l7 section (`l7` op's answer): the one it sent, or
+  the next while writes are due to be sent. None when there is nothing
+  to wait for: f-l7 off or not connected, or not one that says which
+  generation it holds."""
+  got = l7_facts(l7)
+  if got is None or not got["enabled"] or not got["connected"] or (
+      got["held"] is None):
+    return None
+  return got["generation"] + (1 if got["pending"] else 0)
+
+def l7_holds(l7, generation):
+  """Whether f-l7 decides by the ruleset and tables of table generation
+  `generation` (l7_target) by what fd says (l7_facts): it says it holds
+  it, or every one fd sent with nothing more due (fd started again, or
+  f-l7 connected again and was handed the tables whole). True too when
+  f-l7 is not deciding at all -- off, not connected, its heartbeat
+  stale -- as each zone's fail mode then decides every connection it
+  holds (closed, the default: reset, the refused names with the rest),
+  which the node's problems say; and when either does not say."""
+  if l7 is None or not l7.get("enabled") or not l7.get("connected") or (
+      l7.get("state") != "up") or l7.get("held") is None:
+    return True
+  return l7["held"] >= generation or (
+    l7["held"] >= l7.get("generation", 0) and not l7.get("pending"))
+
+# What /status says of a version with rules by name that f-l7 does not
+# hold yet (`by_name_against_fd`).
+L7_TAKING = ("f-l7 is taking the node's ruleset and tables with this "
+             "version")
+L7_IN_FORCE = "all of it, its rules by name as f-l7 had them before"
+
+def by_name_against_fd(fact, l7):
+  """The `firewall` or `fqdn` fact as f-l7 makes it (`l7`, fd_facts'
+  `l7`): a version listed enforced that has rules by name and a table
+  generation f-l7 is to hold first (`l7_waits`, Agent.note_by_name) is
+  pending until f-l7 holds it (l7_holds)."""
+  waits = (fact or {}).get("l7_waits") or {}
+  if not waits:
+    return fact
+  late = [n for n in fact.get("enforced") or ()
+          if n in waits and not l7_holds(l7, waits[n])]
+  if not late:
+    return fact
+  out = dict(fact)
+  out["enforced"] = [n for n in fact["enforced"] if n not in late]
+  out["digests"] = {n: d for n, d in (fact.get("digests") or {}).items()
+                    if n not in late}
+  out["pending"] = list(fact.get("pending") or ()) + [
+    {"name": n, "reason": L7_TAKING, "in_force": L7_IN_FORCE,
+     "state": "pending"} for n in late]
   return out
 
 def firewall_against_fd(fact, running):
-  """The `firewall` fact (f_agent.firewall.facts) as the bundle fd
-  says runs (`running`, fd's `bundle.running`) makes it: when that is
-  not the bundle the agent's fact is about (fd started again on its
-  last-known-good), nothing listed enforced is known to be in force,
-  and each is refused, saying so. Unchanged while the agent is loading
-  a bundle (fd may already run it), or when either side does not
-  say."""
+  """The `firewall` or `fqdn` fact (f_agent.firewall.facts,
+  fqdn.facts) as the bundle fd says runs (`running`, fd's
+  `bundle.running`) makes it: when that is not the bundle the agent's
+  fact is about (fd started again on its last-known-good), nothing
+  listed enforced is known to be in force, and each is refused, saying
+  so. Unchanged while the agent is loading a bundle (fd may already
+  run it), or when either side does not say."""
   mine = (fact or {}).get("bundle")
   if not fact or not mine or not running or running == mine or (
       fact.get("loading")):
     return fact
   out = dict(fact)
   out["refused"] = list(fact.get("refused") or ()) + [
-    {"name": n, "in_force": "unknown",
+    {"name": n, "in_force": "unknown", "state": "unknown",
      "reason": f"fd runs the bundle {running}, not {mine}, which the "
      f"agent loaded with it"} for n in fact.get("enforced") or ()]
   out["enforced"] = []
+  out["digests"] = {}
+  return out
+
+# The facts of policies whose versions fd's bundle carries.
+VERSIONED = ("firewall", "fqdn")
+
+def against_fd(facts, fd):
+  """The `firewall` and `fqdn` facts of `facts` (NodeState.facts) as
+  fd, which says `fd` (fd_facts), makes them: the bundle it runs
+  (firewall_against_fd), and whether f-l7 holds the versions with
+  rules by name (by_name_against_fd). Kept by GET /status and the
+  metrics alike."""
+  out = {}
+  for key in VERSIONED:
+    if key in facts:
+      fact = firewall_against_fd(facts[key], fd.get("bundle"))
+      out[key] = by_name_against_fd(fact, fd.get("l7"))
+  return out
+
+# The states f_agent_firewall_policies and f_agent_fqdn_policies count,
+# each always said (0 when none is).
+STATES = {"firewall": ("enforced", "pending", "previous", "refused",
+                       "skipped", "partial", "unknown"),
+          "fqdn": ("enforced", "pending", "previous", "refused",
+                   "unknown")}
+
+def state_counts(fact, kind):
+  """{state: n} of a `firewall` or `fqdn` fact, as /status says it:
+  each enforced, each pending, and each refused row by its `state` (an
+  agent before the rows said one: by its in-force words)."""
+  counts = dict.fromkeys(STATES[kind], 0)
+  fact = fact or {}
+  counts["enforced"] = len(fact.get("enforced") or ())
+  counts["pending"] = len(fact.get("pending") or ())
+  for r in fact.get("refused") or ():
+    state = r.get("state") or (
+      "partial" if r.get("in_force") == "all of it but its rules by name"
+      else "skipped" if r.get("in_force") == "none on this node"
+      else "unknown" if r.get("in_force") == "unknown"
+      else "refused" if r.get("in_force") == "none" else "previous")
+    counts[state if state in counts else "refused"] += 1
+  return counts
+
+def policy_samples(state, fd_status):
+  """f_agent_firewall_policies and f_agent_fqdn_policies, by state, as
+  GET /status would say them now: the loop's facts (`state`, a
+  NodeState) against fd's `status` reply (`fd_status`, None when fd
+  did not answer, which leaves the facts as the loop said them)."""
+  from f_agent.metrics import Sample  # noqa: PLC0415 - metrics imports us
+  facts = state.facts()
+  fd = fd_facts_of(fd_status) if fd_status is not None else {}
+  facts.update(against_fd(facts, fd))
+  out = []
+  for kind, metric in (("firewall", "f_agent_firewall_policies"),
+                       ("fqdn", "f_agent_fqdn_policies")):
+    for st, n in state_counts(facts.get(kind), kind).items():
+      out.append(Sample(metric, n, state=st))
   return out
 
 def acceleration(asked, fd):
@@ -248,6 +383,14 @@ def problems(doc):
       + "; ".join(f"{r.get('name')} ({r.get('reason')}; in force: "
                   f"{r.get('in_force')})" for r in refused[:5])
       + (f" and {len(refused) - 5} more" if len(refused) > 5 else ""))
+  refused = (doc.get("fqdn") or {}).get("refused") or []
+  if refused:
+    out.append(
+      _count(len(refused), "FQDNPolicy is", "FQDNPolicies are")
+      + " not in force as written: "
+      + "; ".join(f"{r.get('name')} ({r.get('reason')}; in force: "
+                  f"{r.get('in_force')})" for r in refused[:5])
+      + (f" and {len(refused) - 5} more" if len(refused) > 5 else ""))
   unknown = (doc.get("config") or {}).get("unknown_keys") or []
   if unknown:
     out.append(
@@ -287,9 +430,7 @@ def document(state, stats, fd):
   doc = {"schema": SCHEMA}
   doc.update(state.facts())
   doc["fd"] = fd_facts(fd)
-  if "firewall" in doc:
-    doc["firewall"] = firewall_against_fd(doc["firewall"],
-                                          doc["fd"].get("bundle"))
+  doc.update(against_fd(doc, doc["fd"]))
   asked = (doc.get("nodeport_acceleration") or {}).get("asked", "off")
   doc["nodeport_acceleration"] = acceleration(asked, doc["fd"])
   age = stats.last_sync_age() if stats is not None else None
@@ -329,7 +470,7 @@ def _count(n, one, many):
 
 def policy_counts(doc):
   """`3 NetworkPolicies, 1 FirewallPolicy in force, 1 pending and 1
-  refused, 1 FQDNPolicy`: what the node's policy holds."""
+  refused, 2 FQDNPolicies, 1 pending`: what the node's policy holds."""
   policy = doc.get("policy") or {}
   fw = doc.get("firewall") or {}
   rows = fw.get("refused") or ()
@@ -338,18 +479,26 @@ def policy_counts(doc):
                 if r.get("in_force") == "all of it but its rules by name")
   refused = len(rows) - partial
   pending = len(fw.get("pending") or ())
-  fq = (doc.get("fqdn") or {}).get("policies", 0)
+  fqdn = doc.get("fqdn") or {}
+  fq = fqdn.get("policies", 0)
+  fq_pending = len(fqdn.get("pending") or ())
+  fq_refused = len(fqdn.get("refused") or ())
   return (_count(policy.get("network_policies", 0), "NetworkPolicy",
                  "NetworkPolicies")
           + ", " + _count(len(fw.get("enforced") or ()), "FirewallPolicy",
                           "FirewallPolicies") + " in force"
           + (f", {partial} in force but for their rules by name"
              if partial else "")
-          + (f", {pending} pending (the node's policy with "
-             + ("it" if pending == 1 else "them")
-             + " is being loaded)" if pending else "")
+          + _pending(pending)
           + (f" and {refused} refused" if refused else "")
-          + ", " + _count(fq, "FQDNPolicy", "FQDNPolicies"))
+          + ", " + _count(fq, "FQDNPolicy", "FQDNPolicies")
+          + (_pending(fq_pending) if fq_pending else "")
+          + (f" and {fq_refused} refused" if fq_refused else ""))
+
+def _pending(n):
+  return (f", {n} pending (the node's policy with "
+          + ("it" if n == 1 else "them") + " is being loaded)"
+          if n else "")
 
 def format_text(doc):
   """The document for a person."""

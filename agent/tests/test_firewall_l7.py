@@ -435,12 +435,12 @@ class TestSayingSo:
     ev = posted[0][1]
     assert ev["reason"] == "FirewallPolicyPartlyEnforced"
     assert why in ev["message"] and "n1" in ev["message"]
-    assert stats.gauge("firewall_policies", state="partial") == 1
-    assert stats.gauge("firewall_policies", state="enforced") == 0
-    text = metrics.render(stats.samples())
+    # Counted as /status says it (status.policy_samples).
+    state = status.NodeState("n1")
+    state.set("firewall", firewall.facts(res, partial={"no-tiktok": why}))
+    text = metrics.render(status.policy_samples(state, None))
     assert 'f_agent_firewall_policies{state="partial"} 1' in text
-    h.observe(res)
-    assert stats.gauge("firewall_policies", state="enforced") == 1
+    assert 'f_agent_firewall_policies{state="enforced"} 0' in text
 
   def test_status_lists_it_with_what_is_in_force(self):
     res = firewall.Registry().resolve(tf.cluster(tiktok()))
@@ -448,7 +448,7 @@ class TestSayingSo:
     assert facts["enforced"] == []
     assert facts["refused"] == [{
       "name": "no-tiktok", "reason": "no Layer 7",
-      "in_force": "all of it but its rules by name"}]
+      "in_force": "all of it but its rules by name", "state": "partial"}]
     doc = {"fd": {"up": True}, "sync": {"last_ok_age_s": 1},
            "cni": {"configured": True}, "firewall": facts}
     assert any("no-tiktok (no Layer 7; in force: all of it but its rules "

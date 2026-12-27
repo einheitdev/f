@@ -716,12 +716,16 @@ def test_a_refusal_is_said_once_per_version():
                                   "kind": "FirewallPolicy",
                                   "name": "ssh-guard"}
   assert "stays in force" in ev["message"]
-  assert stats.gauge("firewall_policies", state="previous") == 1
-  assert stats.gauge("firewall_policies", state="enforced") == 0
-  h.observe(reg.resolve(cluster(fp())))
-  assert stats.gauge("firewall_policies", state="enforced") == 1
-  text = metrics.render(stats.samples())
+  # Counted as /status says it (status.policy_samples).
+  assert status.state_counts(firewall.facts(res), "firewall")[
+    "previous"] == 1
+  good = reg.resolve(cluster(fp()))
+  h.observe(good)
+  state = status.NodeState("n1")
+  state.set("firewall", firewall.facts(good))
+  text = metrics.render(status.policy_samples(state, None))
   assert 'f_agent_firewall_policies{state="enforced"} 1' in text
+  assert 'f_agent_firewall_policies{state="previous"} 0' in text
 
 def test_status_says_which_are_refused():
   res = firewall.Registry().resolve(cluster(fp(tables={"blocklist": []}),

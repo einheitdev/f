@@ -154,13 +154,28 @@ CATALOGUE = {
                                     "changed since the last pass in force, "
                                     "or deleted and still enforced."),
   "f_agent_firewall_policies": (GAUGE, "FirewallPolicies, by state on "
-                                "this node: enforced (as written), "
-                                "previous (refused; the version that last "
-                                "passed its checks is in force), refused "
-                                "(nothing of it in force), skipped (left "
-                                "out of this node's policy), partial (in "
-                                "force but for its rules by name, which "
-                                "this node cannot enforce)."),
+                                "this node, as /status says them: "
+                                "enforced (as written, in the bundle fd "
+                                "runs), pending (the bundle, the tables "
+                                "or f-l7's ruleset with this version are "
+                                "being loaded), previous (refused; the "
+                                "version that last passed its checks, or "
+                                "that the running bundle carries, is in "
+                                "force), refused (nothing of it in "
+                                "force), skipped (left out of this "
+                                "node's policy), partial (in force but "
+                                "for its rules by name, which this node "
+                                "cannot enforce), unknown (fd runs "
+                                "another bundle than the agent loaded)."),
+  "f_agent_fqdn_policies": (GAUGE, "FQDNPolicies, by state on this node, "
+                            "as /status says them: enforced (in the "
+                            "bundle and tables fd runs, and f-l7's "
+                            "ruleset), pending (being loaded), previous "
+                            "(the node's policy with this version was "
+                            "refused; the version before is in force), "
+                            "refused (nothing of it in force), unknown "
+                            "(fd runs another bundle than the agent "
+                            "loaded)."),
   "f_agent_services": (GAUGE, "Services in the cluster."),
   "f_agent_service_frontends": (GAUGE, "Service frontends (an address and "
                                 "port each) in fd's tables, by family."),
@@ -393,9 +408,10 @@ def fd_counter_samples(reply):
                           counter=c.get("name", "")))
   return out
 
-def collect_fd(fd, stats=None, timeout=5.0):
+def collect_fd(fd, stats=None, timeout=5.0, replies=None):
   """Every fd sample, f_fd_up first; a part fd cannot answer is left
-  out and counted in `stats` (AgentStats) when given."""
+  out and counted in `stats` (AgentStats) when given. `replies`, a
+  dict, is given fd's answers by call (`status`, ...)."""
   calls = (("status", fd_status_samples, lambda: fd.call(
               "status", timeout=timeout)),
            ("endpoints", fd_endpoint_samples, lambda: fd.call(
@@ -419,6 +435,8 @@ def collect_fd(fd, stats=None, timeout=5.0):
       if stats is not None:
         stats.inc("scrape_errors", what=what)
       continue
+    if replies is not None:
+      replies[what] = reply
     out += convert(reply)
   return [Sample("f_fd_up", up)] + (out if up else [])
 
@@ -565,20 +583,27 @@ class Exporter:
   GET /metrics. `routes` adds paths (path -> fn(full path) -> (code,
   body, content type))."""
 
-  def __init__(self, fd, stats, extra=None, routes=None):
+  def __init__(self, fd, stats, extra=None, routes=None, derived=None):
     self.fd = fd
     self.stats = stats
     # Callables returning more samples (the drop events' counters).
     self.extra = list(extra or ())
+    # And those of what fd answered this scrape: fn(fd's `status`
+    # reply, None when it did not answer) -> samples.
+    self.derived = list(derived or ())
     self.routes = {"/metrics": self._metrics}
     self.routes.update(routes or {})
     self._server = None
 
   def text(self):
     """One scrape's exposition text."""
-    samples = collect_fd(self.fd, self.stats) + self.stats.samples()
+    replies = {}
+    samples = collect_fd(self.fd, self.stats, replies=replies)
+    samples += self.stats.samples()
     for more in self.extra:
       samples += more()
+    for more in self.derived:
+      samples += more(replies.get("status"))
     return render(samples)
 
   def _metrics(self, _path):

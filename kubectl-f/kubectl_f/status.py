@@ -304,6 +304,18 @@ def _fqdn(doc):
     # An agent older than the fact.
     return "?"
   n = fq.get("policies", 0)
+  if "enforced" in fq:
+    # Agents since 0.19: each one in force once fd runs the bundle and
+    # the tables with its version (and f-l7 its ruleset), pending until
+    # then, refused when the node's policy with it was.
+    enforced = len(fq.get("enforced") or ())
+    pending = len(fq.get("pending") or ())
+    refused = len(fq.get("refused") or ())
+    if not enforced and not pending and not refused:
+      return "-"
+    return (f"{enforced} in force"
+            + (f", {pending} pending" if pending else "")
+            + (f", {refused} REFUSED" if refused else ""))
   if not n:
     return "-"
   stale = (doc.get("policy") or {}).get("in_force") is False
@@ -394,8 +406,9 @@ def api_digest(kube):
                          _specs(kube, "firewallpolicies", namespaced=False))
 
 def behind(report, digest):
-  """The nodes whose agent has not yet put `digest`'s policies in force;
-  None when an agent does not say (older than the digest)."""
+  """The nodes whose agent has not yet put `digest`'s policies in force
+  (or says a FirewallPolicy or FQDNPolicy pending); None when an agent
+  does not say (older than the digest)."""
   out = []
   for r in report["nodes"]:
     doc = r["agent"]
@@ -405,7 +418,12 @@ def behind(report, digest):
     have = (doc.get("policy") or {}).get("digest")
     if have is None:
       return None
-    if have != digest:
+    # Agents since 0.19: a FirewallPolicy or FQDNPolicy the pass took
+    # is pending until fd runs the bundle and tables with its version,
+    # and f-l7 its rules by name.
+    loading = any((doc.get(k) or {}).get("pending")
+                  for k in ("firewall", "fqdn"))
+    if have != digest or loading:
       out.append(r["node"])
   return out
 
