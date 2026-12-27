@@ -74,8 +74,8 @@ class L7TableSender {
   auto Handoff(uint64_t now_ns) -> uint64_t;
   /// f-l7 went: nothing is sent or kept until the next handoff.
   void Disconnected();
-  /// f-l7's "FL7T" (f/l7/report.h): the delta format it reads, and
-  /// whether it asks for the tables whole.
+  /// f-l7's "FL7T" (f/l7/report.h): the delta format it reads,
+  /// whether it asks for the tables whole, and the generation it holds.
   void Told(const nlohmann::json& doc);
 
   /// Table `name`'s changes, `size` the entries it now holds.
@@ -92,9 +92,20 @@ class L7TableSender {
 
   [[nodiscard]] auto Generation() const -> uint64_t { return generation_; }
   [[nodiscard]] auto DeltaOk() const -> bool { return delta_ok_; }
-  /// For status: deltas and whole updates sent, notes merged into a
-  /// pending send, whole sends a delta's size called for, and f-l7's
-  /// requests for the tables whole.
+  /// The table generation f-l7 says it holds, from an f-l7 that says
+  /// so after every update (`acks`, f/l7/report.h); nothing from one
+  /// that does not, or before it said, since the last handoff.
+  [[nodiscard]] auto Held() const -> std::optional<uint64_t>;
+  /// Whether changes are noted that the next send carries.
+  [[nodiscard]] auto HasPending() const -> bool {
+    return resync_ || !pending_.empty();
+  }
+  /// For status: the generation sent, whether more is due (`pending`)
+  /// and the one f-l7 holds (`held`, null: not said), deltas and whole
+  /// updates sent, notes merged into a pending send, whole sends a
+  /// delta's size called for, and f-l7's requests for the tables whole.
+  /// The agent waits for `held` to reach the generation its writes
+  /// went in (f_agent.status.l7_holds).
   [[nodiscard]] auto Status() const -> nlohmann::json;
 
  private:
@@ -118,6 +129,10 @@ class L7TableSender {
   bool delta_ok_ = false;
   bool resync_ = false;
   bool sent_ = false;
+  /// What f-l7 last said it holds, and whether it says after every
+  /// update (`acks`).
+  uint64_t held_ = 0;
+  bool acks_ = false;
   uint64_t last_send_ns_ = 0;
   uint64_t deltas_ = 0;
   uint64_t wholes_ = 0;

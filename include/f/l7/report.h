@@ -24,12 +24,17 @@
 ///    allowed one as a flow record too (opcode 30), which is why f-l7
 ///    sends at most `kAllowedNamesPerSecond` of them a second per
 ///    zone.
-///  - "FL7T", the tables f-l7 holds: `{v, delta, generation, resync}`.
-///    Sent once a handoff is taken, and when a table delta is refused
-///    (`resync` true): `delta` is the delta format f-l7 reads
-///    (f/l7/table_delta.h), and fwd sends deltas only to an f-l7 that
-///    said so; `generation` is the table generation it holds; `resync`
-///    asks for every table whole.
+///  - "FL7T", the tables f-l7 holds: `{v, delta, generation, resync,
+///    acks}`. Sent once a handoff is taken, when a table delta is
+///    refused (`resync` true), and (`acks`: kTablesAckVersion) after
+///    every table update it takes: `delta` is the delta format f-l7
+///    reads (f/l7/table_delta.h), and fwd sends deltas only to an f-l7
+///    that said so; `generation` is the table generation it holds, the
+///    ruleset and tables it decides by from then on; `resync` asks for
+///    every table whole. fwd says the generation f-l7 holds in its
+///    status only for an f-l7 that says `acks` (one before says it at
+///    a handoff alone), and the agent's /status waits for it before it
+///    says a version with rules by name in force.
 ///
 /// A datagram nobody recognises is counted and dropped by fwd: an
 /// f-l7 newer than its fwd may say more than fwd reads.
@@ -56,6 +61,9 @@ inline constexpr std::string_view kReportTag = "FL7S";
 inline constexpr std::string_view kNameTag = "FL7N";
 inline constexpr std::string_view kTablesTag = "FL7T";
 inline constexpr int kReportVersion = 1;
+/// "FL7T" `acks`: f-l7 says the generation it holds after every table
+/// update it takes, not only at a handoff.
+inline constexpr int kTablesAckVersion = 1;
 /// One datagram's most: a report is under a kilobyte, a name notice
 /// a few hundred bytes.
 inline constexpr size_t kDatagramMax = 4096;

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "f/l7/report.h"
 #include "f/l7/table_delta.h"
 
 namespace f {
@@ -261,6 +262,52 @@ TEST(L7TableSenderTest, AHandoffTakesWhatWasPending) {
   s.Note("ipcache", 10, Changes({{"10.0.0.1/32", ""}}));
   EXPECT_TRUE(s.Next(kMs * 500, [] { return json(); }).is_null());
   EXPECT_FALSE(s.DueIn(kMs * 500).has_value());
+}
+
+// The generation f-l7 holds, as it says it after every update: what
+// the agent's /status waits for before it says a version with rules by
+// name in force.
+TEST(L7TableSenderTest, TheGenerationFl7HoldsIsSaidOnceItAcks) {
+  L7TableSender s;
+  Wholes w;
+  s.Offered(Ruleset());
+  EXPECT_EQ(s.Handoff(0), 1U);
+  // An f-l7 before the acks says its generation at a handoff alone:
+  // not one fwd can say it holds after an update.
+  s.Told({{"v", 1}, {"delta", 1}, {"generation", 1}, {"resync", false}});
+  EXPECT_FALSE(s.Held().has_value());
+  EXPECT_TRUE(s.Status()["held"].is_null());
+  s.Told({{"v", 1},
+          {"delta", 1},
+          {"generation", 1},
+          {"resync", false},
+          {"acks", l7::kTablesAckVersion}});
+  ASSERT_TRUE(s.Held().has_value());
+  EXPECT_EQ(*s.Held(), 1U);
+  // A write noted is pending until the send that carries it, which is
+  // the generation after.
+  s.Note("ipcache", 50, Changes({{"10.0.0.1/32", "10.0.0.1/32 4"}}));
+  EXPECT_TRUE(s.HasPending());
+  EXPECT_EQ(s.Status()["pending"], true);
+  auto m = s.Next(500 * kMs, w.Fn());
+  ASSERT_TRUE(m.is_object());
+  EXPECT_EQ(m["generation"], 2);
+  EXPECT_FALSE(s.HasPending());
+  EXPECT_EQ(s.Status()["generation"], 2);
+  EXPECT_EQ(s.Status()["held"], 1);
+  s.Told({{"v", 1},
+          {"delta", 1},
+          {"generation", 2},
+          {"resync", false},
+          {"acks", l7::kTablesAckVersion}});
+  EXPECT_EQ(s.Status()["held"], 2);
+  // A reload's handoff: f-l7 holds the generation before until it says
+  // it took the new one.
+  EXPECT_EQ(s.Handoff(kMs * 600), 3U);
+  EXPECT_EQ(*s.Held(), 2U);
+  // Gone: nothing said until the next f-l7 says.
+  s.Disconnected();
+  EXPECT_FALSE(s.Held().has_value());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

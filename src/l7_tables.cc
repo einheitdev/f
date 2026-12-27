@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "f/l7/handoff.h"
+#include "f/l7/report.h"
 #include "f/l7/table_delta.h"
 
 namespace f {
@@ -50,6 +51,8 @@ auto L7TableSender::Handoff(uint64_t now_ns) -> uint64_t {
   connected_ = true;
   sent_ = true;
   last_send_ns_ = now_ns;
+  // What f-l7 held stays said until it says it took this one: it
+  // decides by the ruleset and tables before until then.
   return ++generation_;
 }
 
@@ -58,6 +61,7 @@ void L7TableSender::Disconnected() {
   resync_ = false;
   delta_ok_ = false;
   connected_ = false;
+  acks_ = false;
 }
 
 void L7TableSender::Told(const nlohmann::json& doc) {
@@ -69,6 +73,21 @@ void L7TableSender::Told(const nlohmann::json& doc) {
     resync_ = true;
     ++resyncs_;
   }
+  const auto& g = doc.contains("generation") ? doc["generation"]
+                                             : nlohmann::json();
+  if (doc.value("acks", 0) == l7::kTablesAckVersion &&
+      (g.is_number_unsigned() ||
+       (g.is_number_integer() && g.get<int64_t>() >= 0))) {
+    held_ = g.get<uint64_t>();
+    acks_ = true;
+  }
+}
+
+auto L7TableSender::Held() const -> std::optional<uint64_t> {
+  if (!acks_) {
+    return std::nullopt;
+  }
+  return held_;
 }
 
 void L7TableSender::Note(const std::string& name, size_t size,
@@ -158,9 +177,15 @@ auto L7TableSender::Next(uint64_t now_ns, const Whole& whole)
 }
 
 auto L7TableSender::Status() const -> nlohmann::json {
-  return {{"generation", generation_}, {"delta", delta_ok_},
-          {"deltas", deltas_},         {"whole", wholes_},
-          {"merged", merged_},         {"too_big", too_big_},
+  auto held = Held();
+  return {{"generation", generation_},
+          {"pending", HasPending()},
+          {"held", held ? nlohmann::json(*held) : nlohmann::json(nullptr)},
+          {"delta", delta_ok_},
+          {"deltas", deltas_},
+          {"whole", wholes_},
+          {"merged", merged_},
+          {"too_big", too_big_},
           {"resyncs", resyncs_}};
 }
 

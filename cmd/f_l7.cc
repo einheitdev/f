@@ -410,6 +410,8 @@ class Service {
         spdlog::info("table update taken: a delta of {} entries, "
                      "generation {}",
                      r.entries, store_.Generation());
+        // fwd says in its status which generation f-l7 decides by.
+        SayTables(false);
         return;
       }
       c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
@@ -438,11 +440,13 @@ class Service {
     spdlog::info("table update taken: {} table(s), generation {}",
                  doc.value("tables", nlohmann::json::object()).size(),
                  store_.Generation());
+    SayTables(false);
   }
 
   /// Tells fwd the table delta format f-l7 reads and the generation it
   /// holds, asking for every table whole with `resync` (f/l7/report.h);
-  /// and that it reads a ruleset offered ahead of a reload.
+  /// that it reads a ruleset offered ahead of a reload; and that it
+  /// says so after every update it takes (`acks`).
   void SayTables(bool resync) {
     drops_.Send(f::l7::EncodeTagged(
         f::l7::kTablesTag,
@@ -450,7 +454,8 @@ class Service {
          {"delta", f::l7::kTableDeltaVersion},
          {"ruleset_offer", offers_ahead_ ? f::l7::kRulesetOfferVersion : 0},
          {"generation", store_.Generation()},
-         {"resync", resync}}));
+         {"resync", resync},
+         {"acks", f::l7::kTablesAckVersion}}));
   }
 
   /// A ruleset fwd offered ahead of a reload (f/l7/handoff.h): kept
