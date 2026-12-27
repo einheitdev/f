@@ -214,3 +214,16 @@ def test_every_key_is_handed_out_under_its_own_name():
       ref = e.get("valueFrom", {}).get("configMapKeyRef")
       if ref:
         assert e["name"] == configspec.env_name(ref["key"]), e
+
+def test_the_firewall_policy_crd_holds_spec_host_network():
+  # The opt-in the agent reads (firewall.compile_policy): a boolean, with
+  # no default the API server would write into every policy from before
+  # it (which would change their digests, and recompile every node).
+  crd = _rules("CustomResourceDefinition", "firewallpolicies.f.einheit.dev")
+  spec = (crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+          ["properties"]["spec"]["properties"])
+  assert sorted(spec) == ["hostNetwork", "namespaceSelector", "nodeSelector",
+                          "podSelector", "policy", "tables", "tests",
+                          "upstreams"]
+  assert spec["hostNetwork"]["type"] == "boolean"
+  assert "default" not in spec["hostNetwork"]

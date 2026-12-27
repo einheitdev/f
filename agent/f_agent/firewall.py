@@ -355,6 +355,11 @@ class Embedded:
   by_name_tables: frozenset = frozenset()
   # Its spec.upstreams (UpstreamSpec), in order of name.
   upstreams: tuple = ()
+  # spec.hostNetwork: its pods block's rules that decide every packet
+  # decide those of the hostNetwork pods it selects too, at the uplink
+  # (`hostnet_packet_lines`); without it they are left to the node, as
+  # through 0.18. Its rules by name decide such pods either way.
+  host_network: bool = False
 
   def proxies(self):
     """Its `proxy to` rules, every block's, in order."""
@@ -908,6 +913,15 @@ def compile_policy(policy, fwl=None):
   pod_selector = _selector(spec, "podSelector", where)
   ns_selector = _selector(spec, "namespaceSelector", where)
   node_selector = _selector(spec, "nodeSelector", where)
+  host_network = spec.get("hostNetwork", False)
+  if not isinstance(host_network, bool):
+    raise PolicyError(f"{where}: spec.hostNetwork is true or false, not "
+                      f"{host_network!r}")
+  if host_network and POD_ZONE not in zones:
+    raise PolicyError(f"{where}: spec.hostNetwork with no `{POD_ZONE}` "
+                      "block decides nothing: it puts the pods block's "
+                      "rules at the uplink for the hostNetwork pods the "
+                      "selectors select")
   if POD_ZONE in zones and pod_selector is None:
     raise PolicyError(f"{where}: it has `{POD_ZONE}` blocks and no "
                       "podSelector ({} is every pod)")
@@ -979,7 +993,7 @@ def compile_policy(policy, fwl=None):
                   by_name_tables=frozenset(
                     t.name for t in tables
                     if t.name in read_by_name and t.name not in read),
-                  upstreams=tuple(upstreams))
+                  upstreams=tuple(upstreams), host_network=host_network)
 
 def _upstreams(spec, where):
   """spec.upstreams as UpstreamSpecs, in order of name: each an

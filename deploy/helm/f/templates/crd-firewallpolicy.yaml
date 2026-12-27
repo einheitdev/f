@@ -91,6 +91,18 @@ spec:
                     The nodes the policy is put on; absent is every node.
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                hostNetwork:
+                  description: >-
+                    Whether its @tc_ingress(pods) rules that decide
+                    every packet (above its first rule by name, and its
+                    `default drop`) decide those of the hostNetwork pods
+                    its selectors select too, at each node's uplink by
+                    the pod's cgroup. False, the default: they leave
+                    such pods to the node (absent is false: no default
+                    is written, so a policy from before the field keeps
+                    its spec as it was). Its rules by name decide them
+                    either way.
+                  type: boolean
                 tables:
                   description: >-
                     The entries of the program's fed tables, by table

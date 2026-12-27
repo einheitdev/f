@@ -1836,7 +1836,8 @@ def _pods_words(keys):
   return ", ".join(keys[:3]) + (f" and {len(keys) - 3} more"
                                 if len(keys) > 3 else "")
 
-def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
+def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles,
+             warnings=None):
   """(the names of the policies of `fw_here` whose drops by name of the
   pods' @tc_ingress decide the connections of the hostNetwork pods they
   select on this node, the names of those whose per-packet rules there
@@ -1850,7 +1851,8 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
   node's own connections: the policy's rules go there too, selecting
   the pods by the cgroups kubelet made for them (fwl's `pkt.cgroup
   in`), whose ids go into the policy's `<prefix>_cg` (`lookup`,
-  cgroups.Lookup: what the node's root cgroup holds). Its rules above
+  cgroups.Lookup: what the node's root cgroup holds). With
+  `spec.hostNetwork` (`firewall.Embedded.host_network`) its rules above
   the first rule by name, and its `default drop`, as each decides every
   packet at the veth (`firewall.Embedded.hostnet_packet_lines`), with
   the allows above them carried in alike and the node's envelopes
@@ -1862,9 +1864,12 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
   such a pod is the node's (`firewall.Embedded.hostnet_unreadable`);
   not its @tc_egress(pods) rules, as what is delivered to such a pod
   arrives at the uplink, where no socket of the pod's is known yet.
-  Not where the node cannot tell their sockets from its own (cgroup v1
-  or hybrid) or has no uplink, nor by name for more than
-  HOSTNET_POLICIES_MAX, nor for more than the uplink's program has
+  Without `spec.hostNetwork` those pods' packets are left to the node,
+  as through 0.18, and `warnings` says the field exists where the
+  policy has such rules and selects such a pod here; its rules by name
+  decide them either way. Not where the node cannot tell their sockets
+  from its own (cgroup v1 or hybrid) or has no uplink, nor by name for
+  more than HOSTNET_POLICIES_MAX, nor for more than the uplink's program has
   maps for (`translate`, `hook_maps`); a pod whose cgroup is not there
   yet (kubelet makes it as it starts the pod) is the node's until it
   is, and the agent looks again soon (`Plan.cgroups_pending`), and
@@ -1888,7 +1893,12 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
     by_name = bool(named) and fw.name in fw_l7
     packet = fw.pods_packet_rules()
     delivered = fw.delivered_rules()
-    if not (by_name or packet or delivered or fw.proxies()):
+    opted, left = fw.host_network, []
+    if not opted:
+      # Its per-packet rules are the node's to leave alone: said, once
+      # for the pods it selects here, and not PARTIAL.
+      left, packet, delivered = packet + delivered, [], []
+    if not (by_name or packet or delivered or left or fw.proxies()):
       continue
     sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
     chosen = [p for p in live if sel.matches(cluster.identity_key(p))]
@@ -1900,6 +1910,13 @@ def _hostnet(cluster, config, dual, fw_here, fw_l7, lookup, tables, roles):
     shown = _pods_words(names)
     plural = "s" if len(hit) > 1 else ""
     why = []
+    if not opted and left and hit and warnings is not None:
+      warnings.append(
+        f"FirewallPolicy {fw.name}: its rules that decide every packet "
+        f"({_lines_words(left)}) do not apply to the hostNetwork "
+        f"pod{plural} it selects on this node ({shown}), whose packets "
+        f"cross no veth; spec.hostNetwork: true puts them at the node's "
+        f"uplink for those pods")
     if delivered and hit:
       why.append(
         f"its rules of @tc_egress(pods) ({_lines_words(delivered)}) do "
@@ -2357,7 +2374,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   fw_hostnet, fw_hostnet_pkt, hostnet, pending, hostnet_uids = _hostnet(
     cluster, config, dual, fw_here, fw_l7,
     host_cgroups if host_cgroups is not None else cgroups_mod.Lookup(),
-    tables, roles)
+    tables, roles, warnings)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(

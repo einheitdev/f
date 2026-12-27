@@ -132,8 +132,12 @@ host network.
       before the runtime starts the container), and they are reset;
   L21. a FirewallPolicy `host-pkts` whose pods block decides per packet
       (established flows allowed, TCP 80 dropped, the first web server's
-      addresses allowed, `default drop`) and selects the `host` pods
-      (docs/kubernetes.md, "hostNetwork pods by name") is in force on
+      addresses allowed, `default drop`) and selects the `host` pods:
+      without `spec.hostNetwork` it is in force and not PARTIAL, the
+      `host` pods reach both web servers on any port as before, explain
+      says so, and each agent's log names the field; with
+      `spec.hostNetwork: true` (docs/kubernetes.md, "hostNetwork pods by
+      name") it is in force on
       every node, not PARTIAL: from the `host` pod on each node, both
       families, the first web server is reached on 443 and not on 80,
       and the second, which it does not allow, not at all (dropped:
@@ -475,10 +479,11 @@ print(word, addr, round(time.monotonic() - t0, 2))
 """
 HOST_PORT = 18080
 
-def host_pkts(w4, w6):
+def host_pkts(w4, w6, opted=True):
   """The FirewallPolicy of L21: per packet, the `host` pods may answer
   and reach the first web server's addresses, not on port 80, and
-  nothing else."""
+  nothing else, with `spec.hostNetwork: true` (`opted`); without it,
+  the same rules leave the hostNetwork pods it selects alone."""
   allow = [f"allow if pkt.dst_ip in [{w4}/32]\n"]
   if w6:
     allow.append(f"allow if pkt.dst_ip6 in [{w6}/128]\n")
@@ -489,6 +494,7 @@ def host_pkts(w4, w6):
       "namespaceSelector": {"matchLabels": {
         "kubernetes.io/metadata.name": "demo"}},
       "podSelector": {"matchLabels": {"role": "host"}},
+      **({"hostNetwork": True} if opted else {}),
       "policy": (
         "endpoints pods\n"
         "@tc_ingress(pods)\n"
@@ -505,6 +511,7 @@ HOST_PKTS_PARTIAL = {
     "namespaceSelector": {"matchLabels": {
       "kubernetes.io/metadata.name": "demo"}},
     "podSelector": {"matchLabels": {"role": "host"}},
+    "hostNetwork": True,
     "policy": (
       "endpoints pods\n"
       "@tc_ingress(pods)\n"
@@ -1258,12 +1265,23 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
     and all(d.get("name") == "evil.allowed.test" for d in dropped)
     and any("FirewallPolicy nodes-no-evil rule" in ln for ln in lines),
     f"states {states}; drops {lines[:2]}; " + detail)
+  # Each change in the datapath before the next is judged: /status says
+  # a policy is in force (or gone) as the pass takes it, and fd loads
+  # the bundle compiled with it seconds later on a busy node.
+  r0 = base.reloads(run)
   run.k("delete", "firewallpolicy", "nodes-no-evil")
+  base.wait("every node's fd loaded the bundle without it", lambda: all(
+    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
+    timeout=300, every=3)
 
+  r0 = base.reloads(run)
   run.k("apply", "-f", "-", stdin=json.dumps(HOST_PODS))
   base.wait("host-pods in force on every node", lambda: all(
     firewall_state(d, "host-pods") == "enforced"
     for d in agent_status(run).values()), timeout=300, every=3)
+  base.wait("every node's fd loaded it", lambda: all(
+    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
+    timeout=300, every=3)
   time.sleep(3)
   docs = agent_status(run)
   states = {n: firewall_state(d, "host-pods") for n, d in docs.items()}
@@ -1384,23 +1402,43 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
   run.k("apply", "-f", "-", stdin=json.dumps(srv))
   run.k("wait", "-n", "demo", "--for=condition=Ready", "pod/hostsrv-0",
         "--timeout=120s")
-  pkts = host_pkts(w4, w6 if has6 else "")
-  # /status says a policy is in force as soon as the node's pass takes
-  # it; the datapath has it once fd has loaded the bundle compiled with
-  # it, seconds later on a busy node: wait for both.
-  r0 = base.reloads(run)
-  run.k("apply", "-f", "-", stdin=json.dumps(pkts))
-  base.wait("host-pkts in force on every node", lambda: all(
-    firewall_state(d, "host-pkts") == "enforced"
-    for d in agent_status(run).values()), timeout=300, every=3)
-  base.wait("every node's fd loaded it", lambda: all(
-    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
-    timeout=300, every=3)
-  time.sleep(3)
-  states = {n: firewall_state(d, "host-pkts")
+
+  def put(doc):
+    # /status says a policy is in force as soon as the node's pass
+    # takes it; the datapath has it once fd has loaded the bundle
+    # compiled with it, seconds later on a busy node: wait for both.
+    r0 = base.reloads(run)
+    run.k("apply", "-f", "-", stdin=json.dumps(doc))
+    base.wait("host-pkts in force on every node", lambda: all(
+      firewall_state(d, "host-pkts") == "enforced"
+      for d in agent_status(run).values()), timeout=300, every=3)
+    base.wait("every node's fd loaded it", lambda: all(
+      n > r0.get(node, 0) for node, n in base.reloads(run).items()),
+      timeout=300, every=3)
+    time.sleep(3)
+    return {n: firewall_state(d, "host-pkts")
             for n, d in agent_status(run).items()}
-  ips = dual.node_addrs(run)
+
+  # Without spec.hostNetwork: the same rules leave the host pods alone,
+  # in force and not PARTIAL, and each agent says the field exists.
+  w6_ = w6 if has6 else ""
+  before = put(host_pkts(w4, w6_, opted=False))
   cases = []
+  for i in range(len(nodes)):
+    for f in fams:
+      cases += [
+        (f"without: host-{i} IPv{f} web:80", hello(
+          run, f"host-{i}", addr[f], f, "http:www.allowed.test"), "OK"),
+        (f"without: host-{i} IPv{f} web2:443", hello(
+          run, f"host-{i}", other[f], f, "www.allowed.test"), "OK"),
+      ]
+  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  unopted = explain_plain(run, pod_a, "pod demo/host-0", f"{w4}:80/tcp")
+  told = {n.split(":", 1)[0] for n in base.agent_lines(
+    run, "spec.hostNetwork: true puts them at the node's uplink")
+    if "FirewallPolicy host-pkts:" in n}
+  states = put(host_pkts(w4, w6_))
+  ips = dual.node_addrs(run)
   for i, node in enumerate(nodes):
     for f in fams:
       cases += [
@@ -1427,13 +1465,13 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
         run, f"tls-{len(nodes) - 1}", a, HOST_PORT), "OK"),
     ]
   name = ("L21. a pods block per packet selecting one hostNetwork pod of "
-          "two on each node: in force, its drops and default by the "
+          "two on each node: without spec.hostNetwork the pod untouched "
+          "and told; with it in force, its drops and default by the "
           "pod's cgroup at the uplink, the other pod and the node itself "
           "untouched, both families; a selected server answers from "
           "outside and from a pod; explain answers so; a block reading "
           "the source, and one of what is delivered, said PARTIAL")
   judge(results, name, cases)
-  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
   asked = {
     "host-0 web:80": explain_plain(run, pod_a, "pod demo/host-0",
                                    f"{w4}:80/tcp"),
@@ -1447,7 +1485,8 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
       run, pod_a, o4, f"pod demo/hostsrv-0:{HOST_PORT}/tcp"),
   }
   explained = (
-    asked["host-0 web:80"][0] == "dropped"
+    unopted[0] == "allowed"
+    and asked["host-0 web:80"][0] == "dropped"
     and asked["host-0 web:80"][1].startswith(
       "DROPPED by FirewallPolicy host-pkts, rule 1 (line 4: ")
     and asked["host-0 web2:443"][0] == "dropped"
@@ -1475,8 +1514,11 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
   ok, detail = results[name]
   results[name] = (
     ok and len(states) >= 2 and set(states.values()) == {"enforced"}
+    and set(before.values()) == {"enforced"} and told == set(nodes)
     and explained and said_ok,
-    f"states {states}; explain "
+    f"without the field: states {before}, told on {sorted(told)}, "
+    f"explain host-0 web:80 {unopted[0]}; with it: states {states}; "
+    "explain "
     + "; ".join(f"{k}: {v[0]} ({v[1][:90]})" for k, v in asked.items())
     + f"; partial {partial}; said "
     + "; ".join(f"{n}: {w[:300]}" for n, w in said.items())

@@ -60,6 +60,7 @@ def packets(name="agents-out", policy=PACKETS, **over):
   spec = {"namespaceSelector": {"matchLabels": {
             "kubernetes.io/metadata.name": "shop"}},
           "podSelector": {"matchLabels": {"app": "agent"}},
+          "hostNetwork": True,
           "policy": policy, "tables": {"ours": ["203.0.113.0/24"]}}
   spec.update(over)
   return firewall.FirewallPolicy(name, spec)
@@ -596,3 +597,107 @@ class TestExplain:
     assert rc == 0, doc["headline"]
     rc, doc = self._ask(c, "pod shop/agent", "pod other/sshd:22/tcp")
     assert rc == 1 and "FirewallPolicy agents-out" in doc["headline"]
+
+def _without(policy=PACKETS, **over):
+  """`packets` without spec.hostNetwork: as every policy before it."""
+  pol = packets(policy=policy, **over)
+  pol.spec.pop("hostNetwork")
+  return pol
+
+class TestWithoutTheField:
+  """spec.hostNetwork is the opt-in: without it a policy's per-packet
+  rules leave the hostNetwork pods it selects to the node, as through
+  0.18, and the agent says once that the field exists."""
+
+  def test_nothing_of_its_per_packet_rules_is_at_the_uplink(self):
+    p = _plan(_cluster(_without()))
+    assert "pkt.cgroup" not in p.text
+    assert p.firewall_partial == {}
+    assert not p.cgroup_wants
+    up_in = tl._block(p.text, "tc_ingress", "uplink")
+    assert up_in.split("\n")[-1] == "allow"
+    assert "pkt.to_box" not in up_in
+    # The text is what it is with no hostNetwork pod at all.
+    c = _cluster(_without())
+    for k in ("shop/agent", "shop/other"):
+      del c.pods[k]
+    assert _plan(c).text == p.text
+
+  def test_the_agent_says_the_field_exists(self):
+    p = _plan(_cluster(_without()))
+    assert [w for w in p.warnings if "spec.hostNetwork" in w] == [
+      "FirewallPolicy agents-out: its rules that decide every packet "
+      "(lines 10, 12) do not apply to the hostNetwork pod it selects on "
+      "this node (shop/agent), whose packets cross no veth; "
+      "spec.hostNetwork: true puts them at the node's uplink for those "
+      "pods"]
+    # Not where it selects none here, nor for a block that only allows.
+    assert not [w for w in _plan(_cluster(_without(), node="n2")).warnings
+                if "spec.hostNetwork" in w]
+
+  def test_what_it_cannot_read_for_the_pod_is_not_partial(self):
+    pol = _without(policy=textwrap.dedent("""\
+      endpoints pods
+      @tc_ingress(pods)
+      drop if pkt.src_ip in 10.244.9.0/24
+      @tc_egress(pods)
+      drop if pkt.proto == tcp and pkt.dst_port == 22
+      """), tables={})
+    p = _plan(_cluster(pol))
+    assert p.firewall_partial == {}
+    said = [w for w in p.warnings if "spec.hostNetwork" in w]
+    assert len(said) == 1 and "(lines 3, 5)" in said[0]
+
+  def test_its_rules_by_name_decide_the_pod_without_it(self):
+    pol = _without(policy=textwrap.dedent("""\
+      endpoints pods
+      @tc_ingress(pods)
+      allow if conntrack(pkt).state in [established, related] and not l7
+      drop if pkt.proto == tcp and pkt.dst_port == 25
+      drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni == "x.test"
+      """), tables={})
+    p = _plan(_cluster(pol))
+    assert p.firewall_partial == {}
+    assert _cg_lines(p.text) == [
+      f"drop if pkt.cgroup in {tf.checked(pol).cgroup_table()} and "
+      '(pkt.proto == tcp and pkt.dst_port == 443 and tls.sni == "x.test")']
+
+  def test_the_datapath_leaves_the_pods_packets(self, tmp_path):
+    p = _plan(_cluster(_without()), l7=False)
+    steps = [
+      ("the pod's SYN to 25 passes", _syn("203.0.113.9", 25), "allow",
+       None, None),
+      ("and to an address not ours", _syn("198.51.100.7", 443, 41001),
+       "allow", None, None),
+    ]
+    path = tmp_path / "node.pkt"
+    path.write_text(tn._node_case(p, steps,
+                                  socket_cgroups=(200, AGENT_CG, 300),
+                                  box_addresses=["172.18.0.2"]))
+    tl._run(path)
+
+  def test_explain_from_the_pod_is_the_nodes(self):
+    rc, doc = TestExplain()._ask(_cluster(_without()), "pod shop/agent",
+                                 "203.0.113.9:25/tcp")
+    assert rc == 0 and doc["verdict"] == "allowed", doc["headline"]
+
+  @pytest.mark.parametrize("value,said", [
+    ("yes", "spec.hostNetwork is true or false, not 'yes'"),
+    (1, "spec.hostNetwork is true or false, not 1"),
+  ])
+  def test_the_field_is_a_boolean(self, value, said):
+    c = firewall.check(packets(hostNetwork=value))
+    assert not c.ok and said in c.error
+
+  def test_the_field_needs_a_pods_block(self):
+    c = firewall.check(firewall.FirewallPolicy("up", {
+      "hostNetwork": True, "policy": textwrap.dedent("""\
+        endpoints uplink
+        @tc_egress(uplink)
+        drop if pkt.proto == tcp and pkt.dst_port == 23
+        """)}))
+    assert not c.ok and "spec.hostNetwork with no `pods` block" in c.error
+
+  def test_it_changes_the_digest(self):
+    assert (tf.checked(packets()).digest
+            != tf.checked(_without()).digest)

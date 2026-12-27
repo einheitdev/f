@@ -206,21 +206,20 @@ class TestHostNetwork:
     assert f"table {e.cgroup_table()} {{\n  kind = cgroup\n" in p.text
     up = _uplink_egress(p.text)
     lines = [ln for ln in up.split("\n") if ln.startswith("drop if")]
-    # Its rule above the rules by name, as the veth reads it, among the
-    # FirewallPolicies' rules of the hook; then its rules by name.
-    held = ("(pkt.proto == tcp and pkt.dst_port == 443) or "
-            "(pkt.proto == tcp and pkt.dst_port == 80)")
     assert lines == [
-      f"drop if pkt.cgroup in {e.cgroup_table()} and not (conntrack(pkt)"
-      f".state in [ established , related ] and not ({held})) and not "
-      "(pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == udp and "
-      "pkt.dst_port == 443)",
       f"drop if pkt.cgroup in {e.cgroup_table()} and "
       "not (pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == tcp and "
       f"pkt.dst_port == 443 and tls.sni in {e.prefix}_blocked)",
       f"drop if pkt.cgroup in {e.cgroup_table()} and "
       "not (pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == tcp and "
       "pkt.dst_port == 80 and http.host ends_with \".tiktok.com\")"]
+    # Its rule that decides every packet (UDP 443) is not the pod's
+    # without spec.hostNetwork, and the agent says the field exists.
+    assert [w for w in p.warnings if "spec.hostNetwork" in w] == [
+      "FirewallPolicy no-tiktok: its rules that decide every packet "
+      "(line 12) do not apply to the hostNetwork pod it selects on this "
+      "node (shop/agent), whose packets cross no veth; spec.hostNetwork: "
+      "true puts them at the node's uplink for those pods"]
     # Its rules by name stay in force for the other pods.
     assert p.tables[f"{e.prefix}_l7src"] == {"10.244.1.11/32"}
     # And the text compiles: the uplink's program reads the table.
@@ -306,22 +305,11 @@ class TestHostNetwork:
     assert "pkt.cgroup" not in _hostnet_plan(c).text
 
   def test_beside_no_layer_7_it_is_said(self):
-    # Its rules by name are in force nowhere on the node; its rule that
-    # decides every packet is, for the pod too.
     c = self._with_host_pod(tl.tiktok())
     p = _hostnet_plan(c, l7=False)
     why = p.firewall_partial["no-tiktok"]
     assert "it has no Layer 7" in why
-    assert "hostNetwork" not in why
-    e = tf.checked(tl.tiktok())
-    up = _uplink_egress(p.text)
-    assert [ln for ln in up.split("\n") if "pkt.cgroup" in ln] == [
-      f"drop if pkt.cgroup in {e.cgroup_table()} and not (conntrack(pkt)"
-      ".state in [ established , related ] and not ((pkt.proto == tcp and "
-      "pkt.dst_port == 443) or (pkt.proto == tcp and pkt.dst_port == 80))"
-      ") and not (pkt.dst_ip in 10.0.0.0/8) and (pkt.proto == udp and "
-      "pkt.dst_port == 443)"]
-    assert "tls.sni" not in up
+    assert "pkt.cgroup" not in p.text
 
   def test_past_the_parks_bits_the_rest_are_said(self, monkeypatch):
     monkeypatch.setattr(translate, "HOSTNET_POLICIES_MAX", 2)
@@ -330,12 +318,7 @@ class TestHostNetwork:
     assert list(p.firewall_partial) == ["p2"]
     assert "as many as the uplink's park has a bit of its copies for" in (
       p.firewall_partial["p2"])
-    # Its rule that decides every packet is no copy's: it stays.
-    assert p.text.count("kind = cgroup") == 3
-    up = _uplink_egress(p.text)
-    e = tf.checked(tl.tiktok("p2"))
-    assert f"pkt.cgroup in {e.cgroup_table()} and not (conntrack" in up
-    assert f"tls.sni in {e.prefix}_blocked" not in up
+    assert p.text.count("kind = cgroup") == 2
 
   def test_past_the_maps_the_last_are_said(self, monkeypatch):
     # The uplink's program over MAPS_MAX: the last policies by name are
