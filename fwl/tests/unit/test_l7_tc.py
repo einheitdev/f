@@ -761,8 +761,10 @@ class TestTheTunnel:
     src = _emit(p, "overlay", "tc_egress")
     assert "fwl_l7_own(ctx) && (" in src
     assert "fwl_l7a == TC_ACT_SHOT ? fwl_l7_consume() : fwl_l7a" in src
-    # f-l7's own packets are given their key, never judged.
-    assert "if (fwl_l7_marked(ctx)) return fwl_tun_out(ctx);" in src
+    # f-l7's own packets are given their key, never judged, and lose
+    # the link guard's bit first.
+    assert ("if (fwl_l7_marked(ctx)) {\n    fwl_tun_unlink(ctx);\n"
+            "    return fwl_tun_out(ctx);\n  }") in src
 
   def test_the_ingress_lets_its_own_rst_by_before_the_checks(self):
     p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
@@ -773,6 +775,33 @@ class TestTheTunnel:
   def test_without_a_park_the_ingress_is_as_it_was(self):
     p = _analyze(_TUNNEL.replace("{egress}", "allow\n"))
     assert "fwl_tun_own_rst" not in _emit(p, "overlay", "tc_ingress")
+
+  @_SKIP_NO_BPF
+  def test_a_frame_of_f_l7s_leaves_without_the_guards_bit(self):
+    """The device's envelope keeps the mark: with the link guard's bit
+    on it, the guard at the uplink would take the envelope for one of
+    f-l7's frames and refuse it (`no_link`)."""
+    link = 0x20000000
+    p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
+    src = _emit(p, "overlay", "tc_egress")
+    node = re.search(r"return (fwl_tbl_\d+)_ident_v4\(addr\);", src)
+    with l7_bench.L7Bench(src) as b:
+      for prefix, plen, addr in (("172.18.0.2", 32, "172.18.0.2"),
+                                 ("10.244.1.0", 24, "172.18.0.3")):
+        b.map_put(node.group(1),
+                  struct.pack("<I", plen) + socket.inet_aton(prefix),
+                  struct.pack("<I", struct.unpack(
+                    "!I", socket.inet_aton(addr))[0]))
+      _mark(b)
+      b.map_put(l7_abi.CFG_MAP, struct.pack("<I", l7_abi.CFG_LINK_MARK),
+                struct.pack("<Q", link))
+      frame = l7_bench.frame("172.18.0.2", "10.244.1.10", 40000, 443,
+                             seq=2, flags="PA", payload=HELLO)
+      act, _, mark = b.run_skb(frame, mark=MARK | link)
+      assert act == XdpAction.PASS and mark == MARK
+      # Unmarked, the same segment of a flow never seen is held.
+      act, _, mark = b.run_skb(frame, mark=link)
+      assert mark == link
 
   @_SKIP_NO_BPF
   def test_only_a_marked_packet_with_no_key_goes_on(self):

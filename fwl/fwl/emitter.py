@@ -7486,6 +7486,16 @@ static __always_inline int fwl_tun_own_rst(struct __sk_buff *ctx) {
 
 _TUN_RST_CALL = "  if (fwl_tun_own_rst(ctx)) return TC_ACT_OK;\n"
 
+# The link guard's bit off a marked packet at a tunnel's @tc_egress
+# (`l7park`'s link guard, fd.yaml `l7.link_mark` in `fwl_l7_cfg`).
+_TUN_UNLINK_HELPER = f"""\
+static __always_inline void fwl_tun_unlink(struct __sk_buff *ctx) {{
+  __u32 k = {l7_abi.CFG_LINK_MARK};
+  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  if (m && *m) ctx->mark &= ~(__u32)*m;
+}}
+"""
+
 
 def tun_stat_names(c_source: str) -> dict[int, str]:
   """Slot -> name for `fwl_tun_stats`, read off the emitted #defines."""
@@ -14278,6 +14288,17 @@ def _emit_zone_source(
     # Before the prelude, whose own early ends would otherwise judge
     # the packet; through the hook's translation, as every pass.
     l7_skip = l7park.EGRESS_SKIP
+    if tun_zone is not None:
+      # A frame f-l7 sent into the tunnel's device by its packet socket
+      # carries the link guard's bit, and the device's envelope keeps
+      # the mark: the guard at the uplink would read the envelope as
+      # one of f-l7's frames, find no link of its tuple, and refuse it
+      # (`no_link`). The guard at this device has let the frame by;
+      # the bit goes before the key.
+      l7_skip = l7_skip.replace(
+        "return XDP_PASS;", "{\n    fwl_tun_unlink(ctx);\n"
+        "    return XDP_PASS;\n  }")
+      route_helpers += _TUN_UNLINK_HELPER
     if route_out is not None:
       l7_skip = route_out(l7_skip)
     tc_pull += l7_skip
