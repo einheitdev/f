@@ -129,7 +129,23 @@ host network.
       first moment, 20 ms apart for 8 s: not one connection reaches the
       web server (the
       agent writes the pod's cgroup into the table as kubelet makes it,
-      before the runtime starts the container), and they are reset.
+      before the runtime starts the container), and they are reset;
+  L21. a FirewallPolicy `host-pkts` whose pods block decides per packet
+      (established flows allowed, TCP 80 dropped, the first web server's
+      addresses allowed, `default drop`) and selects the `host` pods
+      (docs/kubernetes.md, "hostNetwork pods by name") is in force on
+      every node, not PARTIAL: from the `host` pod on each node, both
+      families, the first web server is reached on 443 and not on 80,
+      and the second, which it does not allow, not at all (dropped:
+      the connection times out); from the `hostb` pod beside it, and
+      from the node itself, the second web server is reached; a
+      `hostsrv` pod it selects on the first node, serving on the host
+      network, is reached from outside the cluster (the second web
+      server's container) and from a pod on the other node, both
+      families: its answers leave by the uplink as established;
+      `f-agent explain` answers so; and a policy whose pods block reads
+      the sender's address and has a @tc_egress(pods) block is
+      PARTIAL on every node, saying both.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -413,6 +429,95 @@ time.sleep(1e9)
 # once on each node.
 STARTUP_S = 8
 STARTUP_PODS = 3
+
+# L21's server: a hostNetwork pod `host-pkts` selects, answering "ok"
+# to whatever it reads first, on argv[1], both families on one socket.
+ECHO = r"""
+import socket, sys, threading
+def serve(c):
+  try:
+    c.settimeout(5)
+    c.recv(100)
+    c.sendall(b"ok\n")
+  except OSError:
+    pass
+  finally:
+    c.close()
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", int(sys.argv[1])))
+s.listen(64)
+while True:
+  c, _ = s.accept()
+  threading.Thread(target=serve, args=(c,), daemon=True).start()
+"""
+
+# Its client: argv address and port. Prints OK (answered), BAD, RST,
+# TIMEOUT or NOCONN, the address and the seconds it took.
+KNOCK = r"""
+import socket, sys, time
+addr, port = sys.argv[1], int(sys.argv[2])
+t0 = time.monotonic()
+s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET)
+s.settimeout(3)
+try:
+  s.connect((addr, port))
+  s.sendall(b"hi")
+  word = "OK" if s.recv(10).startswith(b"ok") else "BAD"
+except ConnectionResetError:
+  word = "RST"
+except socket.timeout:
+  word = "TIMEOUT"
+except OSError:
+  word = "NOCONN"
+print(word, addr, round(time.monotonic() - t0, 2))
+"""
+HOST_PORT = 18080
+
+def host_pkts(w4, w6):
+  """The FirewallPolicy of L21: per packet, the `host` pods may answer
+  and reach the first web server's addresses, not on port 80, and
+  nothing else."""
+  allow = [f"allow if pkt.dst_ip in [{w4}/32]\n"]
+  if w6:
+    allow.append(f"allow if pkt.dst_ip6 in [{w6}/128]\n")
+  return {
+    "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+    "metadata": {"name": "host-pkts"},
+    "spec": {
+      "namespaceSelector": {"matchLabels": {
+        "kubernetes.io/metadata.name": "demo"}},
+      "podSelector": {"matchLabels": {"role": "host"}},
+      "policy": (
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "allow if conntrack(pkt).state in [established, related]\n"
+        "drop if pkt.proto == tcp and pkt.dst_port == 80\n"
+        + "".join(allow) + "default drop\n")}}
+
+# L21's PARTIAL policy: a pods block that reads the sender's address,
+# and one of what is delivered to the pods.
+HOST_PKTS_PARTIAL = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+  "metadata": {"name": "host-pkts-partial"},
+  "spec": {
+    "namespaceSelector": {"matchLabels": {
+      "kubernetes.io/metadata.name": "demo"}},
+    "podSelector": {"matchLabels": {"role": "host"}},
+    "policy": (
+      "endpoints pods\n"
+      "@tc_ingress(pods)\n"
+      "drop if pkt.src_ip in [10.99.0.0/16]\n"
+      "@tc_egress(pods)\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 9\n")}}
+HOST_PKTS_SAID = (
+  "its rules of @tc_ingress(pods) (line 3) do not decide the "
+  "connections of the hostNetwork pod",
+  "line 3 reads the sender's address, which for a hostNetwork pod is "
+  "the node's",
+  "its rules of @tc_egress(pods) (line 5) do not decide what is "
+  "delivered to the hostNetwork pod")
 
 # The FirewallPolicy of L18: the node's own connections, by name.
 NODES_NO_EVIL = {
@@ -1106,9 +1211,11 @@ def firewall_scenario(run, results, nodes, has6):
                 for p, n in want.items()) for ln in lines),
     f"names {names}; lines {lines[:4]}")
 
-def node_scenario(run, results, docker, nodes, web, has6, image):
-  """L18-L20: the node's own connections by name, and a hostNetwork
-  pod's by its policy, from its start."""
+def node_scenario(run, results, docker, nodes, web, has6, image,
+                  names=None):
+  """L18-L21: the node's own connections by name, a hostNetwork pod's
+  by its policy, from its start, and per packet. `names`: the web
+  servers' containers (web_names)."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -1204,8 +1311,176 @@ def node_scenario(run, results, docker, nodes, web, has6, image):
     f"states {states}; drops {lines[:2]}; explain "
     + "; ".join(f"{s} {n}: {v[0]} ({v[1][:90]})"
                 for (s, n), v in asked.items()) + "; " + detail)
+  packets_scenario(run, results, docker, nodes, web, has6, image,
+                   names or web_names(run.cluster))
   startup_scenario(run, results, nodes, w4, image)
   run.k("delete", "firewallpolicy", "host-pods")
+
+def knock(run, pod, addr, port):
+  """(word, address, seconds) of KNOCK in pod demo/<pod>."""
+  ok, out = dual.in_pod(run, pod, "python3", "-c", KNOCK, addr, str(port))
+  words = (out or "").split()
+  if not ok or not words:
+    return ("ERROR", "", 0.0)
+  return (words[0], words[1] if len(words) > 2 else "",
+          float(words[-1]) if len(words) > 1 else 0.0)
+
+def knock_from(docker, container, addr, port):
+  """KNOCK from a container on kind's network, outside the cluster."""
+  r = subprocess.run([docker, "exec", container, "python3", "-c", KNOCK,
+                      addr, str(port)], capture_output=True, text=True,
+                     check=False)
+  words = (r.stdout or "").split()
+  if r.returncode or not words:
+    return ("ERROR", "", 0.0)
+  return (words[0], words[1] if len(words) > 2 else "",
+          float(words[-1]) if len(words) > 1 else 0.0)
+
+def explain_plain(run, f_pod, src, dst, tries=3):
+  """(verdict, headline) of `f-agent explain --from <src> --to <dst>` in
+  f pod `f_pod`'s agent; ("ERROR", what it said) when it does not
+  answer `tries` times, a second apart."""
+  said = ""
+  for _ in range(tries):
+    r = subprocess.run(
+      [run.kubectl, "exec", "-n", "kube-system", f_pod, "-c", "agent", "--",
+       "f-agent", "explain", "--from", *src.split(), "--to", *dst.split(),
+       "--json"],
+      capture_output=True, text=True, env=run.env(), check=False)
+    try:
+      doc = json.loads(r.stdout)
+      return (doc.get("verdict", ""), doc.get("headline", ""))
+    except ValueError:
+      said = (r.stderr or r.stdout or "")[-200:]
+      time.sleep(1)
+  return ("ERROR", said)
+
+def firewall_reason(doc, name):
+  """The reason an agent's /status gives for FirewallPolicy `name` not
+  in force as written, "" when it is."""
+  for r in (doc.get("firewall") or {}).get("refused") or ():
+    if r.get("name") == name:
+      return r.get("reason") or ""
+  return ""
+
+def packets_scenario(run, results, docker, nodes, web, has6, image, names):
+  """L21: a pods block's per-packet rules on the hostNetwork pods it
+  selects."""
+  fams = (4, 6) if has6 else (4,)
+  w4, w6 = web["l7-web"]
+  o4, o6 = web["l7-web2"]
+  addr = {4: w4, 6: w6}
+  other = {4: o4, 6: o6}
+  srv = {"apiVersion": "v1", "kind": "Pod",
+         "metadata": {"name": "hostsrv-0", "namespace": "demo",
+                      "labels": {"role": "host"}},
+         "spec": {"nodeName": nodes[0], "hostNetwork": True,
+                  "tolerations": [{"operator": "Exists"}],
+                  "terminationGracePeriodSeconds": 1,
+                  "containers": [{"name": "c", "image": image,
+                                  "imagePullPolicy": "Never",
+                                  "command": ["python3", "-c", ECHO,
+                                              str(HOST_PORT)]}]}}
+  run.k("apply", "-f", "-", stdin=json.dumps(srv))
+  run.k("wait", "-n", "demo", "--for=condition=Ready", "pod/hostsrv-0",
+        "--timeout=120s")
+  pkts = host_pkts(w4, w6 if has6 else "")
+  # /status says a policy is in force as soon as the node's pass takes
+  # it; the datapath has it once fd has loaded the bundle compiled with
+  # it, seconds later on a busy node: wait for both.
+  r0 = base.reloads(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(pkts))
+  base.wait("host-pkts in force on every node", lambda: all(
+    firewall_state(d, "host-pkts") == "enforced"
+    for d in agent_status(run).values()), timeout=300, every=3)
+  base.wait("every node's fd loaded it", lambda: all(
+    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
+    timeout=300, every=3)
+  time.sleep(3)
+  states = {n: firewall_state(d, "host-pkts")
+            for n, d in agent_status(run).items()}
+  ips = dual.node_addrs(run)
+  cases = []
+  for i, node in enumerate(nodes):
+    for f in fams:
+      cases += [
+        (f"host-{i} IPv{f} web:443", hello(run, f"host-{i}", addr[f], f,
+                                           "www.allowed.test"), "OK"),
+        (f"host-{i} IPv{f} web:80", hello(run, f"host-{i}", addr[f], f,
+                                          "http:www.allowed.test"),
+         "NOCONN"),
+        (f"host-{i} IPv{f} web2:443", hello(run, f"host-{i}", other[f], f,
+                                            "www.allowed.test"), "NOCONN"),
+        (f"hostb-{i} IPv{f} web2:443", hello(run, f"hostb-{i}", other[f],
+                                             f, "www.allowed.test"), "OK"),
+        (f"node {i} IPv{f} web2:443", node_hello(
+          run, docker, node, other[f], f, "www.allowed.test"), "REACHED"),
+      ]
+  for f in fams:
+    a = ips[nodes[0]].get(str(f))
+    if not a:
+      continue
+    cases += [
+      (f"outside -> hostsrv-0 IPv{f}", knock_from(
+        docker, names["l7-web2"], a, HOST_PORT), "OK"),
+      (f"tls-{len(nodes) - 1} -> hostsrv-0 IPv{f}", knock(
+        run, f"tls-{len(nodes) - 1}", a, HOST_PORT), "OK"),
+    ]
+  name = ("L21. a pods block per packet selecting one hostNetwork pod of "
+          "two on each node: in force, its drops and default by the "
+          "pod's cgroup at the uplink, the other pod and the node itself "
+          "untouched, both families; a selected server answers from "
+          "outside and from a pod; explain answers so; a block reading "
+          "the source, and one of what is delivered, said PARTIAL")
+  judge(results, name, cases)
+  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  asked = {
+    "host-0 web:80": explain_plain(run, pod_a, "pod demo/host-0",
+                                   f"{w4}:80/tcp"),
+    "host-0 web2:443": explain_plain(run, pod_a, "pod demo/host-0",
+                                     f"{o4}:443/tcp"),
+    "host-0 web:443": explain_plain(run, pod_a, "pod demo/host-0",
+                                    f"{w4}:443/tcp"),
+    "hostb-0 web2:443": explain_plain(run, pod_a, "pod demo/hostb-0",
+                                      f"{o4}:443/tcp"),
+    "outside -> hostsrv-0": explain_plain(
+      run, pod_a, o4, f"pod demo/hostsrv-0:{HOST_PORT}/tcp"),
+  }
+  explained = (
+    asked["host-0 web:80"][0] == "dropped"
+    and asked["host-0 web:80"][1].startswith(
+      "DROPPED by FirewallPolicy host-pkts, rule 1 (line 4: ")
+    and asked["host-0 web2:443"][0] == "dropped"
+    and "FirewallPolicy host-pkts, its default" in asked[
+      "host-0 web2:443"][1]
+    and asked["host-0 web:443"][0] == "allowed"
+    and asked["hostb-0 web2:443"][0] == "allowed"
+    and asked["outside -> hostsrv-0"][0] == "allowed")
+  run.k("apply", "-f", "-", stdin=json.dumps(HOST_PKTS_PARTIAL))
+  base.wait("host-pkts-partial decided on every node", lambda: all(
+    firewall_state(d, "host-pkts-partial") != "absent"
+    for d in agent_status(run).values()), timeout=300, every=3)
+  time.sleep(3)
+  docs = agent_status(run)
+  said = {n: firewall_reason(d, "host-pkts-partial")
+          for n, d in docs.items()}
+  partial = ({n: firewall_state(d, "host-pkts-partial")
+              for n, d in docs.items()})
+  said_ok = len(said) >= 2 and all(
+    st == "partial" and all(w in said[n] for w in HOST_PKTS_SAID)
+    for n, st in partial.items())
+  run.k("delete", "firewallpolicy", "host-pkts-partial", "host-pkts")
+  run.k("delete", "pod", "-n", "demo", "hostsrv-0", "--wait=false",
+        check=False)
+  ok, detail = results[name]
+  results[name] = (
+    ok and len(states) >= 2 and set(states.values()) == {"enforced"}
+    and explained and said_ok,
+    f"states {states}; explain "
+    + "; ".join(f"{k}: {v[0]} ({v[1][:90]})" for k, v in asked.items())
+    + f"; partial {partial}; said "
+    + "; ".join(f"{n}: {w[:300]}" for n, w in said.items())
+    + "; " + detail)
 
 def explain_sni(run, f_pod, src, dst, sni):
   """(verdict, headline) of `f-agent explain --from pod <src> --to <dst>
@@ -1413,6 +1688,9 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster and the web servers at the end")
   ap.add_argument("--docker", default="docker")
+  ap.add_argument("--node-only", action="store_true",
+                  help="run L18-L21 alone (the node's own connections and "
+                  "the hostNetwork pods'), to look at them again")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
@@ -1457,11 +1735,12 @@ def main():
     web = web_servers(run, args.docker, compiler, web_names(args.name))
     has6 = bool(web["l7-web"][1]) and "6" in srv
     corefile(run, web, (srv.get("4"), srv.get("6")))
-    scenario(run, results, args.docker, web, nodes, has6)
-    seccomp_check(run, results)
-    firewall_scenario(run, results, nodes, has6)
+    if not args.node_only:
+      scenario(run, results, args.docker, web, nodes, has6)
+      seccomp_check(run, results)
+      firewall_scenario(run, results, nodes, has6)
     node_scenario(run, results, args.docker, nodes, web, has6,
-                  args.compiler_image)
+                  args.compiler_image, web_names(args.name))
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -1472,7 +1751,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 20
+  ok = len(results) == (4 if args.node_only else 21)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
