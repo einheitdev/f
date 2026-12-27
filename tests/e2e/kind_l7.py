@@ -38,6 +38,10 @@ transcript:
       line) with the name, and the allowed names `f-agent flows`;
   L9. strict reverse-path filtering on every node (rp_filter 1 on all,
       default and eth0, inside the kind nodes): L2 and L4 still pass;
+      with the tunnel the nodes then get back what they had: a node's
+      own connection to another node's pod, and a pod's to a node's
+      address, are answered by the underlay, which strict filtering
+      refuses over IPv4 (L21 and L23 use those paths);
   L10. f-l7 killed: it comes back, connects to fd again, and decides as
       before;
   L15. HTTP/3's first packets (QUIC Initials) on UDP 443, which the
@@ -578,6 +582,9 @@ while time.time() < end and fail is None:
   time.sleep(0.05)
 print(json.dumps({"first_fail": fail, "last_ok": last_ok, "tries": n}))
 """
+
+# The interfaces whose reverse-path filtering L9 makes strict.
+RP_KEYS = ("all", "default", "eth0")
 
 # How long after a node's /status says a FirewallPolicy in force its
 # first drop may come: the probe's period and timeout, and the kubectl
@@ -1311,8 +1318,8 @@ def judge(results, name, cases):
   results[name] = (ok, "; ".join(detail))
 
 
-def scenario(run, results, docker, web, nodes, has6):
-  """L1-L10."""
+def scenario(run, results, docker, web, nodes, has6, routing="native"):
+  """L1-L10. `routing`: the cluster's (`L9`'s restore)."""
   a = "tls-0"
   b = f"tls-{len(nodes) - 1}"
   fams = (4, 6) if has6 else (4,)
@@ -1427,8 +1434,12 @@ def scenario(run, results, docker, web, nodes, has6):
     and "www.allowed.test" in allowed,
     f"drop names {named}; lines {lines}; flow names {allowed}")
 
+  before = {(node, k): subprocess.run(
+    [docker, "exec", node, "sysctl", "-n", f"net.ipv4.conf.{k}.rp_filter"],
+    capture_output=True, text=True, check=False).stdout.strip()
+    for node in nodes for k in RP_KEYS}
   for node in nodes:
-    for k in ("all", "default", "eth0"):
+    for k in RP_KEYS:
       subprocess.run([docker, "exec", node, "sysctl", "-qw",
                       f"net.ipv4.conf.{k}.rp_filter=1"], check=False)
   rp = {n: subprocess.run([docker, "exec", n, "sysctl", "-n",
@@ -1444,9 +1455,23 @@ def scenario(run, results, docker, web, nodes, has6):
     cases.append((f"{a} -> srv IPv{f}", hello(
       run, a, "in.allowed.test", f, "in.allowed.test"), "OK"))
   judge(results, "L9. strict reverse-path filtering on the nodes", cases)
+  restored = ""
+  if routing == "tunnel":
+    # Through the tunnel a node's own connection to another node's pod
+    # leaves by the tunnel's device and is answered by the underlay (the
+    # other node routes the node's address there), and a pod's to the
+    # node's address arrives by it: strict reverse-path filtering drops
+    # both over IPv4 (the node's route to the pod is the device). Not
+    # f's to decide here: what L18-L23 check of those paths needs them
+    # answered, so the nodes get back what they had.
+    for (node, k), v in before.items():
+      if v:
+        subprocess.run([docker, "exec", node, "sysctl", "-qw",
+                        f"net.ipv4.conf.{k}.rp_filter={v}"], check=False)
+    restored = f"; then back to {sorted(set(before.values()))} (tunnel)"
   results["L9. strict reverse-path filtering on the nodes"] = (
     results["L9. strict reverse-path filtering on the nodes"][0],
-    f"rp_filter {rp}; "
+    f"rp_filter {rp}{restored}; "
     + results["L9. strict reverse-path filtering on the nodes"][1])
 
   pid = subprocess.run([docker, "exec", nodes[0], "pgrep", "-x", "f-l7"],
@@ -2372,7 +2397,8 @@ def main():
       names_scenario(run, results, nodes, web)
     else:
       if not args.node_only:
-        scenario(run, results, args.docker, web, nodes, has6)
+        scenario(run, results, args.docker, web, nodes, has6,
+                 routing=args.routing)
         seccomp_check(run, results)
         firewall_scenario(run, results, nodes, has6)
         names_scenario(run, results, nodes, web)
