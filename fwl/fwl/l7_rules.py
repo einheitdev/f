@@ -935,18 +935,17 @@ def _check_tc_egress(program: ast.Program, zp: ast.ZoneProgram,
   Kubernetes node's processes and hostNetwork pods, out of its
   uplink), which enter f's view at that hook and no earlier. What the
   hook sees of anything else (a forwarded packet, which has no socket)
-  is not held, and every L7 rule is false for it. A zone whose
-  @tc_egress encapsulates (a tunnel's), or whose program is fixed (a
-  handoff's), is refused; so is a zone that holds at its @tc_ingress
-  as well (one zone, one ruleset for f-l7) and a `proxy to` there (a
-  connection of the box's own is not handed to a proxy by the box)."""
+  is not held, and every L7 rule is false for it. A tunnel's zone holds
+  there too: the box's own connections to other nodes' pods leave by
+  it, and the park reads them before the key is set (a forwarded pod's
+  packet inside has no socket and was held where it entered). A zone
+  whose program is fixed (a handoff's) is refused; so is a zone that
+  holds at its @tc_ingress as well (one zone, one ruleset for f-l7)
+  and a `proxy to` there (a connection of the box's own is not handed
+  to a proxy by the box)."""
   e = _endpoints_decl(program, zp.zone_name)
   why = None
-  if e is not None and e.is_tunnel:
-    why = ("is a tunnel's: its @tc_egress encapsulates what the stack "
-           "routes into it, and the flows inside were held where they "
-           "entered")
-  elif e is not None and e.is_handoff:
+  if e is not None and e.is_handoff:
     why = "is a handoff's, whose programs are fixed"
   elif any(p is not zp and p.zone_name == zp.zone_name
            and p.hook.kind == ast.HOOK_TC_INGRESS

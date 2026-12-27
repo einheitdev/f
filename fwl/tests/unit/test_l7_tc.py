@@ -729,6 +729,67 @@ class TestTheMark:
       assert got.ip_csum_ok and got.tcp_csum_ok
 
 
+_TUNNEL = """\
+table nodes {
+  kind = cidr4
+  value = ipv4
+  max = 16
+  source = "/var/lib/f/tables/nodes.txt"
+  writable = true
+}
+endpoints pods
+endpoints overlay { tunnel = nodes }
+
+@tc_ingress(overlay)
+redirect to pods
+
+@tc_egress(overlay)
+{egress}
+"""
+
+
+class TestTheTunnel:
+  """The park at a tunnel zone's @tc_egress (the box's own connections
+  to other nodes' pods), and what its device's @tc_ingress then lets
+  by: the fail-closed RST to the box's socket, put into the device's
+  ingress with f-l7's mark and no key."""
+
+  HOLDS = 'drop if pkt.dst_port == 443 and tls.sni == "a.example"\nallow\n'
+
+  def test_the_park_sits_before_the_key(self):
+    p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
+    src = _emit(p, "overlay", "tc_egress")
+    assert "fwl_l7_own(ctx) && (" in src
+    assert "fwl_l7a == TC_ACT_SHOT ? fwl_l7_consume() : fwl_l7a" in src
+    # f-l7's own packets are given their key, never judged.
+    assert "if (fwl_l7_marked(ctx)) return fwl_tun_out(ctx);" in src
+
+  def test_the_ingress_lets_its_own_rst_by_before_the_checks(self):
+    p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
+    body = _emit(p, "overlay", "tc_ingress")
+    main = body[body.index("int fwl_tc_ingress("):]
+    assert main.index("fwl_tun_own_rst(ctx)") < main.index("fwl_tun_in(ctx)")
+
+  def test_without_a_park_the_ingress_is_as_it_was(self):
+    p = _analyze(_TUNNEL.replace("{egress}", "allow\n"))
+    assert "fwl_tun_own_rst" not in _emit(p, "overlay", "tc_ingress")
+
+  @_SKIP_NO_BPF
+  def test_only_a_marked_packet_with_no_key_goes_on(self):
+    p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
+    with l7_bench.L7Bench(_emit(p, "overlay", "tc_ingress")) as b:
+      rst = l7_bench.frame(S4, C4, 443, 40100, seq=5, flags="R")
+      # A packet of the device's has a key; one without is refused,
+      # marked or not, until fwd has written f-l7's mark.
+      assert b.run_skb(rst)[0] == XdpAction.DROP
+      assert b.run_skb(rst, mark=MARK)[0] == XdpAction.DROP
+      _mark(b)
+      assert b.run_skb(rst)[0] == XdpAction.DROP
+      assert b.run_skb(rst, mark=0x5)[0] == XdpAction.DROP
+      act, _, mark = b.run_skb(rst, mark=MARK)
+      assert act == XdpAction.PASS and mark == MARK
+
+
 _UPLINK_CASE = """\
 name: "the uplink's masquerade, for the mark"
 source_fw: |

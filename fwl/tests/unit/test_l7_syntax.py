@@ -223,18 +223,26 @@ class TestRefused:
         'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
     assert "holds flows at its @tc_ingress too" in exc.value.error.message
 
-  @pytest.mark.parametrize("decl,why", [
-    ("endpoints t { tunnel = nodes }\n"
-     "table nodes { kind = cidr4 max = 4 value = ipv4 source = \"/n\" }\n",
-     "is a tunnel's"),
-  ])
-  def test_tc_egress_of_a_tunnel(self, decl, why):
-    zone = decl.split()[1]
+  def test_tc_egress_of_a_tunnel_holds_the_boxs_own(self):
+    # The box's own connections to other nodes' pods leave by the
+    # tunnel's device: held there before the key is set.
+    p = analyzer.analyze(parser.parse(
+      "endpoints t { tunnel = nodes }\n"
+      "table nodes { kind = cidr4 max = 4 value = ipv4 source = \"/n\" }\n"
+      "@tc_egress(t)\n"
+      'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    hooks = {z.hook.kind: z for z in p.programs}
+    assert hooks["tc_egress"].l7_park is not None
+    assert hooks["tc_ingress"].l7_park is None
+
+  def test_tc_egress_of_a_handoff_zone(self):
     with pytest.raises(FwlException) as exc:
       analyzer.analyze(parser.parse(
-        decl + f"@tc_egress({zone})\n"
+        "endpoints up { masquerade = cluster }\n"
+        "table cluster { kind = cidr4 max = 4 source = \"/c\" }\n"
+        "endpoints wg { handoff = up }\n@tc_egress(wg)\n"
         'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
-    assert why in exc.value.error.message
+    assert "wg" in exc.value.error.message
 
   def test_tc_egress_holds_the_boxs_own(self):
     # The park for the box's own sockets, the zone given its @tc_ingress

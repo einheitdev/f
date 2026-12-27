@@ -1,0 +1,44 @@
+name: "the box's own held flow into the tunnel while f-l7 is gone: reset both ways, the segment consumed"
+# Agent-written (not yet reviewed by a person).
+# Fail closed at the tunnel's @tc_egress park: a pending flow's data
+# segment met while f-l7 is gone becomes a RST to the server, out of
+# the device (meeting its @tc_egress again, with f-l7's mark: given its
+# key, not judged), and a RST to the box's socket, into the device's
+# ingress, where `fwl_tun_own_rst` lets a marked packet with no key go
+# on to the stack; the segment itself is consumed.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  endpoints pods
+  endpoints overlay { tunnel = nodes }
+
+  @tc_ingress(overlay)
+  redirect to pods
+
+  @tc_egress(overlay)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  nodes: ["10.244.0.0/24=172.18.0.2", "172.18.0.2/32=172.18.0.2", "10.244.1.0/24=172.18.0.3", "172.18.0.3/32=172.18.0.3"]
+hook: tc_egress
+ingress_zone: overlay
+sequence:
+  - name: "the SYN, f-l7 gone: pending, passed"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40010, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: both ends reset, the hello consumed"
+    builder: tls(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40010, sni="www.example.com", ack_seq=5001)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: drop
+      l7: { stats: { unavailable_drop: 1, tc_rst_server: 1, tc_rst_client: 1 }, state: pending }

@@ -7466,6 +7466,26 @@ _TUN_IN_CALL = (
   "  }\n"
 )
 
+# A tunnel zone whose @tc_egress holds the box's own flows: the park's
+# fail-closed RST to the box's socket (`l7park`'s `fwl_l7_reset`) is put
+# into this device's ingress, as the server's own would arrive, and has
+# no key, which `fwl_tun_in` refuses (`no_key`). It carries f-l7's mark,
+# and only f does: every packet from the wire was decapsulated by the
+# device, which gave it a key. It goes on to the stack, before the
+# decapsulation's checks and their stamp, which speak for a packet from
+# another node.
+_TUN_RST_HELPER = """\
+static __always_inline int fwl_tun_own_rst(struct __sk_buff *ctx) {
+  __u32 k = FWL_L7_CFG_MARK;
+  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  if (!m || !*m || (ctx->mark & (__u32)*m) != (__u32)*m) return 0;
+  struct bpf_tunnel_key key = {};
+  return bpf_skb_get_tunnel_key(ctx, &key, sizeof(key), 0) != 0;
+}
+"""
+
+_TUN_RST_CALL = "  if (fwl_tun_own_rst(ctx)) return TC_ACT_OK;\n"
+
 
 def tun_stat_names(c_source: str) -> dict[int, str]:
   """Slot -> name for `fwl_tun_stats`, read off the emitted #defines."""
@@ -14148,6 +14168,8 @@ def _emit_zone_source(
     if masq_zone.translates6:
       tc_pull += _MASQ6_IN_CALL
   if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
+    if l7_ingress_reply:
+      tc_pull += _TUN_RST_CALL
     tc_pull += _TUN_IN_CALL
   svc6 = svc_zone is not None and svc_zone.services6 is not None
   # IP fragments: every parse of either translation reads through them.
@@ -14263,6 +14285,8 @@ def _emit_zone_source(
       tc_pull += l7park.EGRESS_REPLY
   if l7_ingress_reply:
     tc_pull += l7park.EGRESS_REPLY
+    if tun_zone is not None:
+      route_helpers += _TUN_RST_HELPER
   # `pkt.to_box`: the box's own addresses, the park's maps (declared
   # above where the object has the park's), and the lookup.
   if any(reads_to_box(u) for u in units):
