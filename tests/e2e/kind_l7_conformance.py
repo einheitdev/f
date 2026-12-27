@@ -237,7 +237,7 @@ def side_setup(run, args, nodes):
       base.in_force(run)[n] >= p0[n] + 1 for n in p0), timeout=300)
   if any(o["kind"] == "FirewallPolicy" for o in objs):
     base.wait("no-evil decided on every node", lambda: all(
-      kind_l7.firewall_state(d, "no-evil") != "absent"
+      kind_l7.settled(kind_l7.firewall_state(d, "no-evil"))
       for d in kind_l7.agent_status(run).values()), timeout=300, every=3)
   time.sleep(5)
   return bool(web["l7-web"][1]) and "6" in srv

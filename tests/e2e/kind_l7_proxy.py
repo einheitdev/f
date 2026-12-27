@@ -393,7 +393,8 @@ def scenario(run, results, docker, web, nodes, has6, proxy_image):
 
   run.k("apply", "-f", "-", stdin=json.dumps(FIREWALL))
   base.wait("proxy-out decided on every node", lambda: all(
-    s != "absent" for s in proxy_state(run).values()), timeout=300, every=3)
+    l7.settled(s) for s in proxy_state(run).values()), timeout=300,
+    every=3)
   time.sleep(3)
   states = proxy_state(run)
   why = partial_reason(run)

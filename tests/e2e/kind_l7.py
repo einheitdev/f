@@ -138,7 +138,11 @@ host network.
       says so, and each agent's log names the field; with
       `spec.hostNetwork: true` (docs/kubernetes.md, "hostNetwork pods by
       name") it is in force on
-      every node, not PARTIAL: from the `host` pod on each node, both
+      every node, not PARTIAL, its first drop on each node (a `host`
+      pod's connections to the first web server on 80, every 50 ms) at
+      most 1 s after the node's /status says it is in force, which
+      waits for fd to run the bundle with it; from the `host` pod on
+      each node, both
       families, the first web server is reached on 443 and not on 80,
       and the second, which it does not allow, not at all (dropped:
       the connection times out); from the `hostb` pod beside it, and
@@ -478,6 +482,72 @@ except OSError:
 print(word, addr, round(time.monotonic() - t0, 2))
 """
 HOST_PORT = 18080
+
+# L21's timing, in the agent's container: the moment its /status first
+# says FirewallPolicy argv[1] in force after it said it absent (so not
+# a version before), polled every 50 ms for argv[2] seconds. Prints
+# {"enforced": seconds since the epoch, or null, "states": [[time,
+# state], ...] as it changed}.
+WATCH = r"""
+import json, sys, time, urllib.request
+sys.path.insert(0, "/usr/lib/f/python")
+from f_agent import status
+url = status.status_url()
+name, end = sys.argv[1], time.time() + float(sys.argv[2])
+seen, last, at, gone = [], None, None, False
+while time.time() < end and at is None:
+  try:
+    with urllib.request.urlopen(url, timeout=2) as r:
+      fw = json.load(r).get("firewall") or {}
+  except Exception:
+    time.sleep(0.05)
+    continue
+  now = time.time()
+  state = ("enforced" if name in (fw.get("enforced") or ()) else
+           "pending" if any(p.get("name") == name
+                            for p in fw.get("pending") or ()) else
+           "refused" if any(p.get("name") == name
+                            for p in fw.get("refused") or ()) else "absent")
+  if state != last:
+    seen.append([round(now, 3), state])
+    last = state
+  gone = gone or state == "absent"
+  if state == "enforced" and gone:
+    at = now
+  time.sleep(0.05)
+print(json.dumps({"enforced": at, "states": seen}))
+"""
+
+# Its client, in a pod the policy selects: connects to argv[1] port
+# argv[2] every 50 ms (a 0.25 s timeout) for argv[3] seconds, until one
+# fails. Prints {"first_fail": when that attempt began, "last_ok": when
+# the last that was answered began, "tries": how many}.
+PROBE = r"""
+import json, socket, sys, time
+addr, port, end = sys.argv[1], int(sys.argv[2]), time.time() + float(
+  sys.argv[3])
+fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+last_ok, fail, n = None, None, 0
+while time.time() < end and fail is None:
+  t0 = time.time()
+  n += 1
+  s = socket.socket(fam)
+  s.settimeout(0.25)
+  try:
+    s.connect((addr, port))
+    last_ok = t0
+  except OSError:
+    fail = t0
+  finally:
+    s.close()
+  time.sleep(0.05)
+print(json.dumps({"first_fail": fail, "last_ok": last_ok, "tries": n}))
+"""
+
+# How long after a node's /status says a FirewallPolicy in force its
+# first drop may come: the probe's period and timeout, and the kubectl
+# execs' start.
+ENFORCED_TO_DROP_S = 1.0
 
 def host_pkts(w4, w6, opted=True):
   """The FirewallPolicy of L21: per packet, the `host` pods may answer
@@ -1076,17 +1146,27 @@ def agent_status(run):
   return out
 
 def firewall_state(doc, name):
-  """`enforced`, `partial` (in force but for its rules by name), another
-  refusal's in-force words, or `absent`, of FirewallPolicy `name` in an
-  agent's /status document."""
+  """`enforced` (fd runs the bundle with this version), `pending` (it
+  is being loaded), `partial` (in force but for its rules by name),
+  another refusal's in-force words, or `absent`, of FirewallPolicy
+  `name` in an agent's /status document."""
   fw = doc.get("firewall") or {}
   if name in (fw.get("enforced") or ()):
     return "enforced"
+  # Agents since 0.19: the bundle with this version (or without it,
+  # deleted) is still being compiled and loaded.
+  if any(r.get("name") == name for r in fw.get("pending") or ()):
+    return "pending"
   for r in fw.get("refused") or ():
     if r.get("name") == name:
       return ("partial" if r.get("in_force")
               == "all of it but its rules by name" else r.get("in_force"))
   return "absent"
+
+def settled(state):
+  """Whether a firewall_state is the node's answer: not `absent` (not
+  seen yet) and not `pending` (the bundle with it still loading)."""
+  return state not in ("absent", "pending")
 
 def firewall_scenario(run, results, nodes, has6):
   """L12-L14: a FirewallPolicy dropping by name."""
@@ -1094,8 +1174,8 @@ def firewall_scenario(run, results, nodes, has6):
   run.k("apply", "-f", "-", stdin=json.dumps(FIREWALL))
   run.k("apply", "-f", "-", stdin=json.dumps(NO_WWW))
   base.wait("no-evil and no-www decided on every node", lambda: all(
-    firewall_state(d, "no-evil") != "absent"
-    and firewall_state(d, "no-www") != "absent"
+    settled(firewall_state(d, "no-evil"))
+    and settled(firewall_state(d, "no-www"))
     for d in agent_status(run).values()), timeout=300, every=3)
   time.sleep(3)
   states = {n: (firewall_state(d, "no-evil"), firewall_state(d, "no-www"))
@@ -1265,24 +1345,18 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
     and all(d.get("name") == "evil.allowed.test" for d in dropped)
     and any("FirewallPolicy nodes-no-evil rule" in ln for ln in lines),
     f"states {states}; drops {lines[:2]}; " + detail)
-  # Each change in the datapath before the next is judged: /status says
-  # a policy is in force (or gone) as the pass takes it, and fd loads
-  # the bundle compiled with it seconds later on a busy node.
-  r0 = base.reloads(run)
+  # Each change in the datapath before the next is judged, by /status
+  # alone: a policy is in force once fd runs the bundle with it, and
+  # gone once it runs the bundle without it.
   run.k("delete", "firewallpolicy", "nodes-no-evil")
-  base.wait("every node's fd loaded the bundle without it", lambda: all(
-    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
-    timeout=300, every=3)
+  base.wait("nodes-no-evil gone on every node", lambda: all(
+    firewall_state(d, "nodes-no-evil") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
 
-  r0 = base.reloads(run)
   run.k("apply", "-f", "-", stdin=json.dumps(HOST_PODS))
   base.wait("host-pods in force on every node", lambda: all(
     firewall_state(d, "host-pods") == "enforced"
-    for d in agent_status(run).values()), timeout=300, every=3)
-  base.wait("every node's fd loaded it", lambda: all(
-    n > r0.get(node, 0) for node, n in base.reloads(run).items()),
-    timeout=300, every=3)
-  time.sleep(3)
+    for d in agent_status(run).values()), timeout=300, every=1)
   docs = agent_status(run)
   states = {n: firewall_state(d, "host-pods") for n, d in docs.items()}
   cases = []
@@ -1381,6 +1455,71 @@ def firewall_reason(doc, name):
       return r.get("reason") or ""
   return ""
 
+def enforce_timing(run, nodes, policy, addr, port, apply, secs=120):
+  """{node: {"enforced", "first_fail", "last_ok", "states"}}: on each
+  node, when its agent's /status first said FirewallPolicy `policy` in
+  force, absent before (WATCH), and when the `host` pod there first
+  failed to reach
+  `addr`:`port` (PROBE), both on the machine's one clock, around
+  `apply()`, which applies the policy and waits for it."""
+  pods = f_pods(run)
+  procs = {}
+  for i, node in enumerate(nodes):
+    w = subprocess.Popen(
+      [run.kubectl, "exec", "-n", "kube-system",
+       pods[node]["metadata"]["name"], "-c", "agent", "--", "python3",
+       "-c", WATCH, policy, str(secs)],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+      env=run.env())
+    p = subprocess.Popen(
+      [run.kubectl, "exec", "-n", "demo", f"host-{i}", "--", "python3",
+       "-c", PROBE, addr, str(port), str(secs)],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+      env=run.env())
+    procs[node] = (w, p)
+  # Both polling before the policy is applied.
+  time.sleep(3)
+  try:
+    apply()
+  finally:
+    out = {}
+    for node, (w, p) in procs.items():
+      doc = {}
+      for proc in (w, p):
+        try:
+          text, _ = proc.communicate(timeout=secs + 30)
+          doc.update(json.loads(text.strip().splitlines()[-1]))
+        except (subprocess.TimeoutExpired, ValueError, IndexError):
+          proc.kill()
+      out[node] = doc
+  return out
+
+def enforced_to_drop(t):
+  """Seconds from a node's "in force" to its first drop (negative: the
+  drop came first), or None when either is missing."""
+  if not t.get("enforced") or not t.get("first_fail"):
+    return None
+  return t["first_fail"] - t["enforced"]
+
+def timing_ok(timing, nodes):
+  """Every node's first drop came at most ENFORCED_TO_DROP_S after its
+  /status said the policy in force."""
+  gaps = [enforced_to_drop(timing.get(n) or {}) for n in nodes]
+  return all(g is not None and g <= ENFORCED_TO_DROP_S for g in gaps)
+
+def format_timing(timing):
+  """`node +0.12 s (pending 2.61 s)`, each node."""
+  parts = []
+  for node, t in sorted(timing.items()):
+    gap = enforced_to_drop(t)
+    states = t.get("states") or []
+    pend = [s for s in states if s[1] == "pending"]
+    held = (f", pending {t['enforced'] - pend[0][0]:.2f} s"
+            if pend and t.get("enforced") else "")
+    parts.append(f"{node} " + (f"{gap:+.2f} s" if gap is not None
+                               else f"no answer ({t})") + held)
+  return "; ".join(parts)
+
 def packets_scenario(run, results, docker, nodes, web, has6, image, names):
   """L21: a pods block's per-packet rules on the hostNetwork pods it
   selects."""
@@ -1404,18 +1543,11 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
         "--timeout=120s")
 
   def put(doc):
-    # /status says a policy is in force as soon as the node's pass
-    # takes it; the datapath has it once fd has loaded the bundle
-    # compiled with it, seconds later on a busy node: wait for both.
-    r0 = base.reloads(run)
+    # /status alone: in force once fd runs the bundle with it.
     run.k("apply", "-f", "-", stdin=json.dumps(doc))
     base.wait("host-pkts in force on every node", lambda: all(
       firewall_state(d, "host-pkts") == "enforced"
-      for d in agent_status(run).values()), timeout=300, every=3)
-    base.wait("every node's fd loaded it", lambda: all(
-      n > r0.get(node, 0) for node, n in base.reloads(run).items()),
-      timeout=300, every=3)
-    time.sleep(3)
+      for d in agent_status(run).values()), timeout=300, every=1)
     return {n: firewall_state(d, "host-pkts")
             for n, d in agent_status(run).items()}
 
@@ -1437,7 +1569,17 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
   told = {n.split(":", 1)[0] for n in base.agent_lines(
     run, "spec.hostNetwork: true puts them at the node's uplink")
     if "FirewallPolicy host-pkts:" in n}
-  states = put(host_pkts(w4, w6_))
+  # From each node's "in force" to the first connection it drops: the
+  # `host` pod's to the first web server on 80, IPv4. The version
+  # without the field taken out first, so that "in force" is this one's.
+  run.k("delete", "firewallpolicy", "host-pkts")
+  base.wait("host-pkts gone on every node", lambda: all(
+    firewall_state(d, "host-pkts") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  timing = enforce_timing(run, nodes, "host-pkts", w4, 80,
+                          lambda: put(host_pkts(w4, w6_)))
+  states = {n: firewall_state(d, "host-pkts")
+            for n, d in agent_status(run).items()}
   ips = dual.node_addrs(run)
   for i, node in enumerate(nodes):
     for f in fams:
@@ -1497,7 +1639,7 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
     and asked["outside -> hostsrv-0"][0] == "allowed")
   run.k("apply", "-f", "-", stdin=json.dumps(HOST_PKTS_PARTIAL))
   base.wait("host-pkts-partial decided on every node", lambda: all(
-    firewall_state(d, "host-pkts-partial") != "absent"
+    settled(firewall_state(d, "host-pkts-partial"))
     for d in agent_status(run).values()), timeout=300, every=3)
   time.sleep(3)
   docs = agent_status(run)
@@ -1512,10 +1654,12 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
   run.k("delete", "pod", "-n", "demo", "hostsrv-0", "--wait=false",
         check=False)
   ok, detail = results[name]
+  timed = timing_ok(timing, nodes)
   results[name] = (
     ok and len(states) >= 2 and set(states.values()) == {"enforced"}
     and set(before.values()) == {"enforced"} and told == set(nodes)
-    and explained and said_ok,
+    and explained and said_ok and timed,
+    f"in force to first drop: {format_timing(timing)}; "
     f"without the field: states {before}, told on {sorted(told)}, "
     f"explain host-0 web:80 {unopted[0]}; with it: states {states}; "
     "explain "

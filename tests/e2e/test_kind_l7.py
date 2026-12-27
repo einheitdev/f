@@ -186,6 +186,36 @@ def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
   assert kind_l7.firewall_state(fw, "c") == "none"
   assert kind_l7.firewall_state({}, "a") == "absent"
 
+def test_a_policy_whose_bundle_is_loading_is_pending():
+  fw = {"firewall": {"enforced": [], "refused": [], "pending": [
+    {"name": "a", "in_force": "none"}]}}
+  assert kind_l7.firewall_state(fw, "a") == "pending"
+  assert kind_l7.firewall_state(fw, "b") == "absent"
+  assert not kind_l7.settled("pending") and not kind_l7.settled("absent")
+  assert kind_l7.settled("enforced") and kind_l7.settled("partial")
+
+def test_the_first_drop_must_come_soon_after_in_force():
+  timing = {
+    "n1": {"enforced": 100.0, "first_fail": 100.3,
+           "states": [[97.0, "pending"], [100.0, "enforced"]]},
+    "n2": {"enforced": 100.0, "first_fail": 99.9},
+  }
+  assert kind_l7.enforced_to_drop(timing["n1"]) == pytest.approx(0.3)
+  assert kind_l7.timing_ok(timing, ["n1", "n2"])
+  assert "n1 +0.30 s, pending 3.00 s" in kind_l7.format_timing(timing)
+  assert "n2 -0.10 s" in kind_l7.format_timing(timing)
+  # Said in force 2.6 s before the datapath dropped: refused.
+  late = {"n1": {"enforced": 100.0, "first_fail": 102.6}}
+  assert not kind_l7.timing_ok(late, ["n1"])
+  # No drop, or no "in force", at all.
+  assert not kind_l7.timing_ok({"n1": {"enforced": 100.0}}, ["n1"])
+  assert not kind_l7.timing_ok({}, ["n1"])
+  assert "no answer" in kind_l7.format_timing({"n1": {}})
+
+def test_the_timing_scripts_are_python():
+  for script in (kind_l7.WATCH, kind_l7.PROBE):
+    compile(script, "<script>", "exec")
+
 def test_the_link_path_is_judged_per_node(monkeypatch):
   good = {"handoff": {"link": True}, "link": {"sent": 12, "fallback": 0},
           "datapath": {"link_refused": 0, "sealed": 12}}
