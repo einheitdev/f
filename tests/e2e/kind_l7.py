@@ -155,6 +155,23 @@ host network.
       the sender's address and has a @tc_egress(pods) block is
       PARTIAL on every node, saying both.
 
+Then rules by name timed (`--names-only` runs this alone):
+
+  L22. on each node, from the moment its /status first says a version
+      in force (polled every 50 ms in the agent's container, the
+      version by its digest) to the first connection a pod there (a
+      TLS ClientHello to the first web server every 50 ms, each on a
+      connection of its own) has reset by name: a FirewallPolicy's new
+      rules by name (`late-names`, the plain pods' late.allowed.test),
+      a rule added to it (a compile: ruled.allowed.test), a name added
+      to its table (a table write: tabled.allowed.test), a new
+      FQDNPolicy's tls (`tls-late`, sniSuffices: the tls pods'
+      stranger.allowed.test) and a name taken out of its tls (a table
+      write: moved.allowed.test). Each reset comes at most 1 s after
+      the node said the version in force, which waits for fd to run
+      the bundle and tables with it and for f-l7 to say it holds the
+      table generation fd sent it with them.
+
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
 L9 are set inside the node containers. `--delete` removes the cluster
@@ -164,6 +181,7 @@ in DIR/<role> (written as root; `sudo rm -rf` it afterwards).
 
 import argparse
 import datetime
+import hashlib
 import json
 import pathlib
 import re
@@ -549,6 +567,296 @@ print(json.dumps({"first_fail": fail, "last_ok": last_ok, "tries": n}))
 # execs' start.
 ENFORCED_TO_DROP_S = 1.0
 
+# L22's watch, in the agent's container: argv[1] the fact (`firewall`
+# or `fqdn`), argv[2] the policy's name (an FQDNPolicy's
+# `namespace/name`), argv[3] the version (the spec's digest) to wait
+# for, argv[4] seconds. Polls /status every 50 ms until it says that
+# version in force (or, from an agent that says no versions, the policy
+# in force after it was absent or pending). Prints {"enforced": seconds
+# since the epoch, or null, "states": [[time, state, version], ...] as
+# they changed}.
+WATCH_VERSION = r"""
+import json, sys, time, urllib.request
+sys.path.insert(0, "/usr/lib/f/python")
+from f_agent import status
+url = status.status_url()
+fact, name, want = sys.argv[1], sys.argv[2], sys.argv[3]
+end = time.time() + float(sys.argv[4])
+seen, last, at, before = [], None, None, False
+while time.time() < end and at is None:
+  try:
+    with urllib.request.urlopen(url, timeout=2) as r:
+      doc = json.load(r).get(fact) or {}
+  except Exception:
+    time.sleep(0.05)
+    continue
+  now = time.time()
+  versions = doc.get("digests")
+  state = ("enforced" if name in (doc.get("enforced") or ()) else
+           "pending" if any(p.get("name") == name
+                            for p in doc.get("pending") or ()) else
+           "refused" if any(p.get("name") == name
+                            for p in doc.get("refused") or ()) else
+           "absent")
+  version = (versions or {}).get(name)
+  if (state, version) != last:
+    seen.append([round(now, 3), state, version])
+    last = (state, version)
+  before = before or state in ("absent", "pending")
+  if state == "enforced" and (version == want if versions is not None
+                              else before):
+    at = now
+  time.sleep(0.05)
+print(json.dumps({"enforced": at, "states": seen}))
+"""
+
+# L22's client, in a pod a policy selects: a TLS ClientHello naming
+# argv[3] to argv[1] port argv[2] every 50 ms (each on a connection of
+# its own, 0.25 s to connect, 1 s for the answer) for argv[4] seconds,
+# until one is not answered. Prints {"first_fail": when that attempt
+# began, "how": what it met, "last_ok": when the last answered one
+# began, "tries": how many}.
+NAME_PROBE = r"""
+import hashlib, json, socket, ssl, sys, time
+addr, port, sni = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+end = time.time() + float(sys.argv[4])
+fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+def hello():
+  inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+  o = ctx.wrap_bio(inb, outb, server_hostname=sni)
+  try:
+    o.do_handshake()
+  except ssl.SSLWantReadError:
+    pass
+  return outb.read()
+last_ok, fail, how, n = None, None, None, 0
+while time.time() < end and fail is None:
+  t0 = time.time()
+  n += 1
+  h = hello()
+  s = socket.socket(fam)
+  s.settimeout(0.25)
+  try:
+    s.connect((addr, port))
+    s.settimeout(1.0)
+    s.sendall(h)
+    got = s.recv(200).decode().strip()
+    if got == hashlib.sha256(h).hexdigest():
+      last_ok = t0
+    else:
+      fail, how = t0, "EOF" if not got else "BAD"
+  except ConnectionResetError:
+    fail, how = t0, "RST"
+  except socket.timeout:
+    fail, how = t0, "TIMEOUT"
+  except OSError as e:
+    fail, how = t0, type(e).__name__
+  finally:
+    s.close()
+  time.sleep(0.05)
+print(json.dumps({"first_fail": fail, "how": how, "last_ok": last_ok,
+                  "tries": n}))
+"""
+
+# L22's names: none another check's policies name, so each one's first
+# reset is its own policy's.
+LATE = "late.allowed.test"
+RULED = "ruled.allowed.test"
+TABLED = "tabled.allowed.test"
+MOVED = "moved.allowed.test"
+STRANGER = "stranger.allowed.test"
+
+def late_policy(rule=False, tabled=False):
+  """L22's FirewallPolicy: the plain pods' LATE dropped by SNI from a
+  table; `rule`, RULED dropped too, by a rule of its own (the text
+  changes); `tabled`, TABLED in the table beside LATE (only the table
+  changes)."""
+  names = [LATE] + ([TABLED] if tabled else [])
+  return {
+    "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+    "metadata": {"name": "late-names"},
+    "spec": {
+      "namespaceSelector": {"matchLabels": {
+        "kubernetes.io/metadata.name": "demo"}},
+      "podSelector": {"matchLabels": {"role": "plain"}},
+      "tables": {"late": names},
+      "policy": (
+        "table late {\n  kind = fqdn\n  max = 64\n"
+        "  source = \"/etc/f/late.txt\"\n}\n"
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "allow if conntrack(pkt).state in [established, related] and "
+        "not l7\n"
+        "drop if pkt.dst_port == 443 and tls.sni in late\n"
+        + (f"drop if pkt.dst_port == 443 and tls.sni == \"{RULED}\"\n"
+           if rule else ""))}}
+
+def late_fqdn(moved=True):
+  """L22's FQDNPolicy: the tls pods' names by SNI alone (sniSuffices),
+  www.allowed.test and, with `moved`, MOVED; any other name reset."""
+  return {
+    "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+    "metadata": {"name": "tls-late", "namespace": "demo"},
+    "spec": {
+      "podSelector": {"matchLabels": {"role": "tls"}},
+      "tls": {"requireSNIMatch": True, "sniSuffices": True},
+      "egress": [{"names": ["www.allowed.test"]
+                  + ([MOVED] if moved else []),
+                  "ports": [{"protocol": "TCP", "port": PORT}]}]}}
+
+def spec_version(spec):
+  """A policy's version as the agent's /status names it (its `digests`):
+  the spec's digest (f_agent.firewall.digest, fqdn.spec_digest)."""
+  return hashlib.sha256(json.dumps(spec, sort_keys=True, default=str)
+                        .encode()).hexdigest()[:16]
+
+def stored_version(run, doc):
+  """The version of `doc` as the API server would store it (its
+  defaults filled in), by a server-side dry run."""
+  out = json.loads(run.k("apply", "--dry-run=server", "-o", "json", "-f",
+                         "-", stdin=json.dumps(doc), quiet=True))
+  return spec_version(out.get("spec") or {})
+
+def fact_state(doc, fact, name, version=None):
+  """`enforced` (at `version`, when given and the agent says versions),
+  `pending`, `refused`, `absent`, `older` (enforced at another
+  version) or `unsaid` (an agent that lists none), of policy `name` in
+  fact `fact` (`firewall`, `fqdn`) of an agent's /status document."""
+  f = doc.get(fact) or {}
+  if "enforced" not in f:
+    # An agent before 0.19 says no FQDNPolicy in force by name.
+    return "unsaid"
+  if name in (f.get("enforced") or ()):
+    have = (f.get("digests") or {}).get(name)
+    if version is not None and "digests" in f and have != version:
+      return "older"
+    return "enforced"
+  for key in ("pending", "refused"):
+    if any(r.get("name") == name for r in f.get(key) or ()):
+      return key
+  return "absent"
+
+def name_timing(run, nodes, fact, name, version, pods, addr, sni, apply,
+                secs=60):
+  """{node: {"enforced", "first_fail", "how", "last_ok", "states",
+  "applied"}}: on each node, when its agent's /status first said
+  policy `name` in force at `version` (WATCH_VERSION) and when the pod
+  `pods[i]` there first had a ClientHello naming `sni` to `addr` not
+  answered (NAME_PROBE), on the machine's one clock, around `apply()`,
+  which changes the policy and waits for it; "applied" when it was
+  changed."""
+  f_pod = f_pods(run)
+  procs = {}
+  for i, node in enumerate(nodes):
+    w = subprocess.Popen(
+      [run.kubectl, "exec", "-n", "kube-system",
+       f_pod[node]["metadata"]["name"], "-c", "agent", "--", "python3",
+       "-c", WATCH_VERSION, fact, name, version, str(secs)],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+      env=run.env())
+    p = subprocess.Popen(
+      [run.kubectl, "exec", "-n", "demo", pods[i], "--", "python3", "-c",
+       NAME_PROBE, addr, str(PORT), sni, str(secs)],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+      env=run.env())
+    procs[node] = (w, p)
+  # Both polling, and the name answered, before the policy changes.
+  time.sleep(3)
+  applied = None
+  try:
+    applied = apply()
+  finally:
+    out = {}
+    for node, (w, p) in procs.items():
+      doc = {"applied": applied}
+      for proc in (w, p):
+        try:
+          text, _ = proc.communicate(timeout=secs + 30)
+          doc.update(json.loads(text.strip().splitlines()[-1]))
+        except (subprocess.TimeoutExpired, ValueError, IndexError):
+          proc.kill()
+      out[node] = doc
+  return out
+
+def format_name_timing(timing):
+  """`node +0.12 s (pending 0.40 s, applied +0.95 s)`, each node: the
+  first reset after "in force", how long it was pending, and the reset
+  after the change was applied."""
+  parts = []
+  for node, t in sorted(timing.items()):
+    gap = enforced_to_drop(t)
+    states = t.get("states") or []
+    pend = [s for s in states if s[1] == "pending"]
+    extra = []
+    if pend and t.get("enforced"):
+      extra.append(f"pending {t['enforced'] - pend[-1][0]:.2f} s")
+    if t.get("applied") and t.get("first_fail"):
+      extra.append(f"applied {t['first_fail'] - t['applied']:+.2f} s")
+    if t.get("how") and t.get("how") != "RST":
+      extra.append(t["how"])
+    parts.append(f"{node} " + (f"{gap:+.2f} s" if gap is not None
+                               else "no answer") +
+                 (f" ({', '.join(extra)})" if extra else ""))
+  return "; ".join(parts)
+
+def names_scenario(run, results, nodes, web):
+  """L22: rules by name in force, timed: from each node's /status
+  saying the version in force to the first reset of the name it
+  refuses, for a FirewallPolicy's new rules by name, a rule changed, a
+  name added to its table, a new FQDNPolicy's tls and a name its tls
+  no longer admits."""
+  w4 = web["l7-web"][0]
+  plain = [f"plain-{i}" for i in range(len(nodes))]
+  tls = [f"tls-{i}" for i in range(len(nodes))]
+
+  def put(fact, name, doc):
+    # Applied, then /status alone: the version in force on every node.
+    version = stored_version(run, doc)
+
+    def apply():
+      run.k("apply", "-f", "-", stdin=json.dumps(doc))
+      at = time.time()
+      base.wait(f"{name} in force on every node", lambda: all(
+        fact_state(d, fact, name, version) in ("enforced", "unsaid")
+        for d in agent_status(run).values()), timeout=300, every=1)
+      return at
+    return version, apply
+
+  cases = {}
+  for label, fact, name, doc, pods, sni in (
+      ("FirewallPolicy new", "firewall", "late-names", late_policy(),
+       plain, LATE),
+      ("FirewallPolicy rule changed", "firewall", "late-names",
+       late_policy(rule=True), plain, RULED),
+      ("FirewallPolicy table changed", "firewall", "late-names",
+       late_policy(rule=True, tabled=True), plain, TABLED),
+      ("FQDNPolicy tls new", "fqdn", "demo/tls-late", late_fqdn(), tls,
+       STRANGER),
+      ("FQDNPolicy tls name taken out", "fqdn", "demo/tls-late",
+       late_fqdn(moved=False), tls, MOVED)):
+    version, apply = put(fact, name, doc)
+    cases[label] = name_timing(run, nodes, fact, name, version, pods, w4,
+                               sni, apply)
+  run.k("delete", "firewallpolicy", "late-names", check=False)
+  run.k("delete", "fqdnpolicy", "-n", "demo", "tls-late", check=False)
+  base.wait("late-names and tls-late gone on every node", lambda: all(
+    fact_state(d, "firewall", "late-names") == "absent"
+    and fact_state(d, "fqdn", "demo/tls-late") in ("absent", "unsaid")
+    for d in agent_status(run).values()), timeout=300, every=1)
+  ok = all(timing_ok(t, nodes)
+           and all((t.get(n) or {}).get("how") == "RST" for n in nodes)
+           for t in cases.values())
+  results["L22. rules by name in force when /status says so: from each "
+          "node's \"in force\" to its first reset of the name, at most "
+          f"{ENFORCED_TO_DROP_S:g} s, for a FirewallPolicy's new rules "
+          "by name, a rule changed, a name added to its table, a new "
+          "FQDNPolicy's tls and a name its tls no longer admits"] = (
+    ok, "; ".join(f"{label}: {format_name_timing(t)}"
+                  for label, t in cases.items()))
+
 def host_pkts(w4, w6, opted=True):
   """The FirewallPolicy of L21: per packet, the `host` pods may answer
   and reach the first web server's addresses, not on port 80, and
@@ -933,12 +1241,27 @@ def agent_json(run, pod, what):
 
 
 def apply_and_wait(run, doc, what):
-  """Apply `doc`; wait until every node has a changed set in force."""
+  """Apply `doc`; wait until every node has a changed set in force, and
+  for a FirewallPolicy or an FQDNPolicy, until every node's /status
+  says its version decided (not pending: in force, or refused)."""
   p0 = base.in_force(run)
+  fact = VERSIONED.get(doc.get("kind"))
+  version = stored_version(run, doc) if fact else None
   run.k("apply", "-f", "-", stdin=json.dumps(doc))
   base.wait(what, lambda: all(base.in_force(run)[n] >= p0[n] + 1
                               for n in p0), timeout=300)
+  if fact:
+    md = doc["metadata"]
+    name = (f"{md.get('namespace', 'default')}/{md['name']}"
+            if fact == "fqdn" else md["name"])
+    base.wait(f"{what}: decided in every node's /status", lambda: all(
+      fact_state(d, fact, name, version) not in ("absent", "pending",
+                                                 "older")
+      for d in agent_status(run).values()), timeout=300, every=1)
   time.sleep(3)
+
+# The /status fact of each kind of policy whose versions it says.
+VERSIONED = {"FirewallPolicy": "firewall", "FQDNPolicy": "fqdn"}
 
 
 def judge(results, name, cases):
@@ -1877,6 +2200,9 @@ def main():
   ap.add_argument("--node-only", action="store_true",
                   help="run L18-L21 alone (the node's own connections and "
                   "the hostNetwork pods'), to look at them again")
+  ap.add_argument("--names-only", action="store_true",
+                  help="run L22 alone (rules by name in force when "
+                  "/status says so, timed), to look at it again")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
@@ -1921,12 +2247,16 @@ def main():
     web = web_servers(run, args.docker, compiler, web_names(args.name))
     has6 = bool(web["l7-web"][1]) and "6" in srv
     corefile(run, web, (srv.get("4"), srv.get("6")))
-    if not args.node_only:
-      scenario(run, results, args.docker, web, nodes, has6)
-      seccomp_check(run, results)
-      firewall_scenario(run, results, nodes, has6)
-    node_scenario(run, results, args.docker, nodes, web, has6,
-                  args.compiler_image, web_names(args.name))
+    if args.names_only:
+      names_scenario(run, results, nodes, web)
+    else:
+      if not args.node_only:
+        scenario(run, results, args.docker, web, nodes, has6)
+        seccomp_check(run, results)
+        firewall_scenario(run, results, nodes, has6)
+        names_scenario(run, results, nodes, web)
+      node_scenario(run, results, args.docker, nodes, web, has6,
+                    args.compiler_image, web_names(args.name))
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -1937,7 +2267,8 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == (4 if args.node_only else 21)
+  ok = len(results) == (1 if args.names_only else 4 if args.node_only
+                        else 22)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

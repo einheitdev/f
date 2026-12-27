@@ -213,8 +213,71 @@ def test_the_first_drop_must_come_soon_after_in_force():
   assert "no answer" in kind_l7.format_timing({"n1": {}})
 
 def test_the_timing_scripts_are_python():
-  for script in (kind_l7.WATCH, kind_l7.PROBE):
+  for script in (kind_l7.WATCH, kind_l7.PROBE, kind_l7.WATCH_VERSION,
+                 kind_l7.NAME_PROBE):
     compile(script, "<script>", "exec")
+
+# --- L22: rules by name, timed ----------------------------------------------
+
+def test_a_version_is_in_force_by_its_digest():
+  doc = {"firewall": {"enforced": ["a"], "digests": {"a": "v2"},
+                      "pending": [{"name": "b"}], "refused": []},
+         "fqdn": {"enforced": [], "pending": [], "refused": [
+           {"name": "demo/c"}]}}
+  assert kind_l7.fact_state(doc, "firewall", "a", "v2") == "enforced"
+  assert kind_l7.fact_state(doc, "firewall", "a", "v1") == "older"
+  assert kind_l7.fact_state(doc, "firewall", "a") == "enforced"
+  assert kind_l7.fact_state(doc, "firewall", "b", "v1") == "pending"
+  assert kind_l7.fact_state(doc, "fqdn", "demo/c") == "refused"
+  assert kind_l7.fact_state(doc, "fqdn", "demo/d") == "absent"
+  # An agent before 0.19 lists no FQDNPolicy, and no versions.
+  assert kind_l7.fact_state({"fqdn": {"policies": 1}}, "fqdn",
+                            "demo/c") == "unsaid"
+  old = {"firewall": {"enforced": ["a"], "refused": []}}
+  assert kind_l7.fact_state(old, "firewall", "a", "v2") == "enforced"
+
+def test_the_version_is_the_agents_digest_of_the_spec():
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall, fqdn  # noqa: PLC0415
+  doc = kind_l7.late_policy(rule=True)
+  assert kind_l7.spec_version(doc["spec"]) == firewall.digest(doc["spec"])
+  f = kind_l7.late_fqdn()
+  assert kind_l7.spec_version(f["spec"]) == fqdn.spec_digest(
+    fqdn.FQDNPolicy("demo", "tls-late", f["spec"]))
+
+def test_l22s_policies_pass_the_agents_check_and_name_their_names():
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall  # noqa: PLC0415
+  first = kind_l7.late_policy()
+  ruled = kind_l7.late_policy(rule=True)
+  tabled = kind_l7.late_policy(rule=True, tabled=True)
+  for doc in (first, ruled, tabled):
+    c = firewall.check(firewall.FirewallPolicy.from_api(doc))
+    assert c.ok, firewall.format_check(c)
+  # The rule changes the text; the table only the tables.
+  assert ruled["spec"]["policy"] != first["spec"]["policy"]
+  assert tabled["spec"]["policy"] == ruled["spec"]["policy"]
+  assert kind_l7.TABLED in tabled["spec"]["tables"]["late"]
+  assert kind_l7.MOVED in kind_l7.late_fqdn()["spec"]["egress"][0]["names"]
+  assert kind_l7.MOVED not in kind_l7.late_fqdn(moved=False)["spec"][
+    "egress"][0]["names"]
+  tls = kind_l7.late_fqdn()["spec"]["tls"]
+  assert tls == {"requireSNIMatch": True, "sniSuffices": True}
+
+def test_l22s_timing_says_pending_the_apply_and_a_wrong_end():
+  timing = {"n1": {"enforced": 100.0, "first_fail": 100.2, "how": "RST",
+                   "applied": 98.0,
+                   "states": [[98.1, "pending", None],
+                              [99.5, "pending", None],
+                              [100.0, "enforced", "v"]]},
+            "n2": {"enforced": 100.0, "first_fail": 100.1,
+                   "how": "TIMEOUT", "applied": 98.0}}
+  text = kind_l7.format_name_timing(timing)
+  assert "n1 +0.20 s (pending 0.50 s, applied +2.20 s)" in text
+  assert "n2 +0.10 s (applied +2.10 s, TIMEOUT)" in text
+  assert "no answer" in kind_l7.format_name_timing({"n1": {}})
 
 def test_the_link_path_is_judged_per_node(monkeypatch):
   good = {"handoff": {"link": True}, "link": {"sent": 12, "fallback": 0},
