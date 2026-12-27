@@ -1239,8 +1239,17 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       "",
       f"@tc_egress({TUNNEL_ZONE})",
     ]
-    hostnet_tun = _hostnet_tunnel_lines(firewall, fw_hostnet_pkt, dual)
-    out += hostnet_tun if hostnet_tun else ["allow"]
+    tun_rules, tun_admit = _hostnet_tunnel_lines(firewall, fw_hostnet_pkt,
+                                                 dual)
+    # The node's own connections to other nodes' pods leave by the
+    # device too, before they are encapsulated: the rules by name of the
+    # uplink's @tc_egress, and of the pods blocks for the hostNetwork
+    # pods they select, are decided there as at the uplink (fwl holds
+    # only packets with a socket, so the pods' forwarded ones are not).
+    tun_named = _firewall_l7_lines(firewall, fw_l7, dual,
+                                   block=fwpol.L7_NODE_BLOCK,
+                                   hostnet=fw_hostnet)
+    out += (tun_rules + tun_named + tun_admit) or ["allow"]
     out.append("")
   out += [
     "# What a pod sends: its egress policy, then the destination's",
@@ -1444,14 +1453,14 @@ def _hostnet_tunnel_lines(firewall, hostnet, dual=False):
   tunnel's device, from the node's address, with the pod's socket, and
   the device's @tc_egress reads them before they are encapsulated: at
   the uplink they leave inside the node's VXLAN, which the rules leave
-  alone (`hostnet_unless`). After every policy's rules, an `allow` of
-  the packets of the pods they select, which tracks the flows admitted
-  there as the uplink's `allow` does, so their next packets read
-  `established`; everything else crossing the device (the pods'
-  packets, judged and tracked at their veths; the node's own) falls
-  off the block's end, untracked as before, and is given its key.
-  Empty where none of them is here: the block is `allow`, as
-  before."""
+  alone (`hostnet_unless`). (those rules, the `allow`s to put after
+  every rule of the block): an `allow` of the packets of the pods each
+  policy selects, which tracks the flows admitted there as the uplink's
+  `allow` does, so their next packets read `established`; everything
+  else crossing the device (the pods' packets, judged and tracked at
+  their veths; the node's own) falls off the block's end, untracked
+  as before, and is given its key. Both empty where none of them is
+  here."""
   out, admit = [], []
   parse6 = dual
   for fw in firewall:
@@ -1466,9 +1475,9 @@ def _hostnet_tunnel_lines(firewall, hostnet, dual=False):
             "cgroups, to other nodes' pods through the tunnel"] + lines
     admit.append(f"allow if pkt.cgroup in {fw.cgroup_table()}")
   if admit:
-    out += ["# Their packets that pass are tracked, as at the uplink; the "
-            "rest is not."] + admit
-  return out
+    admit = ["# Their packets that pass are tracked, as at the uplink; "
+             "the rest is not."] + admit
+  return out, admit
 
 def _firewall_lines(firewall, zone, hook, fw_l7=None, hostnet=(),
                     unless=(), dual=False):

@@ -353,3 +353,15 @@ def test_l20_reads_when_the_agent_wrote_each_cgroup():
   assert abs(got["u1"][0] - 1798234801.123456) < 1e-3
   assert got["u1"][1:] == ("feed", 1.2)
   assert got["u3"][1:] == ("pass", 12.5)
+
+def test_l23s_policy_passes_the_agents_check():
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  from f_agent import firewall  # pylint: disable=import-outside-toplevel
+  c = firewall.check(firewall.FirewallPolicy.from_api(kind_l7.HOST_TUN))
+  assert c.ok, firewall.format_check(c)
+  assert c.embedded.host_network
+  assert [r.index for r in c.embedded.pods_by_name()] == [2]
+
+def test_l23_expects_a_decision_except_through_wireguard():
+  assert kind_l7.decided_across("none")
+  assert not kind_l7.decided_across("wireguard")

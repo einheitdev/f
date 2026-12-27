@@ -533,9 +533,10 @@ def _tunnel_case(p, steps, socket_cgroups=()):
               .split()) | {"nodes", "nodes6"}
   tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
   seq = []
-  for name, builder, action in steps:
+  for name, builder, action, *l7 in steps:
     seq.append("\n".join([f'  - name: "{name}"', f"    builder: {builder}",
-                          f"    expected: {{ bpf_action: {action} }}"]))
+                          f"    expected: {{ bpf_action: {action}"
+                          + (f", l7: {l7[0]}" if l7 else "") + " }"]))
   tdata = "\n".join(f"  {n}: {json.dumps(v)}" for n, v in tables.items())
   return f"""name: "the node's text at the tunnel's device"
 source_fw: |
@@ -653,6 +654,87 @@ class TestTunnel:
                                  socket_cgroups=chain))
     tl._run(path)
 
+# A pods block by name, beside a per-packet drop, for the tunnel.
+NAMED = textwrap.dedent("""\
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.proto == tcp and pkt.dst_port == 25
+  drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni == "x.test"
+  """)
+
+class TestTunnelByName:
+  """Through the tunnel, the rules by name: the selected pods' (its
+  pods block's, by their cgroups) and the node's own (the uplink's
+  block) at the device's @tc_egress, where the park holds the node's
+  sockets' connections to other nodes' pods before they are
+  encapsulated."""
+
+  def _plan(self, *policies):
+    c = _cluster(*policies)
+    return _plan(c, routing="tunnel", drop_events=100)
+
+  def test_both_are_at_the_tunnels_device(self):
+    pol = packets(policy=NAMED, tables={})
+    p = self._plan(pol, tn.node_names())
+    assert p.firewall_partial == {}
+    tun = _tunnel_egress(p.text)
+    cg = tf.checked(pol).cgroup_table()
+    by_name = [ln for ln in tun.split("\n")
+               if ln.startswith("drop if") and ("tls.sni" in ln)]
+    assert len(by_name) == 2
+    assert f"pkt.cgroup in {cg}" in by_name[0]
+    assert "x.test" in by_name[0]
+    assert "pkt.cgroup" not in by_name[1]
+    # In the uplink's order: the per-packet rules, the rules by name,
+    # then the selected pods' packets admitted (and tracked).
+    lines = [ln for ln in tun.split("\n") if ln and ln[0] != "#"]
+    assert lines[0].startswith(f"drop if pkt.cgroup in {cg}")
+    assert lines[-1] == f"allow if pkt.cgroup in {cg}"
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_the_nodes_alone_without_a_host_network_pod(self):
+    c = tf.cluster(tn.node_names())
+    p = tf.plan(c, l7=True, routing="tunnel", masquerade=True)
+    tun = _tunnel_egress(p.text)
+    assert "tls.sni in" in tun and "pkt.cgroup" not in tun
+
+  def test_without_layer_7_nothing_by_name_is_there(self):
+    pol = packets(policy=NAMED, tables={})
+    p = _plan(_cluster(pol), routing="tunnel", l7=False)
+    assert "tls.sni" not in _tunnel_egress(p.text)
+
+  @pytest.mark.parametrize("mine", [True, False], ids=["the-pod", "another"])
+  def test_the_device_holds_and_decides(self, tmp_path, mine):
+    pol = packets(policy=NAMED, tables={})
+    p = self._plan(pol)
+    pod = "10.244.2.10"
+    if mine:
+      steps = [
+        ("the pod's SYN to 25 there: dropped per packet",
+         _syn(pod, 25), "drop"),
+        ("the pod's SYN to 443 there: held", _syn(pod, 443, 41001),
+         "allow", "{ state: pending }"),
+        ("its hello names x.test: denied",
+         tl._hello("172.18.0.2", 41001, "x.test", dst=pod), "drop",
+         "{ state: deny }"),
+        ("another flow's SYN: held", _syn(pod, 443, 41002), "allow",
+         "{ state: pending }"),
+        ("its hello names y.test: allowed",
+         tl._hello("172.18.0.2", 41002, "y.test", dst=pod), "drop",
+         "{ state: allow }"),
+      ]
+    else:
+      steps = [
+        ("another socket's SYN to 25 passes", _syn(pod, 25), "allow"),
+        ("and to 443 is not held", _syn(pod, 443, 41001), "allow",
+         "{ state: none }"),
+      ]
+    chain = (200, AGENT_CG, 300) if mine else (200, 301)
+    path = tmp_path / "tun.pkt"
+    path.write_text(_tunnel_case(p, steps, socket_cgroups=chain))
+    tl._run(path)
+
 class TestExplain:
   """f-agent explain from and to a selected hostNetwork pod."""
 
@@ -729,6 +811,49 @@ class TestExplain:
     rc, doc = self._ask(c, "pod shop/other", "pod other/sshd:22/tcp",
                         translate.Config(masquerade=True, routing="tunnel"))
     assert rc == 0, doc["headline"]
+
+  def test_by_name_to_another_nodes_pod_through_the_tunnel(self):
+    c = _cluster(packets(policy=NAMED, tables={}))
+    views = explain.model_views(c, translate.Config(
+      masquerade=True, routing="tunnel", l7=True))
+
+    def ask(src, sni):
+      out = io.StringIO()
+      rc = explain.cli(["--from", "pod", src, "--to", "pod",
+                        "other/sshd:443/tcp", "--sni", sni, "--json"],
+                       out=out, err=io.StringIO(),
+                       gather_fn=lambda _a: (c, views))
+      return rc, json.loads(out.getvalue())
+    rc, doc = ask("shop/agent", "x.test")
+    assert rc == 1 and doc["headline"].startswith(
+      "DROPPED by FirewallPolicy agents-out, rule 2"), doc["headline"]
+    hop = doc["legs"][0]["hops"][-1]
+    assert (hop["zone"], hop["hook"]) == ("overlay", "tc_egress")
+    rc, doc = ask("shop/agent", "y.test")
+    assert rc == 0, doc["headline"]
+    rc, doc = ask("shop/other", "x.test")
+    assert rc == 0, doc["headline"]
+
+  def test_simulate_through_the_tunnel(self, tmp_path):
+    # A proposed policy, through the tunnel: the same walk.
+    c = _cluster()
+    views = explain.model_views(c, translate.Config(
+      masquerade=True, routing="tunnel"))
+    f = tmp_path / "p.json"
+    pol = packets()
+    f.write_text(json.dumps({
+      "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+      "metadata": {"name": pol.name}, "spec": pol.spec}))
+    argv = ["--from", "pod", "shop/agent", "--to", "pod",
+            "other/sshd:25/tcp", "--json"]
+    for policy, want in (([], 0), (["--policy", str(f)], 1)):
+      out = io.StringIO()
+      rc = explain.simulate_cli(argv + policy, out=out, err=io.StringIO(),
+                                gather_fn=lambda _a: (c, views),
+                                record_fn=dict)
+      assert rc == want, out.getvalue()
+    hop = json.loads(out.getvalue())["report"]["legs"][0]["hops"][-1]
+    assert (hop["zone"], hop["hook"]) == ("overlay", "tc_egress")
 
   def test_to_another_nodes_pod_through_wireguard_is_not_decided(self):
     # It leaves the uplink inside the node's WireGuard, which the rules

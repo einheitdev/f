@@ -153,7 +153,24 @@ host network.
       families: its answers leave by the uplink as established;
       `f-agent explain` answers so; and a policy whose pods block reads
       the sender's address and has a @tc_egress(pods) block is
-      PARTIAL on every node, saying both.
+      PARTIAL on every node, saying both;
+  L23. to a pod on another node: a FirewallPolicy `host-tun` selecting
+      the `host` pods with `spec.hostNetwork: true`, dropping TCP 80
+      per packet and evil.allowed.test by name, is in force on every
+      node, its first drop on the first node (host-0's connections to
+      the server pod on the last node on 80, every 50 ms) at most 1 s
+      after that node's /status says it is in force; from host-0, both
+      families, the server pod answers www.allowed.test and not
+      evil.allowed.test (reset) or port 80 (no connection); from hostb-0
+      beside it, and from the first node itself, it answers both; then
+      `nodes-no-evil` (L18) resets the first node's own connection to
+      the server pod by evil.allowed.test and lets www.allowed.test by.
+      Natively routed these leave by the uplink; through the tunnel
+      they are decided at the tunnel's device, before they are
+      encapsulated; through WireGuard they are not decided (the
+      WireGuard device is an L3 device, which fwl writes no rules for,
+      and the uplink sees them encrypted), which the check expects
+      there: answered, by every name and port;
 
 Then rules by name timed (`--names-only` runs this alone):
 
@@ -879,6 +896,24 @@ def host_pkts(w4, w6, opted=True):
         "allow if conntrack(pkt).state in [established, related]\n"
         "drop if pkt.proto == tcp and pkt.dst_port == 80\n"
         + "".join(allow) + "default drop\n")}}
+
+# The FirewallPolicy of L23: the `host` pods to other nodes' pods, per
+# packet and by name.
+HOST_TUN = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+  "metadata": {"name": "host-tun"},
+  "spec": {
+    "namespaceSelector": {"matchLabels": {
+      "kubernetes.io/metadata.name": "demo"}},
+    "podSelector": {"matchLabels": {"role": "host"}},
+    "hostNetwork": True,
+    "policy": (
+      "endpoints pods\n"
+      "@tc_ingress(pods)\n"
+      "allow if conntrack(pkt).state in [established, related] and not l7\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 80\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni == "
+      "\"evil.allowed.test\"\n")}}
 
 # L21's PARTIAL policy: a pods block that reads the sender's address,
 # and one of what is delivered to the pods.
@@ -1622,10 +1657,11 @@ def firewall_scenario(run, results, nodes, has6):
     f"names {names}; lines {lines[:4]}")
 
 def node_scenario(run, results, docker, nodes, web, has6, image,
-                  names=None):
-  """L18-L21: the node's own connections by name, a hostNetwork pod's
-  by its policy, from its start, and per packet. `names`: the web
-  servers' containers (web_names)."""
+                  names=None, encryption="none"):
+  """L18-L21 and L23: the node's own connections by name, a hostNetwork
+  pod's by its policy, from its start, per packet, and to another
+  node's pod. `names`: the web servers' containers (web_names);
+  `encryption` the cluster's (`decided_across`)."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -1730,6 +1766,10 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
                    names or web_names(run.cluster))
   startup_scenario(run, results, nodes, w4, image)
   run.k("delete", "firewallpolicy", "host-pods")
+  base.wait("host-pods gone on every node", lambda: all(
+    firewall_state(d, "host-pods") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  tunnel_scenario(run, results, docker, nodes, has6, encryption)
 
 def knock(run, pod, addr, port):
   """(word, address, seconds) of KNOCK in pod demo/<pod>."""
@@ -1991,6 +2031,87 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
     + "; ".join(f"{n}: {w[:300]}" for n, w in said.items())
     + "; " + detail)
 
+def decided_across(encryption):
+  """Whether a hostNetwork pod's connections to another node's pods are
+  decided on a cluster of `encryption`: natively routed (they leave the
+  uplink as they are) and through the tunnel (at its device), not
+  through WireGuard (docs/kubernetes.md, "hostNetwork pods by
+  name")."""
+  return encryption != "wireguard"
+
+def tunnel_scenario(run, results, docker, nodes, has6, encryption):
+  """L23: a selected hostNetwork pod's connections to a pod on another
+  node, per packet and by name, and the node's own by name."""
+  fams = (4, 6) if has6 else (4,)
+  srv = dual.pod_ips(run, "demo", "role=server")["srv"]
+  # host-0, on the first node; the server pod is on the last.
+  i0, near = 0, nodes[0]
+  if srv["node"] == near:
+    raise RuntimeError(f"the server pod is on {near}, beside host-0")
+  decided = decided_across(encryption)
+  cut = {"RST": "RST" if decided else "OK",
+         "NOCONN": "NOCONN" if decided else "OK"}
+  # From the first node's "in force" to host-0's first connection to
+  # the server pod on 80 it drops (enforce_timing probes from host-0).
+  timing = enforce_timing(run, [near], "host-tun", srv["4"], 80,
+                          lambda: apply_and_wait(run, HOST_TUN, "host-tun"))
+  states = {n: firewall_state(d, "host-tun")
+            for n, d in agent_status(run).items()}
+  cases = []
+  for f in fams:
+    a = srv.get(str(f))
+    if not a:
+      continue
+    cases += [
+      (f"host-{i0} IPv{f} srv www", hello(run, f"host-{i0}", a, f,
+                                          "www.allowed.test"), "OK"),
+      (f"host-{i0} IPv{f} srv evil", hello(run, f"host-{i0}", a, f,
+                                           "evil.allowed.test"),
+       cut["RST"]),
+      (f"host-{i0} IPv{f} srv:80", hello(run, f"host-{i0}", a, f,
+                                         "http:www.allowed.test"),
+       cut["NOCONN"]),
+      (f"hostb-{i0} IPv{f} srv evil", hello(run, f"hostb-{i0}", a, f,
+                                            "evil.allowed.test"), "OK"),
+      (f"hostb-{i0} IPv{f} srv:80", hello(run, f"hostb-{i0}", a, f,
+                                          "http:www.allowed.test"), "OK"),
+      (f"node {i0} IPv{f} srv evil", node_hello(
+        run, docker, near, a, f, "evil.allowed.test"), "REACHED"),
+    ]
+  run.k("delete", "firewallpolicy", "host-tun")
+  base.wait("host-tun gone on every node", lambda: all(
+    firewall_state(d, "host-tun") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  apply_and_wait(run, NODES_NO_EVIL, "nodes-no-evil")
+  for f in fams:
+    a = srv.get(str(f))
+    if not a:
+      continue
+    cases += [
+      (f"node {i0} IPv{f} srv evil by nodes-no-evil", node_hello(
+        run, docker, near, a, f, "evil.allowed.test"),
+       "RST" if decided else "REACHED"),
+      (f"node {i0} IPv{f} srv www by nodes-no-evil", node_hello(
+        run, docker, near, a, f, "www.allowed.test"), "REACHED"),
+    ]
+  run.k("delete", "firewallpolicy", "nodes-no-evil")
+  base.wait("nodes-no-evil gone on every node", lambda: all(
+    firewall_state(d, "nodes-no-evil") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  how = ("decided" if decided else
+         "not decided through WireGuard, as documented")
+  name = ("L23. a selected hostNetwork pod to a pod on another node, per "
+          f"packet and by name, and the node's own by name: {how}; the "
+          "other pod and the node untouched")
+  judge(results, name, cases)
+  ok, detail = results[name]
+  timed = timing_ok(timing, [near]) if decided else True
+  results[name] = (
+    ok and len(states) >= 2 and set(states.values()) == {"enforced"}
+    and timed,
+    f"in force to first drop: {format_timing(timing)}; states {states}; "
+    + detail)
+
 def explain_sni(run, f_pod, src, dst, sni):
   """(verdict, headline) of `f-agent explain --from pod <src> --to <dst>
   --sni <sni>` in f pod `f_pod`'s agent: what the node's own policy and
@@ -2198,7 +2319,7 @@ def main():
                   help="delete the cluster and the web servers at the end")
   ap.add_argument("--docker", default="docker")
   ap.add_argument("--node-only", action="store_true",
-                  help="run L18-L21 alone (the node's own connections and "
+                  help="run L18-L23 alone (the node's own connections and "
                   "the hostNetwork pods'), to look at them again")
   ap.add_argument("--names-only", action="store_true",
                   help="run L22 alone (rules by name in force when "
@@ -2256,7 +2377,8 @@ def main():
         firewall_scenario(run, results, nodes, has6)
         names_scenario(run, results, nodes, web)
       node_scenario(run, results, args.docker, nodes, web, has6,
-                    args.compiler_image, web_names(args.name))
+                    args.compiler_image, web_names(args.name),
+                    encryption=args.encryption)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -2267,8 +2389,8 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == (1 if args.names_only else 4 if args.node_only
-                        else 22)
+  ok = len(results) == (1 if args.names_only else 5 if args.node_only
+                        else 23)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

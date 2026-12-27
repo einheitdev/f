@@ -731,13 +731,18 @@ def test_proxy_to_beside_every_policy_by_name_is_past_the_maps():
 
 def test_the_nodes_rules_by_name_hold_at_the_uplink_alone(measured):
   # The park for the box's own sockets is in the uplink's @tc_egress
-  # and its server-facing check in the uplink's @tc_ingress; the pods'
-  # hooks are as they were without it, in maps and in stack.
+  # and its server-facing check in the uplink's @tc_ingress (and, with
+  # the tunnel, in its device's @tc_egress, where the node's own
+  # connections to other nodes' pods leave); the pods' hooks are as
+  # they were without it, in maps and in stack.
   for name, shape in widest():
     prog = analyzer.analyze(parser.parse(render(shape, fw=[fw_node()])))
     parks = {(z.zone_name, z.hook.kind) for z in prog.programs
              if z.l7_park is not None}
-    assert parks == {("uplink", "tc_egress")}, name
+    want = {("uplink", "tc_egress")}
+    if shape["routing"] == "tunnel" and shape["encryption"] == "none":
+      want.add(("overlay", "tc_egress"))
+    assert parks == want, name
     for a, b in ((f"{name}-fwl7", f"{name}-fwl7-node"),) + (
         ((f"{name}-sni-fwl7", f"{name}-sni-fwl7-node"),)
         if shape["fqdn_on"] else ()):
@@ -748,8 +753,10 @@ def test_the_nodes_rules_by_name_hold_at_the_uplink_alone(measured):
           after = measured.shapes[b][obj][kernel]
           assert {p: c.bytes for p, c in before.items()} == {
             p: c.bytes for p, c in after.items()}, (b, obj, kernel)
-      for obj in ("uplink.tc_egress", "uplink.tc_ingress"):
-        assert measured.maps[b][obj] <= MAPS_MAX, (b, obj)
+      for obj in ("uplink.tc_egress", "uplink.tc_ingress",
+                  "overlay.tc_egress", "overlay.tc_ingress"):
+        if obj in measured.maps[b]:
+          assert measured.maps[b][obj] <= MAPS_MAX, (b, obj)
 
 def test_a_proxy_by_name_costs_what_one_by_port_does(measured):
   # A `proxy to` by name terminates by its packet part (the sources'
