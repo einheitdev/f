@@ -2100,7 +2100,8 @@ def scenario_status(b):
   st = b.control(36)
   check("f-l7 is up, its heartbeat under a second old",
         st.get("state") == "up" and st.get("up") is True and
-        0 <= (st.get("heartbeat_age_ms") or -1) < 1000, st)
+        isinstance(st.get("heartbeat_age_ms"), int) and
+        0 <= st["heartbeat_age_ms"] < 1000, st)
   lan = next((z for z in st.get("zones", []) if z.get("zone") == "lan"), {})
   check("zone lan holds 443 and 80, in fwl compile's words",
         "tcp/443" in lan.get("held", []) and
