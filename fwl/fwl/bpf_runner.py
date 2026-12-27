@@ -723,7 +723,11 @@ def _load_and_run_seq(
     for map_name, entries in map_init.items():
       # A map only a later object declares (a table only the zone's
       # other block reads) is seeded there; one no object declares is
-      # still the error it always was.
+      # still the error it always was, unless the seed is empty (another
+      # zone's Services selection map with no backend in the case: no
+      # entry to write, wherever the map is).
+      if not entries and not any(has(o, map_name) for o in objs):
+        continue
       if has(obj, map_name) or not any(has(o, map_name) for o in objs):
         _populate_map(libbpf, obj, map_name, entries)
     # A later object's own maps -- those it does not share -- are

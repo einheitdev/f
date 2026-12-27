@@ -13008,8 +13008,17 @@ def _l7_cgroups_helper(zp) -> str:
 # no socket or one that is not a full socket (a TIME_WAIT one; a
 # request socket answers for its listener), which ends the walk: such
 # a packet is in no table. A tc program alone has an skb to ask.
+#
+# A function of its own (global, so the verifier walks it once): inlined,
+# each of the walk's ways out went on to every rule after it, and a block
+# whose rules each read the table (a pods block's rules for a
+# hostNetwork pod at the uplink, every one under its selector) took the
+# verifier tens of thousands of instructions a rule more (Linux 6.12).
+# The context is the program's own, never null; the check is for the
+# verifier, which takes a global function's pointers as maybe null.
 _CGROUP_WALK = """\
-static __always_inline int fwl_tbl_{tid}_cgroup(struct xdp_md *ctx) {{
+__attribute__((noinline)) int fwl_tbl_{tid}_cgroup(struct xdp_md *ctx) {{
+  if (!ctx) return 0;
   for (int l = 0; l < {levels}; l++) {{
     __u64 id = bpf_skb_ancestor_cgroup_id(ctx, l);
     if (!id) return 0;
