@@ -36,6 +36,16 @@ still IPv4), with the same protocol number. On an IPv6-only cluster the
 IPv6 range set is the only one. The node must forward IPv6
 (`net.ipv6.conf.all.forwarding`, which kubeadm already requires of a
 dual-stack node); the agent raises it if it is not, and says so.
+
+**Reverse-path filtering** with the tunnel: the node's own connection to
+another node's pod leaves by the tunnel's device, from the node's
+address, and the answer comes back by the underlay (the other node
+routes the node's address there, not into its tunnel); a pod's
+connection to another node's address arrives by the underlay too, and a
+hostNetwork pod's by the device. Strict filtering (rp_filter 1) drops
+each, as the node's route back to the sender is the other way. With the
+tunnel on, the agent makes the filtering loose (2) on the uplinks and
+the device where it is strict, and says so (`loosen_rp_filter`).
 """
 
 import ipaddress
@@ -307,3 +317,154 @@ def ephemeral_ports(path="/proc/sys/net/ipv4/ip_local_port_range"):
     return first, last
   except (OSError, ValueError):
     return None
+
+class Sysctl:
+  """The node's sysctls, read and written as files under `root`
+  (/proc/sys; a directory of files in tests, which change no box's)."""
+
+  def __init__(self, root="/proc/sys"):
+    self.root = root
+
+  def _path(self, key):
+    return os.path.join(self.root, *key.split("/"))
+
+  def get(self, key):
+    """The value of `key` ("net/ipv4/conf/eth0/rp_filter"), stripped;
+    None when there is no such key (no such interface)."""
+    try:
+      with open(self._path(key), encoding="utf-8") as fh:
+        return fh.read().strip()
+    except FileNotFoundError:
+      return None
+
+  def set(self, key, value):
+    """Write `value` to `key`. Raises OSError when it cannot (a
+    read-only /proc/sys, an interface gone)."""
+    with open(self._path(key), "w", encoding="utf-8") as fh:
+      fh.write(f"{value}\n")
+
+# The node's /proc/sys/net as the DaemonSet mounts it into the agent's
+# container, writable: the container's own /proc/sys is read-only, as in
+# every unprivileged container. The agent is in the node's network
+# namespace (hostNetwork), which is the one these files are of.
+HOST_PROC_SYS = "/host/proc/sys"
+
+def host_sysctl():
+  """The node's sysctls: under HOST_PROC_SYS where the DaemonSet mounts
+  the node's /proc/sys/net there, else /proc/sys (read-only in the
+  agent's container, so a write is refused)."""
+  if os.path.isdir(os.path.join(HOST_PROC_SYS, "net")):
+    return Sysctl(HOST_PROC_SYS)
+  return Sysctl()
+
+# Reverse-path filtering, net.ipv4.conf.<dev>.rp_filter: 0 off, 1 strict
+# (the route back to the sender must leave by the interface the packet
+# came in by), 2 loose (any route back will do). The kernel takes the
+# larger of conf/all and conf/<dev> (IN_DEV_RPFILTER, IN_DEV_MAXCONF), so
+# a device at 2 is loose whatever `all` says, and one at 0 is as strict
+# as `all`.
+RP_STRICT = 1
+RP_LOOSE = 2
+# Where the agent writes down what it loosened, for the uninstall to
+# put back. Under the run directory: gone at a reboot, as the sysctls'
+# values are.
+RP_RECORD = "rp_filter.json"
+
+def rp_filter_key(dev):
+  """The sysctl key of `dev`'s reverse-path filtering."""
+  return f"net/ipv4/conf/{dev}/rp_filter"
+
+def _rp_value(text):
+  try:
+    return int(text)
+  except (TypeError, ValueError):
+    return None
+
+def loosen_rp_filter(devices, sysctl):
+  """Make reverse-path filtering loose on each of `devices` where it is
+  strict: where max(all, device) is 1, the device's value becomes 2.
+  Nothing else is changed: a device whose filtering is off (0, `all` 0
+  too) stays off, a loose one stays loose, and `all` is never written.
+
+  Returns {"all": int, "devices": {dev: {"value", "effective"}},
+  "changed": [(dev, old, new)], "refused": {dev: error}}; a device with
+  no key (no such interface, or no IPv4 on the node) is left out."""
+  every = _rp_value(sysctl.get(rp_filter_key("all"))) or 0
+  out = {"all": every, "devices": {}, "changed": [], "refused": {}}
+  for dev in devices:
+    value = _rp_value(sysctl.get(rp_filter_key(dev)))
+    if value is None:
+      continue
+    if max(every, value) == RP_STRICT:
+      try:
+        sysctl.set(rp_filter_key(dev), RP_LOOSE)
+      except OSError as exc:
+        out["refused"][dev] = str(exc)
+      else:
+        out["changed"].append((dev, value, RP_LOOSE))
+        value = RP_LOOSE
+    out["devices"][dev] = {"value": value, "effective": max(every, value)}
+  return out
+
+def remember_rp_filter(run_dir, changed):
+  """Add what `loosen_rp_filter` changed ([(dev, old, new)]) to the
+  record in `run_dir`, keeping a device's first old value: an agent
+  started again finds its own 2, not what the node had."""
+  path = os.path.join(run_dir, RP_RECORD)
+  try:
+    with open(path, encoding="utf-8") as fh:
+      record = json.load(fh)
+  except (OSError, ValueError):
+    record = {}
+  for dev, old, new in changed:
+    record.setdefault(dev, {"was": old, "set": new})
+  os.makedirs(run_dir, exist_ok=True)
+  fd, tmp = tempfile.mkstemp(dir=run_dir, prefix=".rp_filter.")
+  with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(record, fh, sort_keys=True)
+  os.replace(tmp, path)
+  return record
+
+def restore_rp_filter(run_dir, sysctl):
+  """Put back the reverse-path filtering the agent loosened, as the
+  record in `run_dir` says, where the value is still the agent's (one
+  changed since is someone else's and stays); the record removed.
+  Returns [(dev, now, back)] written; a device it cannot write is
+  left as it is."""
+  path = os.path.join(run_dir, RP_RECORD)
+  try:
+    with open(path, encoding="utf-8") as fh:
+      record = json.load(fh)
+  except FileNotFoundError:
+    return []
+  except (OSError, ValueError):
+    record = {}
+  back = []
+  for dev, rec in sorted(record.items()):
+    now = _rp_value(sysctl.get(rp_filter_key(dev)))
+    if now is None or now != rec.get("set"):
+      continue
+    try:
+      sysctl.set(rp_filter_key(dev), rec["was"])
+    except OSError:
+      continue
+    back.append((dev, now, rec["was"]))
+  os.unlink(path)
+  return back
+
+def ipv4_links_of(addresses, run=default_run):
+  """The interfaces holding any of `addresses`' IPv4 ones (the node's
+  InternalIPs), sorted: the uplinks the underlay arrives by."""
+  want = set()
+  for a in addresses:
+    ip = ipaddress.ip_address(a)
+    if ip.version == 4:
+      want.add(str(ip))
+  if not want:
+    return []
+  out = set()
+  for link in json.loads(run(["ip", "-j", "-4", "addr", "show"]) or "[]"):
+    for a in link.get("addr_info") or []:
+      if a.get("local") in want and link.get("ifname"):
+        out.add(link["ifname"])
+  return sorted(out)

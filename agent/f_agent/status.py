@@ -79,6 +79,11 @@ class NodeState:
       "fqdn": {"policies": 0},
       "config": {"unknown_keys": []},
       "wireguard": None,
+      # With the tunnel, reverse-path filtering on the uplinks and the
+      # device (Agent.loosen_rp_filter): `all`, each device's own value
+      # and the one in effect, and those it could not loosen. None
+      # without the tunnel.
+      "rp_filter": None,
       # XDP NodePort acceleration: what the node asks for, and what fd
       # did with it (`document`).
       "nodeport_acceleration": {"asked": "off"},
@@ -413,6 +418,13 @@ def problems(doc):
     for ifname, why in sorted((lb.get("errors") or {}).items()):
       out.append(f"LoadBalancer addresses cannot be announced on "
                  f"{ifname}: {why}")
+  rp = doc.get("rp_filter") or {}
+  if rp.get("refused"):
+    out.append("reverse-path filtering is strict on "
+               + ", ".join(rp["refused"]) + " and the agent cannot "
+               "loosen it: the node's connections to other nodes' pods "
+               "through the tunnel go unanswered (set "
+               "net.ipv4.conf.<interface>.rp_filter to 2)")
   wg = doc.get("wireguard")
   if wg:
     missing = sorted(set(wg.get("expected") or ())

@@ -23,10 +23,11 @@ So the hook asks the API whether the DaemonSet is going:
 
 On uninstall the hook removes `05-f.conflist` (only if it is f-cni's)
 and `/opt/cni/bin/f-cni`, removes the agent's routes to the other nodes'
-pods, and leaves a marker in `/run/f` that makes `fd`'s stop detach
-everything even under `on_stop: keep`. Either way it then writes the
-decision for `fd`'s own preStop, which waits for it so that `fd` does
-not stop before it knows which stop it is.
+pods, puts back the reverse-path filtering the tunnel loosened (where
+it is still what the agent set), and leaves a marker in `/run/f` that
+makes `fd`'s stop detach everything even under `on_stop: keep`. Either
+way it then writes the decision for `fd`'s own preStop, which waits for
+it so that `fd` does not stop before it knows which stop it is.
 """
 
 import contextlib
@@ -133,14 +134,17 @@ def ask(client, namespace, name):
 def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
              node_name="", routes=True, sync_routes=node.sync_routes,
              remove_tunnel=node.remove_tunnel, remove_wireguard=None,
-             ready_taint=""):
-  """The hook. Returns True when it uninstalled."""
+             ready_taint="", sysctl=None):
+  """The hook. Returns True when it uninstalled. `sysctl`: where the
+  reverse-path filtering the tunnel loosened is put back (the node's
+  own, node.host_sysctl, by default)."""
   status, doc = ask(client, namespace, name)
   uninstall, why = decide(status, doc)
   if uninstall:
     with node_lock(run_dir):
       _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
-                 sync_routes, remove_tunnel, remove_wireguard)
+                 sync_routes, remove_tunnel, remove_wireguard,
+                 sysctl if sysctl is not None else node.host_sysctl())
     if ready_taint and node_name:
       # The node is no longer f's to hold (taint.py): a taint an agent
       # put back must not outlive f.
@@ -156,7 +160,7 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
   return uninstall
 
 def _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
-               sync_routes, remove_tunnel, remove_wireguard):
+               sync_routes, remove_tunnel, remove_wireguard, sysctl):
   """The uninstall itself: the marker first, then what f put on the
   node. Under `node_lock`."""
   LOG.warning("pre-stop: f is being removed (%s): taking away its CNI "
@@ -182,6 +186,16 @@ def _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
       remove_tunnel()
     except Exception as exc:  # noqa: BLE001 - best effort on the way out
       LOG.warning("pre-stop: tunnel device: %s", exc)
+  # The reverse-path filtering the tunnel had loosened, back to what the
+  # node had (node.restore_rp_filter): f's tunnel is gone, so nothing of
+  # f's needs it loose. A mere stop or upgrade leaves it loose, as the
+  # tunnel stays and carries the node's connections meanwhile.
+  try:
+    for dev, now, was in node.restore_rp_filter(run_dir, sysctl):
+      LOG.info("pre-stop: net.ipv4.conf.%s.rp_filter %d -> %d, as the node "
+               "had it before f's tunnel", dev, now, was)
+  except Exception as exc:  # noqa: BLE001 - best effort on the way out
+    LOG.warning("pre-stop: rp_filter: %s", exc)
   # The WireGuard device of `encryption: wireguard`, and the rules
   # into its table. The key stays on the node, for a reinstall.
   if remove_wireguard is not None:

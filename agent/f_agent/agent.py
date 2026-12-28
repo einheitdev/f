@@ -340,7 +340,7 @@ class Agent:
                health=None, taints=None, pod_cidrs=None, events=None,
                monotonic=time.monotonic, policy_health=None, wg=None,
                wg_publisher=None, state=None, firewall_registry=None,
-               firewall_health=None, dsr_publisher=None):
+               firewall_health=None, dsr_publisher=None, sysctl=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -363,6 +363,11 @@ class Agent:
     # Raises the node's IPv6 forwarding (injected: tests run on a box
     # whose sysctls are not theirs to change).
     self.ipv6_forwarding = ipv6_forwarding
+    # The node's sysctls, where the tunnel's reverse-path filtering is
+    # loosened (injected likewise).
+    self.sysctl = sysctl if sysctl is not None else node.host_sysctl()
+    # What was last said of reverse-path filtering, said once a change.
+    self.rp_said = None
     # The health-check node ports of Local LoadBalancers, served from
     # here (healthcheck.py); injected so tests bind no port.
     self.health = health if health is not None else (
@@ -505,6 +510,7 @@ class Agent:
       if go and me is not None:
         if self._tunnel:
           self.ensure_tunnel(me)
+          self.loosen_rp_filter(me)
         self.ensure_wireguard(me)
 
   def _find_uplink(self, me):
@@ -1255,6 +1261,46 @@ class Agent:
     self.rec.tunnel_dev = node.TUNNEL_DEVICE
     LOG.info("tunnel: %s up, mtu %d (uplink %s, %d)", node.TUNNEL_DEVICE,
              self.tunnel_mtu, ifname, under)
+
+  def loosen_rp_filter(self, me):
+    """With the tunnel up, reverse-path filtering loose (2) where it is
+    strict on the uplinks and the device (node.py, "Reverse-path
+    filtering"), every pass: a node whose sysctls are applied again
+    (systemd-sysctl at a package upgrade) is loosened again, and says
+    so. Each change is logged with its old and new value and written
+    down for the uninstall to put back; the device's and uplinks'
+    values are the `rp_filter` fact of /status."""
+    if not self.rec.tunnel_dev or me is None:
+      return
+    try:
+      devs = node.ipv4_links_of(me.internal_ips) + [self.rec.tunnel_dev]
+    except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+      LOG.warning("rp_filter: cannot find the uplinks: %s", exc)
+      return
+    got = node.loosen_rp_filter(devs, self.sysctl)
+    for dev, old, new in got["changed"]:
+      LOG.warning("rp_filter: net.ipv4.conf.%s.rp_filter %d -> %d (loose): "
+                  "through the tunnel, the node's connections to other "
+                  "nodes' pods are answered by the underlay, which strict "
+                  "filtering drops (%s)", dev, old, new,
+                  docs.url("kubernetes.md", "reverse-path-filtering"))
+    if got["changed"]:
+      try:
+        node.remember_rp_filter(self.args.run_dir, got["changed"])
+      except OSError as exc:
+        LOG.warning("rp_filter: cannot write down what it was: %s", exc)
+    refused = tuple(sorted(got["refused"].items()))
+    if refused != self.rp_said:
+      self.rp_said = refused
+      for dev, why in refused:
+        LOG.error("rp_filter: net.ipv4.conf.%s.rp_filter is strict and the "
+                  "agent cannot loosen it (%s): the node's connections to "
+                  "other nodes' pods through the tunnel go unanswered. Set "
+                  "it to 2 (%s)", dev, why,
+                  docs.url("kubernetes.md", "reverse-path-filtering"))
+    self.state.set("rp_filter", {
+      "all": got["all"], "devices": got["devices"],
+      "refused": sorted(got["refused"])})
 
   def ensure_wireguard(self, me):
     """With encryption, the node's WireGuard device, made once and sized

@@ -566,6 +566,13 @@ spec:
             - name: cgroup
               mountPath: /host/sys/fs/cgroup
               readOnly: true
+            # The node's /proc/sys/net, writable (the container's own
+            # /proc/sys is read-only): with `routing: tunnel` the agent
+            # loosens reverse-path filtering on the uplinks and the
+            # tunnel's device (docs/kubernetes.md, "Reverse-path
+            # filtering"). Its NET_ADMIN governs these keys.
+            - name: proc-sys-net
+              mountPath: /host/proc/sys/net
             {{- with .Values.extraVolumeMounts.agent }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -650,6 +657,10 @@ spec:
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup
+            type: Directory
+        - name: proc-sys-net
+          hostPath:
+            path: /proc/sys/net
             type: Directory
         - name: cni-bin
           hostPath:
