@@ -20,7 +20,12 @@ saw:
   * the park counted both RSTs and the device refused nothing;
   * planted: the @tc_ingress object of a zone that holds nothing (no
     `fwl_tun_own_rst`) refuses the RST as `no_key`, and the node's
-    socket is left waiting.
+    socket is left waiting;
+  * a frame from the peer whose outer packet this node's underlay gave
+    f-l7's mark (kept through the decapsulation, in one namespace) is
+    not taken for f's RST: it has its key, and a spoofed inner source
+    is still refused (`bad_source`); planted, a check of the mark
+    alone lets it by uncounted.
 
 Needs root (CONTRIBUTING.md, "Tests that need root").
 """
@@ -253,3 +258,135 @@ def test_planted_an_ingress_that_lets_no_rst_by_leaves_the_socket():
   assert out["client"] == "waiting", out
   assert out["tun"].get("no_key", 0) >= 1, out
   assert out["server"] == "reset", out
+
+
+# What `fwl_tun_own_rst` must not let by: a frame from another node
+# whose outer packet was given f-l7's mark on this node's underlay (a
+# tc program, a netfilter rule) before the device decapsulated it. The
+# device keeps the mark on the inner packet in the same namespace, so
+# at the tunnel zone's @tc_ingress it carries f-l7's mark; it also has
+# the key the decapsulation gave it, and so meets the source check
+# (`fwl_tun_in`) as any other frame does.
+_MARKER = f"""\
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+SEC("tc")
+int fwl_tc_ingress(struct __sk_buff *ctx) {{
+  ctx->mark = {MARK:#x};
+  return 0;
+}}
+
+char _license[] SEC("license") = "GPL";
+"""
+
+# An address of this node's pod range, which no other node speaks for,
+# and one of the peer's.
+SPOOFED = "10.244.0.99"
+LEGIT = "10.244.1.11"
+_KEY_CHECK = "return bpf_skb_get_tunnel_key(ctx, &key, sizeof(key), 0) != 0;"
+
+
+def _spoof_child(egress_src, ingress_src):
+  """Runs in a network namespace of its own: the peer sends a datagram
+  through its VXLAN device from its own pod's address, then one from an
+  address of this node's pod range, every underlay frame here given
+  f-l7's mark; the tunnel's stats after each."""
+  peer = cb.Peer()
+  try:
+    ifindex = _build(peer)
+
+    def inside():
+      # The peer's device sends to this node, from both addresses.
+      cb._sh("ip", "link", "del", "vx1")
+      cb._sh("ip", "link", "add", "vx1", "address", PEER_MAC, "type",
+             "vxlan", "id", "2", "local", PEER, "remote", NODE,
+             "dstport", "8472", "nolearning")
+      cb._sh("ip", "link", "set", "vx1", "up")
+      for a in (SPOOFED, LEGIT):
+        cb._sh("ip", "addr", "add", f"{a}/32", "dev", "lo")
+      cb._sh("ip", "route", "add", "10.244.0.0/24", "dev", "vx1")
+      cb._sh("ip", "neigh", "replace", "10.244.0.5", "lladdr", MAC, "dev",
+             "vx1")
+    peer.enter(inside)
+    out = {}
+    with l7_bench.L7Bench([egress_src, ingress_src, _MARKER]) as b:
+      lib = b._lib
+      lib.bpf_prog_attach_opts.restype = ctypes.c_int
+      lib.bpf_prog_attach_opts.argtypes = [ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_void_p]
+      for prefix, addr in NODES.items():
+        k, v = _nodes_key_value(prefix, addr)
+        b.map_put(_node_map(egress_src), k, v)
+      if b.has_map(l7_abi.CFG_MAP):
+        b.map_put(l7_abi.CFG_MAP, struct.pack("<I", l7_abi.CFG_MARK),
+                  struct.pack("<Q", MARK))
+      for obj, dev, how in ((0, ifindex, _BPF_TCX_EGRESS),
+                            (1, ifindex, _BPF_TCX_INGRESS),
+                            (2, socket.if_nametoindex("u0"),
+                             _BPF_TCX_INGRESS)):
+        if lib.bpf_prog_attach_opts(b.prog_fd(obj), dev, how, None):
+          raise OSError(ctypes.get_errno(), "tcx attach")
+      for name, src in (("legit", LEGIT), ("spoofed", SPOOFED)):
+        before = _tun_stats(b, egress_src)
+
+        def send(src=src):
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.bind((src, 0))
+          s.sendto(b"x" * 32, ("10.244.0.5", 9))
+          s.close()
+        peer.enter(send)
+        time.sleep(0.3)
+        after = _tun_stats(b, egress_src)
+        out[name] = {k: v - before.get(k, 0) for k, v in after.items()
+                     if v != before.get(k, 0)}
+    return out
+  finally:
+    peer.close()
+
+
+def _run_spoof(egress_src, ingress_src):
+  r, w = os.pipe()
+  pid = os.fork()
+  if pid == 0:
+    os.close(r)
+    try:
+      os.unshare(os.CLONE_NEWNET)
+      res = {"ok": _spoof_child(egress_src, ingress_src)}
+    except BaseException as exc:  # noqa: BLE001 - reported to the parent
+      res = {"error": f"{type(exc).__name__}: {exc}"}
+    os.write(w, json.dumps(res).encode())
+    os._exit(0)
+  os.close(w)
+  data = b""
+  while chunk := os.read(r, 65536):
+    data += chunk
+  os.close(r)
+  os.waitpid(pid, 0)
+  res = json.loads(data)
+  assert "error" not in res, res["error"]
+  return res["ok"]
+
+
+@_SKIP
+def test_a_frame_marked_on_the_underlay_still_meets_the_source_check():
+  egress, ingress = _objects(HOLDS)
+  assert _KEY_CHECK in ingress
+  out = _run_spoof(egress, ingress)
+  # (The peer device's own IPv6 frames count as not_ip, and this node's
+  # ICMP answer to the legitimate datagram as encapsulated.)
+  assert out["legit"].get("decapsulated") == 1, out
+  assert "bad_source" not in out["legit"], out
+  assert out["spoofed"].get("bad_source") == 1, out
+  assert "decapsulated" not in out["spoofed"], out
+
+
+@_SKIP
+def test_planted_an_own_rst_check_of_the_mark_alone_lets_it_by():
+  # The mark does reach the device's @tc_ingress: a check that read the
+  # mark alone would let the spoofed frame by, unchecked and uncounted.
+  egress, ingress = _objects(HOLDS)
+  out = _run_spoof(egress, ingress.replace(_KEY_CHECK, "return 1;"))
+  for name in ("legit", "spoofed"):
+    assert "decapsulated" not in out[name], out
+    assert "bad_source" not in out[name], out
