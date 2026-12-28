@@ -37,11 +37,16 @@ transcript:
   L8. the drops by name reach `f-agent drops` (and `kubectl f drops`'
       line) with the name, and the allowed names `f-agent flows`;
   L9. strict reverse-path filtering on every node (rp_filter 1 on all,
-      default and eth0, inside the kind nodes): L2 and L4 still pass;
-      with the tunnel the nodes then get back what they had: a node's
-      own connection to another node's pod, and a pod's to a node's
-      address, are answered by the underlay, which strict filtering
-      refuses over IPv4 (L21 and L23 use those paths);
+      default and eth0, inside the kind nodes): L2 and L4 still pass.
+      Natively routed the agents leave it strict, and /status says no
+      `rp_filter`. With the tunnel, where a node's own connection to
+      another node's pod, and a pod's to a node's address, are
+      answered by the underlay, which strict filtering refuses over
+      IPv4, every agent loosens eth0 again (2) within 30 s, leaves
+      `all` at 1, logs `1 -> 2`, /status says eth0 and f_vxlan loose in
+      effect, and the first node's own connection to the server pod on
+      the last node over IPv4 is answered (docs/kubernetes.md,
+      "Reverse-path filtering"); L21 and L23 use those paths;
   L10. f-l7 killed: it comes back, connects to fd again, and decides as
       before;
   L15. HTTP/3's first packets (QUIC Initials) on UDP 443, which the
@@ -175,6 +180,16 @@ host network.
       WireGuard device is an L3 device, which fwl writes no rules for,
       and the uplink sees them encrypted), which the check expects
       there: answered, by every name and port;
+  L24. failing closed through the tunnel: with `host-tun` in force and
+      a server pod of its own on the last node (`fc-srv`, which logs
+      the bytes it read per connection and how it ended), host-0
+      connects to it, both families: with f-l7 up, an allowed
+      ClientHello (www.allowed.test) is answered and read whole; with
+      f-l7 SIGKILLed on the first node after the handshake, and the
+      hello sent 1.6 s later (its heartbeat stale, f-l7 checked not yet
+      back; else again, up to three times), both ends are reset within
+      a second and the server read 0 bytes. Through WireGuard the
+      connection is not held (as L23), so it is answered either way;
 
 Then rules by name timed (`--names-only` runs this alone):
 
@@ -585,6 +600,9 @@ print(json.dumps({"first_fail": fail, "last_ok": last_ok, "tries": n}))
 
 # The interfaces whose reverse-path filtering L9 makes strict.
 RP_KEYS = ("all", "default", "eth0")
+# How long an agent takes to loosen it again through the tunnel: a pass
+# runs every --resync (5 s), and node work at the latest with it.
+RP_LOOSEN_S = 30
 
 # How long after a node's /status says a FirewallPolicy in force its
 # first drop may come: the probe's period and timeout, and the kubectl
@@ -1319,7 +1337,7 @@ def judge(results, name, cases):
 
 
 def scenario(run, results, docker, web, nodes, has6, routing="native"):
-  """L1-L10. `routing`: the cluster's (`L9`'s restore)."""
+  """L1-L10. `routing`: the cluster's (what L9 expects of the agents)."""
   a = "tls-0"
   b = f"tls-{len(nodes) - 1}"
   fams = (4, 6) if has6 else (4,)
@@ -1455,23 +1473,10 @@ def scenario(run, results, docker, web, nodes, has6, routing="native"):
     cases.append((f"{a} -> srv IPv{f}", hello(
       run, a, "in.allowed.test", f, "in.allowed.test"), "OK"))
   judge(results, "L9. strict reverse-path filtering on the nodes", cases)
-  restored = ""
-  if routing == "tunnel":
-    # Through the tunnel a node's own connection to another node's pod
-    # leaves by the tunnel's device and is answered by the underlay (the
-    # other node routes the node's address there), and a pod's to the
-    # node's address arrives by it: strict reverse-path filtering drops
-    # both over IPv4 (the node's route to the pod is the device). Not
-    # f's to decide here: what L18-L23 check of those paths needs them
-    # answered, so the nodes get back what they had.
-    for (node, k), v in before.items():
-      if v:
-        subprocess.run([docker, "exec", node, "sysctl", "-qw",
-                        f"net.ipv4.conf.{k}.rp_filter={v}"], check=False)
-    restored = f"; then back to {sorted(set(before.values()))} (tunnel)"
+  ok, extra = rp_filter_check(run, docker, nodes, routing)
   results["L9. strict reverse-path filtering on the nodes"] = (
-    results["L9. strict reverse-path filtering on the nodes"][0],
-    f"rp_filter {rp}{restored}; "
+    results["L9. strict reverse-path filtering on the nodes"][0] and ok,
+    f"rp_filter {rp}, was {sorted(set(before.values()))}; {extra}; "
     + results["L9. strict reverse-path filtering on the nodes"][1])
 
   pid = subprocess.run([docker, "exec", nodes[0], "pgrep", "-x", "f-l7"],
@@ -1495,6 +1500,62 @@ def scenario(run, results, docker, web, nodes, has6, routing="native"):
     f"killed pid {pid}; "
     + results["L10. f-l7 killed comes back and decides"][1])
 
+
+def node_rp(docker, node, dev):
+  """`dev`'s own rp_filter in node container `node`, as a string."""
+  return subprocess.run(
+    [docker, "exec", node, "sysctl", "-n", f"net.ipv4.conf.{dev}.rp_filter"],
+    capture_output=True, text=True, check=False).stdout.strip()
+
+def rp_filter_check(run, docker, nodes, routing):
+  """(ok, detail) of what each node's agent does with the strict
+  filtering L9 set (docs/kubernetes.md, "Reverse-path filtering").
+  Through the tunnel: every agent loosens eth0 again within a pass or
+  two (RP_LOOSEN_S), never `all`, says it in its log with the old and
+  new value, `/status` says eth0 and f_vxlan loose in effect, and the
+  first node's own IPv4 connection to the server pod on the last node,
+  which leaves through the tunnel and is answered by the underlay, is
+  answered. Natively routed: nothing is loosened, `/status` says no
+  `rp_filter`."""
+  if routing != "tunnel":
+    time.sleep(RP_LOOSEN_S / 3)
+    eth0 = {n: node_rp(docker, n, "eth0") for n in nodes}
+    facts = {n: d.get("rp_filter") for n, d in agent_status(run).items()}
+    return (all(v == "1" for v in eth0.values())
+            and all(f is None for f in facts.values()),
+            f"natively routed: eth0 left at {eth0}, /status rp_filter "
+            f"{facts}")
+  try:
+    loose = base.wait("every agent loosens eth0 again", lambda: all(
+      node_rp(docker, n, "eth0") == "2" for n in nodes),
+      timeout=RP_LOOSEN_S)
+  except RuntimeError:
+    loose = False
+  eth0 = {n: node_rp(docker, n, "eth0") for n in nodes}
+  every = {n: node_rp(docker, n, "all") for n in nodes}
+  facts = {}
+  for n, d in agent_status(run).items():
+    fact = d.get("rp_filter") or {}
+    facts[n] = {dev: v.get("effective") for dev, v in
+                (fact.get("devices") or {}).items()}
+    facts[n]["refused"] = fact.get("refused")
+  said = {}
+  for n, p in f_pods(run).items():
+    text = run.k("logs", "-n", "kube-system", p["metadata"]["name"], "-c",
+                 "agent", check=False, quiet=True)
+    said[n] = sum("net.ipv4.conf.eth0.rp_filter 1 -> 2 (loose)" in line
+                  for line in (text or "").splitlines())
+  srv = dual.pod_ips(run, "demo", "role=server")["srv"]
+  word = node_hello(run, docker, nodes[0], srv["4"], 4, "in.allowed.test")
+  ok = (bool(loose) and all(v == "2" for v in eth0.values())
+        and all(v == "1" for v in every.values())
+        and all(f.get("eth0") == 2 and f.get("f_vxlan") == 2
+                and f.get("refused") == [] for f in facts.values())
+        and all(c >= 1 for c in said.values())
+        and word[0] == "REACHED")
+  return ok, (f"tunnel: eth0 loosened again to {eth0}, all still {every}; "
+              f"/status effective {facts}; logged 1 -> 2 {said}; "
+              f"{nodes[0]} itself -> srv IPv4 {word[0]} {word[2]}s")
 
 def stream_verdict(tallies, fams):
   """(ok, detail) of L13's streams: {pod: STREAM's tally or None}. Every
@@ -1683,10 +1744,11 @@ def firewall_scenario(run, results, nodes, has6):
 
 def node_scenario(run, results, docker, nodes, web, has6, image,
                   names=None, encryption="none"):
-  """L18-L21 and L23: the node's own connections by name, a hostNetwork
-  pod's by its policy, from its start, per packet, and to another
-  node's pod. `names`: the web servers' containers (web_names);
-  `encryption` the cluster's (`decided_across`)."""
+  """L18-L21, L23 and L24: the node's own connections by name, a
+  hostNetwork pod's by its policy, from its start, per packet, to
+  another node's pod, and failing closed without f-l7. `names`: the
+  web servers' containers (web_names); `encryption` the cluster's
+  (`decided_across`)."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -1795,6 +1857,7 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
     firewall_state(d, "host-pods") == "absent"
     for d in agent_status(run).values()), timeout=300, every=1)
   tunnel_scenario(run, results, docker, nodes, has6, encryption)
+  failclosed_scenario(run, results, docker, nodes, has6, image, encryption)
 
 def knock(run, pod, addr, port):
   """(word, address, seconds) of KNOCK in pod demo/<pod>."""
@@ -2137,6 +2200,212 @@ def tunnel_scenario(run, results, docker, nodes, has6, encryption):
     f"in force to first drop: {format_timing(timing)}; states {states}; "
     + detail)
 
+# L24's server pod on the last node: per connection, the bytes it read
+# and how the connection ended (EOF, RST or TIMEOUT), as one JSON line.
+FC_SERVER = r"""
+import json, socket, threading, time
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 443))
+s.listen(64)
+def h(c, peer):
+  n, end = 0, "EOF"
+  c.settimeout(30)
+  try:
+    while True:
+      d = c.recv(65536)
+      if not d:
+        break
+      n += len(d)
+      c.sendall(b"ok")
+  except ConnectionResetError:
+    end = "RST"
+  except socket.timeout:
+    end = "TIMEOUT"
+  print(json.dumps({"port": peer[1], "bytes": n, "end": end,
+                    "t_end": time.time()}), flush=True)
+while True:
+  c, peer = s.accept()
+  threading.Thread(target=h, args=(c, peer), daemon=True).start()
+"""
+
+# L24's client in a hostNetwork pod: connects, says its port, waits for
+# a line on stdin, sends a ClientHello naming argv[3], and says what
+# came back (DATA, EOF, RST or TIMEOUT) and how soon.
+FC_CLIENT = r"""
+import json, socket, ssl, sys, time
+addr, fam, sni = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+s = socket.socket(socket.AF_INET if fam == 4 else socket.AF_INET6)
+s.settimeout(10)
+s.connect((addr, 443))
+print(json.dumps({"port": s.getsockname()[1]}), flush=True)
+sys.stdin.readline()
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+o = ctx.wrap_bio(inc, out, server_hostname=sni)
+try:
+  o.do_handshake()
+except ssl.SSLWantReadError:
+  pass
+hello = out.read()
+t0 = time.time()
+s.sendall(hello)
+res = "TIMEOUT"
+try:
+  res = "DATA" if s.recv(4096) else "EOF"
+except ConnectionResetError:
+  res = "RST"
+except socket.timeout:
+  pass
+print(json.dumps({"sent": t0, "len": len(hello), "result": res,
+                  "after": round(time.time() - t0, 4)}), flush=True)
+"""
+
+# f-l7's heartbeat goes stale after a second (the park then takes it as
+# gone); L24 sends its hello this long after the kill.
+FC_STALE_S = 1.6
+
+def f_l7_pid(docker, node):
+  """f-l7's pid in node container `node`, or ''."""
+  out = subprocess.run([docker, "exec", node, "pgrep", "-x", "f-l7"],
+                       capture_output=True, text=True,
+                       check=False).stdout.split()
+  return out[0] if out else ""
+
+def fc_server_lines(run):
+  """fc-srv's records, by the client's port."""
+  out = {}
+  for line in run.k("logs", "-n", "demo", "fc-srv", check=False,
+                    quiet=True).splitlines():
+    try:
+      d = json.loads(line)
+    except ValueError:
+      continue
+    out[d["port"]] = d
+  return out
+
+def fc_one(run, docker, node, addr, family, kill, pod="host-0",
+           sni="www.allowed.test"):
+  """One L24 connection from `pod` to fc-srv: with `kill`, f-l7 on
+  `node` SIGKILLed between the handshake and the hello. Its record:
+  what the client met, and the server's line."""
+  p = subprocess.Popen(
+    [run.kubectl, "exec", "-i", "-n", "demo", pod, "--", "python3", "-c",
+     FC_CLIENT, addr, str(family), sni],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    text=True, env=run.env())
+  line = p.stdout.readline()
+  if not line.strip():
+    p.kill()
+    return {"family": family, "kill": kill, "result": "ERROR",
+            "error": p.stderr.read()[-300:], "f_l7_at_send": ""}
+  rec = {"family": family, "kill": kill,
+         "port": json.loads(line)["port"], "f_l7_at_send": ""}
+  if kill:
+    pid = f_l7_pid(docker, node)
+    rec["killed"] = pid
+    subprocess.run([docker, "exec", node, "kill", "-9", pid], check=False)
+    time.sleep(FC_STALE_S)
+    rec["f_l7_at_send"] = f_l7_pid(docker, node)
+  p.stdin.write("go\n")
+  p.stdin.flush()
+  try:
+    rec.update(json.loads(p.stdout.readline()))
+  except ValueError:
+    rec["result"] = "ERROR"
+  p.wait(timeout=30)
+  time.sleep(2)
+  srv = fc_server_lines(run).get(rec["port"])
+  rec["server"] = srv
+  if srv and "sent" in rec:
+    rec["server_after"] = round(srv["t_end"] - rec["sent"], 3)
+  return rec
+
+def fc_verdict(rec, decided):
+  """Whether L24's record is what it should be: fail closed (both ends
+  reset within a second, the server read nothing) where the hostNetwork
+  pod's connections are held, else answered as if f-l7 were there."""
+  srv = rec.get("server") or {}
+  if not rec.get("kill"):
+    return rec.get("result") == "DATA" and srv.get("bytes") == rec.get("len")
+  if not decided:
+    return rec.get("result") == "DATA" and srv.get("bytes") == rec.get("len")
+  return (rec.get("result") == "RST" and rec.get("after", 99) < 1.0
+          and srv.get("bytes") == 0 and srv.get("end") == "RST"
+          and rec.get("server_after", 99) < 1.0)
+
+def failclosed_scenario(run, results, docker, nodes, has6, image,
+                        encryption):
+  """L24: a selected hostNetwork pod's held connection to another node's
+  pod fails closed when f-l7 dies."""
+  fams = (4, 6) if has6 else (4,)
+  near, far = nodes[0], nodes[-1]
+  decided = decided_across(encryption)
+  srv = {"apiVersion": "v1", "kind": "Pod",
+         "metadata": {"name": "fc-srv", "namespace": "demo",
+                      "labels": {"role": "fc-srv"}},
+         "spec": {"nodeName": far,
+                  "tolerations": [{"operator": "Exists"}],
+                  "containers": [{"name": "c", "image": image,
+                                  "imagePullPolicy": "Never",
+                                  "command": ["python3", "-u", "-c",
+                                              FC_SERVER]}]}}
+  run.k("apply", "-f", "-", stdin=json.dumps(srv))
+  run.k("wait", "-n", "demo", "--for=condition=Ready", "pod/fc-srv",
+        "--timeout=120s")
+  ips = {}
+  for a in run.kj("get", "pod", "-n", "demo", "fc-srv")["status"].get(
+      "podIPs", []):
+    ips[6 if ":" in a["ip"] else 4] = a["ip"]
+  apply_and_wait(run, HOST_TUN, "host-tun")
+  recs, cases = [], []
+  for f in fams:
+    if f not in ips:
+      cases.append((f"IPv{f}", False))
+      continue
+    base.wait("f-l7 up on the first node", lambda: f_l7_status(
+      run, docker, near).get("Seccomp", "").strip() == "2", timeout=300)
+    time.sleep(5)
+    ctl = fc_one(run, docker, near, ips[f], f, kill=False)
+    recs.append(ctl)
+    cases.append((f"IPv{f} f-l7 up", fc_verdict(ctl, decided)))
+    rec = None
+    for _ in range(3):
+      base.wait("f-l7 up on the first node", lambda: f_l7_status(
+        run, docker, near).get("Seccomp", "").strip() == "2", timeout=300)
+      time.sleep(5)
+      rec = fc_one(run, docker, near, ips[f], f, kill=True)
+      recs.append(rec)
+      # f-l7 back before the hello: the case did not happen; again.
+      if not rec["f_l7_at_send"]:
+        break
+    held = (rec is not None and not rec["f_l7_at_send"]
+            and fc_verdict(rec, decided))
+    cases.append((f"IPv{f} f-l7 killed", held))
+  base.wait("f-l7 up on the first node", lambda: f_l7_status(
+    run, docker, near).get("Seccomp", "").strip() == "2", timeout=300)
+  run.k("delete", "firewallpolicy", "host-tun")
+  base.wait("host-tun gone on every node", lambda: all(
+    firewall_state(d, "host-tun") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  run.k("delete", "pod", "-n", "demo", "fc-srv", "--wait=false",
+        check=False)
+  how = ("fails closed: both ends reset within a second, the server "
+         "read nothing" if decided else
+         "not held through WireGuard, so answered, as documented")
+  short = [{k: r.get(k) for k in ("family", "kill", "result", "after",
+                                  "server_after", "f_l7_at_send")}
+           | {"server": {k: (r.get("server") or {}).get(k)
+                         for k in ("bytes", "end")}} for r in recs]
+  results[f"L24. f-l7 killed under a hostNetwork pod's held connection "
+          f"to another node's pod: {how}"] = (
+    all(ok for _, ok in cases),
+    "; ".join(f"{n} {'ok' if ok else 'BAD'}" for n, ok in cases)
+    + f"; {short}")
+
 def explain_sni(run, f_pod, src, dst, sni):
   """(verdict, headline) of `f-agent explain --from pod <src> --to <dst>
   --sni <sni>` in f pod `f_pod`'s agent: what the node's own policy and
@@ -2344,7 +2613,7 @@ def main():
                   help="delete the cluster and the web servers at the end")
   ap.add_argument("--docker", default="docker")
   ap.add_argument("--node-only", action="store_true",
-                  help="run L18-L23 alone (the node's own connections and "
+                  help="run L18-L24 alone (the node's own connections and "
                   "the hostNetwork pods'), to look at them again")
   ap.add_argument("--names-only", action="store_true",
                   help="run L22 alone (rules by name in force when "
@@ -2415,8 +2684,8 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == (1 if args.names_only else 5 if args.node_only
-                        else 23)
+  ok = len(results) == (1 if args.names_only else 6 if args.node_only
+                        else 24)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
