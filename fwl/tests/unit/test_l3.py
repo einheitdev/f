@@ -149,7 +149,8 @@ class TestTheLanguage:
   @pytest.mark.parametrize("path", sorted(_CORPUS.glob("fail_*.pkt")),
                            ids=lambda p: p.stem)
   def test_each_refusal_of_the_corpus_says_why(self, path):
-    # The runner reads no `compile_error_pattern`: held here.
+    # The runner checks `compile_error_pattern` too; held here by the
+    # analyzer alone.
     case = pkt.load(path)
     with pytest.raises(FwlException) as err:
       _analyze(case.source_fw)

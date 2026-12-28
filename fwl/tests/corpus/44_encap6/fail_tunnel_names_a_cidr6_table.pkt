@@ -8,6 +8,9 @@ source_fw: |
   }
   endpoints overlay { tunnel = nodes }
 
+  @tc_ingress(overlay)
+  allow
+
 test_packet:
   builder: tcp6(src_ip="fd00::1", dst_port=80)
 

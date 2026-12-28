@@ -259,3 +259,54 @@ class TestRunCaseWithoutBpf:
     case = self._case(tmp_path, self._SINGLE.format(action="drop"))
     names = [o.name for o in runner.run_case(case).oracles]
     assert names == ["spec", "interpreter", "bpf"]
+
+
+class TestCompileErrorPattern:
+  """`expected.compile_error_pattern`: a case refused for another reason
+  than the one it names fails."""
+
+  _CASE = (
+    'name: refused\n'
+    'source_fw: |\n'
+    '  @xdp(eth0)\n'
+    '  drop if pkt.proto == tcp and pkt.dst_port == 25\n'
+    '  bogus\n'
+    'test_packet:\n'
+    '  builder: tcp(dst_port=25)\n'
+    'expected:\n'
+    '  compiles: false\n'
+    '{pattern}')
+
+  def _interp(self, tmp_path, pattern):
+    from fwl import pkt
+    path = tmp_path / "c.pkt"
+    line = (f"  compile_error_pattern: {pattern!r}\n"
+            if pattern is not None else "")
+    path.write_text(self._CASE.format(pattern=line))
+    result = runner.run_case(pkt.load(path), bpf=False)
+    return next(o for o in result.oracles if o.name == "interpreter")
+
+  def test_no_pattern_any_refusal_passes(self, tmp_path):
+    assert self._interp(tmp_path, None).status == "pass"
+
+  def test_a_matching_pattern_passes(self, tmp_path):
+    assert self._interp(tmp_path, "unexpected `bogus`").status == "pass"
+
+  def test_the_pattern_is_a_regex_searched_for(self, tmp_path):
+    assert self._interp(tmp_path, "^[a-z].+").status == "pass"
+    assert self._interp(tmp_path, "^$").status == "fail"
+
+  def test_another_refusal_fails(self, tmp_path):
+    o = self._interp(tmp_path, "pkt.cgroup in the Tier 2 body")
+    assert o.status == "fail"
+    assert "pkt.cgroup in the Tier 2 body" in o.detail
+
+  def test_a_bad_regex_is_an_error(self, tmp_path):
+    assert self._interp(tmp_path, "(unclosed").status == "error"
+
+  def test_a_wrongly_refused_case_fails_the_run(self, tmp_path):
+    from fwl import pkt
+    path = tmp_path / "c.pkt"
+    path.write_text(self._CASE.format(
+      pattern="  compile_error_pattern: 'no such message'\n"))
+    assert not runner.run_case(pkt.load(path), bpf=False).passed

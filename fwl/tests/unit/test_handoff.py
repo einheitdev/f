@@ -137,8 +137,9 @@ class TestTheLanguage:
                                     if p.name.startswith("fail_")],
                            ids=lambda p: p.stem)
   def test_each_refusal_says_why(self, path):
-    # The runner reads no `compile_error_pattern`: held here, so a
-    # failure case cannot pass for a reason it was not written for.
+    # The runner checks `compile_error_pattern` too; held here by the
+    # analyzer alone, so a failure case cannot pass for a reason it was
+    # not written for.
     case = pkt.load(path)
     with pytest.raises(FwlException) as err:
       _analyze(case.source_fw)

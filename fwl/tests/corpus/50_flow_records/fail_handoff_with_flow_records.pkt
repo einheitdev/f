@@ -27,6 +27,12 @@ source_fw: |
   @tc_ingress(uplink)
   allow
 
+  # Blocks of its own, which track flows: still no flow records, the
+  # handoff's zone is an L3 device's.
+  @tc_egress(wg)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
 test_packet:
   builder: tcp()
 

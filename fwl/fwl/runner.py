@@ -882,6 +882,33 @@ def _decided_where(program: ast.Program, result) -> str:
   return ""
 
 
+def _compile_failure_result(case: pkt.PktCase,
+                            message: str) -> OracleResult:
+  """The interpreter oracle's verdict on a case that expects its program
+  refused, which it was, with `message`: a pass when the case names no
+  `compile_error_pattern` or the message matches it (a Python regex,
+  searched for, as `load_error_pattern` is). A case refused for another
+  reason than the one it states tests nothing of what it says."""
+  pattern = case.expected.get("compile_error_pattern")
+  if pattern is not None:
+    try:
+      matched = re.search(pattern, message) is not None
+    except re.error as exc:
+      return OracleResult(
+        "interpreter", "error",
+        f"compile_error_pattern is not a valid Python regex: {exc}",
+      )
+    if not matched:
+      return OracleResult(
+        "interpreter", "fail",
+        f"refused, but not as compile_error_pattern {pattern!r} "
+        f"says: {message}",
+      )
+  return OracleResult(
+    "interpreter", "pass", f"compile failure as expected: {message}",
+  )
+
+
 def _interpreter_oracle(
   case: pkt.PktCase, expected: interpreter.XdpAction
 ) -> OracleResult:
@@ -890,10 +917,7 @@ def _interpreter_oracle(
     program = analyzer.analyze(parser.parse(case.source_fw))
   except FwlException as exc:
     if not case.expected.get("compiles", True):
-      return OracleResult(
-        "interpreter", "pass",
-        f"compile failure as expected: {exc.error.message}",
-      )
+      return _compile_failure_result(case, exc.error.message)
     return OracleResult(
       "interpreter", "error",
       f"unexpected compile error: {exc.error.format()}",

@@ -2,10 +2,14 @@ name: "a service6 table carries service numbers, not a value"
 source_fw: |
   table services6 { kind = service6 max = 64 backends = svc_backends6 value = ident source = "/s6.txt" writable = true }
   table svc_backends6 { kind = backend6 max = 64 source = "/b6.txt" writable = true }
+  endpoints pods { services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
 
 test_packet:
   builder: tcp6(src_ip="fd00:244::10", dst_port=80)
 
 expected:
   compiles: false
-  compile_error_pattern: "takes no 'value'"
+  compile_error_pattern: "kind = service6 and declares a value"

@@ -334,6 +334,7 @@ expected:
   additionalProperties: false
   properties:
     compiles: {type: boolean, default: true}
+    compile_error_pattern: {type: string}
     bpf_action: {type: string, enum: [allow, drop, reject, pass, none]}
     load_action: {type: string, enum: [attach, refuse], default: attach}
     load_error_pattern: {type: string}
@@ -387,6 +388,7 @@ Restating the .pkt deferral list with v0.2 additions:
 | `expected.load_action` `attach` (default) | spec-only; runner already attaches; the field merely makes the assertion explicit |
 | `expected.load_action` `refuse` | spec-only; implementation lands during Construct 2 (`geoip()`) |
 | `expected.load_error_pattern` | spec-only; same dependency as `load_action: refuse` |
+| `expected.compile_error_pattern` | shipped: with `compiles: false`, a Python regex searched for in the refusal's message; the interpreter oracle fails a case refused with another message, and errors on an invalid regex |
 
 Cases that exercise unimplemented rows above must carry a
 `pattern_tags: [v0.2-pending]` annotation so `hone regress` can

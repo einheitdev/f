@@ -1821,8 +1821,8 @@ _EXPECTED_KEYS = frozenset({
   # that holds flows, what the park and f-l7 did (`L7_EXPECTED_KEYS`).
   "l7",
   "load_action", "load_error_pattern", "loads",
-  # Hunt-emitted assertion text. The runner does not consume it
-  # today — wiring it through the analyzer is a v0.3 backlog item.
+  # With `compiles: false`, a Python regex the refusal's message must
+  # contain (`re.search`; the interpreter oracle checks it).
   "compile_error_pattern",
   # v0.4 § 6.3: for a `redirect` bpf_action, the expected destination
   # zone (checked by the interpreter oracle).
