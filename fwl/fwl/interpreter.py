@@ -1339,8 +1339,12 @@ def _evaluate_full(program, packet, state, geoip_data, conntrack, nat,
   svc = services if services is not None else ServiceState()
   hand = _handoff_zone(program)
   if hand is not None:
-    return evaluate_handoff(program, packet, hand, nat, endpoints,
-                            svc.frags)
+    handed = evaluate_handoff(program, packet, hand, nat, endpoints,
+                              svc.frags)
+    # A handoff zone with blocks of its own (§ L3 devices): what is not
+    # handed meets its rules.
+    if not hand.l3_rules or handed.action == XdpAction.REDIRECT:
+      return handed
   tun = _tunnel_zone(program)
   if tun is not None:
     return _evaluate_tunnel(program, packet, args, tun, table_data or {},
@@ -1619,6 +1623,14 @@ def _evaluate_policy(
   egress = program.hook.kind == ast.HOOK_TC_EGRESS
   if l7env is not None and egress and l7env.marked:
     return EvalResult(action=XdpAction.PASS, decided_by="l7_mark")
+  # The park's fail-closed RST to the box's socket, put into an L3
+  # device's ingress where its zone's @tc_egress holds the box's own
+  # flows: a TCP RST with f-l7's mark goes on to the stack before the
+  # server-facing check and the rules (§ L3 devices).
+  if (l7env is not None and not egress and l7env.marked
+      and program.hook.interface in l7env.tc_out_holders
+      and _l3_decl(program) is not None and _own_rst(packet)):
+    return EvalResult(action=XdpAction.PASS, decided_by="l7_own_rst")
   # The server-facing check parses as every prelude does, in
   # every @xdp block of the bundle (`fwl_l7_parse`), in a tc block
   # with a park, in the @tc_egress block of a zone whose @tc_ingress
@@ -6390,9 +6402,11 @@ def masquerade6_out(work: dict[str, Any], decl, nat: "NatState",
 
 
 def _handoff_zone(program) -> "ast.EndpointsDecl | None":
-  """The endpoints declaration of a tc block whose zone hands off."""
+  """The endpoints declaration of a tc block whose zone hands off: the
+  @tc_ingress block of a handoff zone (with blocks of its own or not;
+  its @tc_egress block hands nothing off)."""
   hook = program.hook
-  if not hook.is_tc:
+  if not hook.is_tc or hook.kind != ast.HOOK_TC_INGRESS:
     return None
   return next((e for e in getattr(program, "endpoints", ())
                if e.name == hook.interface and e.is_handoff), None)
@@ -6472,6 +6486,28 @@ def evaluate_handoff(program, packet: dict[str, Any], decl, nat,
     action=XdpAction.REDIRECT, decided_by="handoff",
     output_packet={"eth_dst": owner.host_mac, "eth_src": owner.mac},
     handoff_stats={"handed": 1}, handed_to=owner.ifname)
+
+
+def _l3_decl(program) -> "ast.EndpointsDecl | None":
+  """The endpoints declaration of a tc block whose zone's endpoint is an
+  L3 device with blocks of rules (§ L3 devices)."""
+  hook = program.hook
+  if not hook.is_tc:
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface and e.is_l3 and e.l3_rules),
+              None)
+
+
+def _own_rst(packet: dict[str, Any]) -> bool:
+  """Whether `packet` is what the park's fail-closed reset to the box's
+  socket is: a TCP segment with RST set, IPv4 with no options (and not
+  a fragment) or IPv6 with no extension header."""
+  if packet.get("proto") != "tcp" or not packet.get("rst"):
+    return False
+  if packet.get("ether_type") == 0x86DD:
+    return not packet.get("_ext6")
+  return packet.get("_ihl", 5) == 5 and packet.get("_frag_id") is None
 
 
 # --- Encapsulation model ----------------------------------------------

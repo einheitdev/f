@@ -313,11 +313,24 @@ class L7Bench:
   rings, the heartbeat, the tally) are every later one's, as a bundle's
   pins make them one. `run(packet, obj)` runs a frame through object
   `obj`: a gateway's LAN program is one, its WAN program another.
+
+  `l3_hooks`, the hook of each object of an L3 device's zone
+  (FWL_V04_SPEC.md § L3 devices): the objects are attached to a TUN
+  device (`l3_oracle.Device`) and `run` sends a frame's IP datagram
+  through the kernel there, which `BPF_PROG_TEST_RUN` cannot show a tc
+  program; the device's other packets and what its stack took in are
+  in `self.l3` after each run. The process must be in a private
+  network namespace of its own (`bpf_runner.in_private_netns`).
   """
 
-  def __init__(self, sources: str | list[str]):
+  def __init__(self, sources: str | list[str],
+               l3_hooks: list[str] | None = None):
     if isinstance(sources, str):
       sources = [sources]
+    self._device = None
+    self._l3_hooks = l3_hooks
+    # The last L3 run's outcome (`l3_oracle.Outcome`), or None.
+    self.l3 = None
     self._lib = bpf_runner._open_libbpf()
     lib = self._lib
     lib.ring_buffer__add.restype = ctypes.c_int
@@ -336,6 +349,12 @@ class L7Bench:
           SHARED_MAPS)
         self._objs.append(obj)
         self._progs.append(bpf_runner._resolve_entry_prog(lib, obj))
+      if l3_hooks:
+        # pylint: disable=import-outside-toplevel
+        from fwl import l3_oracle
+        self._device = l3_oracle.Device()
+        for (fd, _t), hook in zip(self._progs, l3_hooks):
+          self._device.attach(lib, fd, hook)
     except BaseException:
       self.close()
       raise
@@ -364,6 +383,9 @@ class L7Bench:
 
   def close(self) -> None:
     """Free the ring consumer, the objects and their compiled files."""
+    if getattr(self, "_device", None) is not None:
+      self._device.close()
+      self._device = None
     if self._rb:
       self._lib.ring_buffer__free(self._rb)
       self._rb = None
@@ -399,6 +421,14 @@ class L7Bench:
     the tag the run left in front of it, for the tc companion, in
     `self.meta` (None for none)."""
     fd, prog_type = self._progs[obj]
+    if self._device is not None:
+      # pylint: disable=import-outside-toplevel
+      from fwl import l3_oracle
+      self.meta = None
+      self.l3 = self._device.run(l3_oracle.ip_packet(packet),
+                                 self._l3_hooks[obj])
+      out = packet[:14] + self.l3.output if self.l3.output else b""
+      return self.l3.action, out
     if prog_type != bpf_runner.BPF_PROG_TYPE_XDP:
       self.meta = None
       return bpf_runner._bpf_prog_test_run_out(fd, packet, prog_type)
@@ -653,6 +683,13 @@ class L7Bench:
     key = struct.pack("<I", l7_abi.CFG_TERMINATE_MARK)
     if self._update(l7_abi.CFG_MAP, key, struct.pack("<Q", mark)) != 0:
       raise OSError(ctypes.get_errno(), "terminate mark write failed")
+
+  def l7_mark(self, mark: int) -> None:
+    """fd.yaml `l7.mark`, as fwd writes it: what f-l7's packets and the
+    park's RSTs carry (0: none)."""
+    key = struct.pack("<I", l7_abi.CFG_MARK)
+    if self._update(l7_abi.CFG_MAP, key, struct.pack("<Q", mark)) != 0:
+      raise OSError(ctypes.get_errno(), "mark write failed")
 
   def stats(self) -> dict[str, int]:
     """The park's tally since the object was loaded, by slot name."""

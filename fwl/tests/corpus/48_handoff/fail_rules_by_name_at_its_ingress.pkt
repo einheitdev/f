@@ -1,4 +1,8 @@
-name: "a handoff zone has no egress program either"
+name: "a handoff zone's @tc_ingress block holds nothing for f-l7"
+# Agent-written (not yet reviewed by a person).
+# A handoff zone may write blocks of its own (§ L3 devices), and its
+# @tc_ingress block, after the handoff, holds nothing for f-l7: the park
+# of an L3 device's zone is at its @tc_egress, for the box's own flows.
 source_fw: |
   table cluster {
     kind = cidr4
@@ -27,7 +31,8 @@ source_fw: |
   @tc_ingress(uplink)
   allow
 
-  @tc_egress(wg)
+  @tc_ingress(wg)
+  drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni == "a.example"
   allow
 
 test_packet:
@@ -35,4 +40,4 @@ test_packet:
 
 expected:
   compiles: false
-  compile_error_pattern: "program is fixed"
+  compile_error_pattern: "is an L3 device's"

@@ -23,6 +23,7 @@ from . import (
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
   flow_abi,
   handoff_oracle,
+  l3_oracle,
   interpreter, l7_abi, l7_bench, l7_standin, log_abi,
   tunnel_oracle,
   netns_oracle,
@@ -1153,7 +1154,12 @@ def _bpf_oracle(
   # address maps.
   masq = _masq_zone(program)
   tun = _tunnel_zone(program)
-  if _handoff_zone(program) is not None:
+  l3 = analyzer.l3_zone(program, program.programs[0])
+  if _handoff_zone(program) is not None or (
+      l3 is not None and l3.is_handoff
+      and case.hook == ast.HOOK_TC_INGRESS):
+    # A handoff zone's @tc_ingress, with blocks of its own or not: its
+    # handoff into the named zone's endpoints (`handoff_oracle`).
     map_init.pop(emitter.ENDPOINT_MAP, None)
     return _handoff_bpf_oracle(case, expected, c_source, map_init,
                                endpoints)
@@ -1161,7 +1167,12 @@ def _bpf_oracle(
                           and case.hook == ast.HOOK_TC_EGRESS):
     map_init.update(_endpoint_addr_map_init(c_source, endpoints))
   try:
-    if tun is not None:
+    if l3 is not None:
+      # An L3 device's packet exists only on a real one (`l3_oracle`).
+      result = bpf_runner.run_sequence(
+        c_source, [case.packet.raw], map_init, n_slots, has_log,
+        l3_hooks=[case.hook])[0]
+    elif tun is not None:
       # The tunnel key exists only on a real device (`tunnel_oracle`).
       map_init.pop(emitter.ENDPOINT_MAP, None)
       result = tunnel_oracle.run(
@@ -1964,8 +1975,28 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   if young:
     return OracleResult("bpf", "skip", young)
   inp = _seq_bpf_inputs(program, case)
+  try:
+    l3_hooks = _l3_hooks(program, inp)
+  except ValueError as exc:
+    return OracleResult("bpf", "error", str(exc))
+  if l3_hooks is not None:
+    # The device runs both of the zone's objects, as `fd` attaches them:
+    # what the egress program puts into its ingress meets the other.
+    zone = inp.hooks[0][0]
+    for hook in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+      if hook not in l3_hooks:
+        inp.others.append(_station_source(program, (zone, hook), False))
+        l3_hooks.append(hook)
   if emitter.bundle_holds_l7(inp.program):
-    return _seq_l7_bpf_oracle(case, inp)
+    if l3_hooks is not None and bpf_runner._can_load_bpf():
+      if not bpf_runner.can_build_netns():
+        return OracleResult(
+          "bpf", "skip", "an L3 device's case runs on a TUN device in a "
+          "network namespace of its own, which this process may not make")
+      # The bench's device is made in a namespace of the run's own.
+      return bpf_runner.in_private_netns(
+        _seq_l7_bpf_oracle, (case, inp, l3_hooks), [])
+    return _seq_l7_bpf_oracle(case, inp, l3_hooks)
   # See _seq_interpreter_oracle: `_seq_bpf_inputs` selects the block
   # with `_zone_program(program, case.ingress_zone, case.hook)`, and
   # `inp.program` is that block.
@@ -1983,6 +2014,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       step_map_ops=step_ops, others=others, step_objects=step_objects,
       shared=_shared_maps(c_source, others),
       step_cpus=[step.cpu for step in case.sequence],
+      l3_hooks=l3_hooks,
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -2294,12 +2326,36 @@ def _l7_feed(bench, standin, events, zp) -> None:
 # The terminate mark the Layer 7 sequence oracle writes for a park at an
 # endpoints zone (a Kubernetes node's `l7.terminate_mark`).
 TERMINATE_MARK = 0x2000
+# f-l7's mark (fd.yaml `l7.mark`) the oracle writes on an L3 device.
+L3_L7_MARK = 0x10000000
 
 _L7_SEQ_UNSUPPORTED = ("table_add", "table_del", "endpoint_ident",
                        "endpoint_addrs")
 
 
-def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
+def _l3_hooks(full, inp) -> list[str] | None:
+  """The hook of each object a sequence's steps run through, where they
+  are an L3 device's zone's (FWL_V04_SPEC.md § L3 devices: run on a
+  TUN device, `l3_oracle`), or None. Raises ValueError for a sequence
+  that crosses from one into another zone: the device is the zone's
+  alone."""
+  zones = {zone for zone, _hook in inp.hooks}
+  l3 = [e for e in full.endpoints
+        if e.name in zones and e.is_l3 and e.l3_rules]
+  if not l3:
+    return None
+  if len(zones) > 1 or any(hook not in (ast.HOOK_TC_INGRESS,
+                                        ast.HOOK_TC_EGRESS)
+                           for _zone, hook in inp.hooks):
+    raise ValueError(
+      f"a sequence on an L3 device's zone ({l3[0].name}) runs on that "
+      f"device alone: its steps may name its two hooks, and no other "
+      f"zone")
+  return [hook for _zone, hook in inp.hooks]
+
+
+def _seq_l7_bpf_oracle(case: pkt.PktCase, inp,
+                       l3_hooks: list[str] | None = None) -> OracleResult:
   """A sequence of a unit that holds flows: the object loaded once in
   `l7_bench`, each step's frame run, the copies it made handed to
   f-l7's stand-in (deciding by the interpreter's evaluation, as
@@ -2332,7 +2388,8 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
     return interpreter.l7_decide(zp, wire, facts, tables, tail=tail)
   standin = l7_standin.Standin(decide)
   try:
-    bench = l7_bench.L7Bench([inp.c_source] + inp.others)
+    bench = l7_bench.L7Bench([inp.c_source] + inp.others,
+                             l3_hooks=l3_hooks)
   except subprocess.CalledProcessError as exc:
     stderr = exc.stderr.decode("utf-8", "replace")
     return OracleResult("bpf", "fail", f"clang failed:\n{stderr}")
@@ -2351,6 +2408,10 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
       # A park at an endpoints zone marks a terminated segment itself,
       # with what fwd writes there (fd.yaml `l7.terminate_mark`).
       bench.terminate_mark(TERMINATE_MARK)
+    if l3_hooks is not None:
+      # On a real device the park's RSTs meet the zone's programs again,
+      # by the mark fwd gives f-l7 (fd.yaml `l7.mark`).
+      bench.l7_mark(L3_L7_MARK)
     for i, step in enumerate(case.sequence, 1):
       bench.heartbeat(l7_bench.now_ns() if step.l7_heartbeat == "fresh"
                       else 0)
@@ -2399,10 +2460,31 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
       value = after[touched[0]] if touched else None
       diff = (_check_l7(step.expected, stats, value, inp.program, "bpf")
               or _check_conntrack(step.expected, _ct_from_bytes(dumps),
-                                  "bpf"))
+                                  "bpf")
+              or (_check_l3_resets(stats, bench.l3)
+                  if l3_hooks is not None else None))
       if diff:
         return OracleResult("bpf", "fail", f"step {i} ({step.name}): {diff}")
   return OracleResult("bpf", "pass", "")
+
+
+def _check_l3_resets(stats: dict, outcome) -> str | None:
+  """On an L3 device (`l3_oracle`), the RSTs the park counted are the
+  ones the kernel moved: each `tc_rst_server` a TCP RST the device
+  sent, each `tc_rst_client` a packet the stack took in from the
+  device's ingress past its @tc_ingress program. None when they
+  agree."""
+  sent = sum(1 for p in outcome.sent
+             if (f := l3_oracle.flow_of(p)) is not None and f[3] == 6
+             and f[5] & 0x04)
+  if sent != stats.get("tc_rst_server", 0):
+    return (f"the park counted {stats.get('tc_rst_server', 0)} RSTs to "
+            f"the server and the device sent {sent} (bpf)")
+  if outcome.taken_in != stats.get("tc_rst_client", 0):
+    return (f"the park counted {stats.get('tc_rst_client', 0)} RSTs to "
+            f"the box's socket and the stack took {outcome.taken_in} in "
+            f"from the device (bpf)")
+  return None
 
 
 def _shared_maps(c_source: str, others: list[str]) -> frozenset[str]:

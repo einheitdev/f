@@ -1,0 +1,14 @@
+name: "a handoff zone's endpoint is an L3 device whatever it says"
+# Agent-written (not yet reviewed by a person).
+source_fw: |
+  table cluster { kind = cidr4 max = 16 source = "/var/lib/f/tables/c.txt" writable = true }
+  endpoints uplink { source_check = off masquerade = cluster }
+  endpoints wg { handoff = uplink l3 = off }
+
+  @tc_ingress(uplink)
+  allow
+test_packet:
+  builder: tcp()
+expected:
+  compiles: false
+  compile_error_pattern: "and l3 = off"

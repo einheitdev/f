@@ -1,0 +1,25 @@
+name: "an L3 device's @tc_egress leaves a socket outside the table alone"
+# Agent-written (not yet reviewed by a person).
+# The node's own socket, in a sibling cgroup of the selected pod's: not
+# under the table, so the rules of the pod's policy pass it.
+source_fw: |
+  table ours { kind = cidr4 max = 16 source = "/var/lib/f/tables/ours.txt" }
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints pods
+  endpoints wg { l3 = on }
+
+  @tc_egress(wg)
+  drop if pkt.cgroup in pod_cg and not (conntrack(pkt).state in [established, related]) and (pkt.proto == tcp and pkt.dst_port == 25)
+  drop if pkt.cgroup in pod_cg and not (conntrack(pkt).state in [established, related]) and not (pkt.dst_ip in ours)
+  allow if pkt.cgroup in pod_cg
+  allow
+table_data:
+  ours: ["10.244.2.0/25"]
+  pod_cg: [200]
+hook: tc_egress
+ingress_zone: wg
+socket_cgroups: [100, 201]
+test_packet:
+  builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.200", src_port=41000, dst_port=25, syn=true)
+expected:
+  bpf_action: allow

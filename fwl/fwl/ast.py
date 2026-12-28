@@ -1064,6 +1064,15 @@ class EndpointsDecl:
   # name of the zone, and where it was written.
   handoff: str | None = None
   handoff_span: "Span | None" = None
+  # An L3 device (`{ l3 = on }`, FWL_V04_SPEC.md § L3 devices): the
+  # zone's endpoint carries bare IP packets, with no Ethernet header
+  # (WireGuard, a TUN device), so its programs read the IP header at
+  # the start of the packet. A handoff zone's endpoint is one, written
+  # or not. Set by the analyzer: whether the zone's blocks are the
+  # policy's (a handoff zone with none keeps its fixed program alone).
+  l3: bool = False
+  l3_span: "Span | None" = None
+  l3_rules: bool = False
   # Socket-level Services (`{ sockets = host }`): the zone's frontends
   # are also translated for the node's own sockets -- the node's
   # processes and hostNetwork pods -- by cgroup programs at connect and
@@ -1122,6 +1131,12 @@ class EndpointsDecl:
   def is_handoff(self) -> bool:
     """True when the zone hands replies to another zone (`handoff`)."""
     return self.handoff is not None
+
+  @property
+  def is_l3(self) -> bool:
+    """True when the zone's endpoint is an L3 device (`l3 = on`, or a
+    handoff zone's): its packets start at the IP header."""
+    return self.l3 or self.handoff is not None
 
   @property
   def translates_addresses(self) -> bool:

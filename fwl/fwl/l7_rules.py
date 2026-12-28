@@ -909,8 +909,9 @@ def _check_tc_ingress(program: ast.Program, zp: ast.ZoneProgram,
   if e.is_tunnel:
     why = ("is a tunnel's: what it receives was judged on the node "
            "that sent it")
-  elif e.is_handoff:
-    why = "is a handoff's, whose @tc_ingress program is fixed"
+  elif e.is_l3:
+    why = ("is an L3 device's: f-l7 holds the box's own connections at "
+           "its @tc_egress, and nothing that arrives by it")
   elif e.snat_remote:
     why = ("sends a Service flow on to a remote backend after its "
            "rules (`snat_remote`), which a re-injected segment would "
@@ -938,19 +939,18 @@ def _check_tc_egress(program: ast.Program, zp: ast.ZoneProgram,
   is not held, and every L7 rule is false for it. A tunnel's zone holds
   there too: the box's own connections to other nodes' pods leave by
   it, and the park reads them before the key is set (a forwarded pod's
-  packet inside has no socket and was held where it entered). A zone
-  whose program is fixed (a handoff's) is refused; so is a zone that
-  holds at its @tc_ingress as well (one zone, one ruleset for f-l7)
-  and a `proxy to` there (a connection of the box's own is not handed
-  to a proxy by the box)."""
-  e = _endpoints_decl(program, zp.zone_name)
+  packet inside has no socket and was held where it entered). So does
+  an L3 device's (a WireGuard device's, § L3 devices), a handoff zone
+  with blocks of its own among them: the box's own connections to
+  other nodes' pods are routed into it with their socket. A zone that
+  holds at its @tc_ingress as well is refused (one zone, one ruleset
+  for f-l7), and so is a `proxy to` there (a connection of the box's
+  own is not handed to a proxy by the box)."""
   why = None
-  if e is not None and e.is_handoff:
-    why = "is a handoff's, whose programs are fixed"
-  elif any(p is not zp and p.zone_name == zp.zone_name
-           and p.hook.kind == ast.HOOK_TC_INGRESS
-           and any(is_l7_rule(r) for r in p.rules)
-           for p in program.programs):
+  if any(p is not zp and p.zone_name == zp.zone_name
+         and p.hook.kind == ast.HOOK_TC_INGRESS
+         and any(is_l7_rule(r) for r in p.rules)
+         for p in program.programs):
     why = ("holds flows at its @tc_ingress too, and f-l7 has one "
            "ruleset for a zone")
   elif any(is_proxy_rule(r) for r in zp.rules):

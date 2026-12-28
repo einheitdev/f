@@ -1,0 +1,15 @@
+name: "an L3 device's zone's block is rules"
+# Agent-written (not yet reviewed by a person).
+source_fw: |
+  endpoints wg { l3 = on }
+
+  @tc_egress(wg)
+  def firewall(pkt):
+    if pkt.proto == tcp:
+      drop
+    allow
+test_packet:
+  builder: tcp()
+expected:
+  compiles: false
+  compile_error_pattern: "is a `def` body"

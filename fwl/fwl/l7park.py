@@ -2417,6 +2417,76 @@ TC_HELPERS_OUT = _in_scratch(
   _TC_COMMON + _TC_PARK_OUT + "\n" + OUT_HELPER)
 
 
+# The park at the @tc_egress of an L3 device's zone (FWL_V04_SPEC.md § L3
+# devices: a WireGuard device, which the box's own connections to other
+# nodes' pods are routed into). The packet starts at its IP header and
+# there is no link to record: no MACs, and no frame f-l7's packet socket
+# could send there that the link guard would let by. So the flow's
+# record is taken out (f-l7 sends its bytes by the raw socket, which
+# routes them into the device, where they carry f-l7's mark and skip the
+# block), and the fail-closed RSTs are the IP packets alone: the
+# server's out of the device as the segment would have left, the box's
+# socket's into its ingress as the server's own would arrive, where the
+# zone's @tc_ingress lets f's RST by (`emitter._L3_RST_HELPER`).
+_TC_L3_WANT_HOP = """\
+static __always_inline void fwl_l7_want_hop(struct xdp_md *ctx,
+                                            const struct fwl_l7_pkt *p) {
+  (void)ctx;
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  fwl_l7_tuple_of(p, &s->hop_key);
+  bpf_map_delete_elem(&fwl_l7_hop, &s->hop_key);
+}
+"""
+
+_TC_L3_RESET = """\
+// A pending flow's data segment met while f-l7 is gone, at the park of
+// an L3 device (fail closed): a RST to each side and the segment
+// consumed. The server's from the tuple as it stands, at `base`, out of
+// this device; the box's socket's from the tuple turned round, at what
+// it acknowledged, into this device's ingress, as the server's own
+// would arrive. Both carry f-l7's mark. The packet starts at its IP
+// header; one with IPv4 options or IPv6 extension headers is consumed
+// alone.
+static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base) {
+  __u32 z = 0;
+  struct fwl_l7_tcbuf *b = bpf_map_lookup_elem(&fwl_l7_tcbuf, &z);
+  if (!b || p->l3_off != 0 || p->l4_off != (p->family == 4 ? 20 : 40))
+    return XDP_DROP;
+  struct fwl_l7_seg g = {};
+  fwl_l7_seg_of(p, &g);
+  __u16 sport = bpf_htons(p->sport), dport = bpf_htons(p->dport);
+  fwl_l7_tc_mark(ctx);
+  if (fwl_l7_tc_cut(ctx, &g, 20)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  if (fwl_l7_tc_rst(ctx, &g, p->saddr, p->daddr, sport, dport,
+                    bpf_htonl(base), b) == 0 &&
+      bpf_clone_redirect(ctx, ctx->ifindex, 0) == 0)
+    fwl_l7_bump(FWL_L7_ST_TC_RST_SERVER);
+  if (fwl_l7_tc_rst(ctx, &g, p->daddr, p->saddr, dport, sport,
+                    bpf_htonl(p->ack_seq), b) ||
+      bpf_clone_redirect(ctx, ctx->ifindex, BPF_F_INGRESS)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  fwl_l7_bump(FWL_L7_ST_TC_RST_CLIENT);
+  return XDP_DROP;
+}
+"""
+
+_TC_PARK_OUT_L3 = _pkt_struct(_swap_functions(
+  HELPERS, dict(_TC_SWAP, fwl_l7_want_hop=_TC_L3_WANT_HOP,
+                fwl_l7_egress=_TC_OUT_EGRESS, fwl_l7_copy=_TC_OUT_COPY,
+                fwl_l7_reset=_TC_SEG + "\n" + _TC_L3_RESET)))[1]
+TC_HELPERS_OUT_L3 = _in_scratch(
+  _TC_COMMON + _TC_PARK_OUT_L3 + "\n" + OUT_HELPER)
+
+
 def holds_udp(program) -> bool:
   """Whether some block holds UDP (QUIC) for f-l7, a gateway's `@xdp`
   or an endpoints zone's `@tc_ingress`: then every object of the bundle
@@ -2502,14 +2572,16 @@ static __always_inline int fwl_l7_sealed(struct xdp_md *ctx) {
 """
 
 
-def late(tc: bool = False, link: bool = False, out: bool = False) -> str:
+def late(tc: bool = False, link: bool = False, out: bool = False,
+         l3: bool = False) -> str:
   """The park's helpers, after the IPv6 chain walk they read through.
   `link`: a tc park whose zone checks sources, which records the way
   in of the flows it holds (`tc_records_links`). `out`: a park at an
   endpoints zone's @tc_egress, which holds the box's own flows
-  (`TC_HELPERS_OUT`)."""
+  (`TC_HELPERS_OUT`); `l3` with it, on an L3 device
+  (`TC_HELPERS_OUT_L3`)."""
   if tc and out:
-    return TC_HELPERS_OUT
+    return TC_HELPERS_OUT_L3 if l3 else TC_HELPERS_OUT
   if tc:
     return TC_HELPERS_LINK if link else TC_HELPERS
   return HELPERS + "\n" + SEALED_HELPER

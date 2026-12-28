@@ -456,6 +456,7 @@ def run_sequence(
   step_objects: list[int] | None = None,
   shared: frozenset[str] = frozenset(),
   step_cpus: list[int] | None = None,
+  l3_hooks: list[str] | None = None,
 ) -> list[RunResult]:
   """Compile + load `c_source` once and run each packet in order.
 
@@ -486,21 +487,33 @@ def run_sequence(
   the only way a sequence can meet a per-CPU map's other copies, which
   is what tells a budget kept per CPU from one kept for every CPU.
   Raises BpfUnavailable when the process may not run on that many.
+
+  `l3_hooks`, when given, is the hook of each object (`c_source`'s, then
+  `others`') of an L3 device's zone (FWL_V04_SPEC.md § L3 devices):
+  the objects are attached to a TUN device in a private network
+  namespace (`l3_oracle.Device`) and each packet, its IP datagram, runs
+  through the kernel there instead of BPF_PROG_TEST_RUN, which shows a
+  tc program nothing but Ethernet frames.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
       "kernel BPF load unavailable: not root and "
       "unprivileged_bpf_disabled is set"
     )
+  if l3_hooks and not can_build_netns():
+    raise BpfUnavailable(
+      "an L3 device's case runs on a TUN device in a network namespace "
+      "of its own, which this process may not make")
   real_cpus = _step_cpus(step_cpus)
   sources = [c_source, *(others or ())]
   with contextlib.ExitStack() as stack, pinned_to_one_cpu():
     paths = [stack.enter_context(compile_c(src)).obj_path
              for src in sources]
     args = (paths, packets, map_init or {}, counter_slots, has_log,
-            step_map_ops, None, step_objects, shared, real_cpus)
-    # As `run_full`: a FIB lookup reads the namespace the run is in.
-    if any(asks_the_fib(src) for src in sources):
+            step_map_ops, None, step_objects, shared, real_cpus, l3_hooks)
+    # As `run_full`: a FIB lookup reads the namespace the run is in; and
+    # an L3 device is made in one of the run's own.
+    if l3_hooks or any(asks_the_fib(src) for src in sources):
       return in_private_netns(_load_and_run_seq, args, [])
     return _load_and_run_seq(*args)
 
@@ -690,6 +703,7 @@ def _load_and_run_seq(
   step_objects: list[int] | None = None,
   shared: frozenset[str] = frozenset(),
   step_cpus: list[int] | None = None,
+  l3_hooks: list[str] | None = None,
 ) -> list[RunResult]:
   """Load `obj_path` once and BPF_PROG_RUN each packet in order.
 
@@ -710,6 +724,7 @@ def _load_and_run_seq(
   rb = None
   drop_rb = None
   flow_rb = None
+  device = None
   try:
     for path in paths:
       objs.append(_open_onto(libbpf, path, objs[0] if objs else None,
@@ -743,6 +758,11 @@ def _load_and_run_seq(
     # BPF_PROG_TEST_RUN drives the whole tail-call pipeline exactly as
     # the daemon would after wiring the prog_array at load.
     entries_of = [_resolve_entry_prog(libbpf, o) for o in objs]
+    if l3_hooks:
+      from fwl import l3_oracle  # pylint: disable=import-outside-toplevel
+      device = l3_oracle.Device()
+      for (fd, _t), hook in zip(entries_of, l3_hooks):
+        device.attach(libbpf, fd, hook)
 
     results: list[RunResult] = []
     # `fwl_counters` is cumulative across the whole loaded object, so a
@@ -809,7 +829,12 @@ def _load_and_run_seq(
       mark_out = None
       if step_cpus is not None:
         run_on_cpu(step_cpus[i])
-      if mark is not None:
+      if device is not None:
+        got = device.run(l3_oracle.ip_packet(packet), l3_hooks[at],
+                         mark or 0)
+        action = got.action
+        out_packet = packet[:14] + got.output if got.output else b""
+      elif mark is not None:
         action, out_packet, mark_out = bpf_prog_test_run_mark(
           prog_fd, packet, mark)
       else:
@@ -932,6 +957,8 @@ def _load_and_run_seq(
       ))
     return results
   finally:
+    if device is not None:
+      device.close()
     if rb:
       libbpf.ring_buffer__free(rb)
     if drop_rb:

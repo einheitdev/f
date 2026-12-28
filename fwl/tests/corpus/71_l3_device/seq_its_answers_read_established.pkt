@@ -1,0 +1,44 @@
+name: "a connection to the box through an L3 device is tracked as it arrives; the pod's answers read established"
+# Agent-written (not yet reviewed by a person).
+# A hostNetwork pod the policy selects serves on the node's address,
+# and another node's pod connects to it through WireGuard. The device's
+# @tc_ingress tracks what arrives for the box's own addresses, so the
+# pod's answers at the device's @tc_egress read `established` and pass
+# its default drop; an answer to nothing tracked does not.
+source_fw: |
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints pods
+  endpoints wg { l3 = on }
+
+  @tc_ingress(wg)
+  allow if (pkt.dst_ip6 in [::/0] or not pkt.dst_ip6 in [::/0]) and pkt.to_box and conntrack(pkt).state != invalid
+  allow
+
+  @tc_egress(wg)
+  drop if pkt.cgroup in pod_cg and (pkt.dst_ip6 in [::/0] or not pkt.dst_ip6 in [::/0]) and not (conntrack(pkt).state in [established, related])
+  allow if pkt.cgroup in pod_cg
+  allow
+table_data:
+  pod_cg: [200]
+box_addresses: ["172.18.0.2", "fd00:172:18::2"]
+hook: tc_egress
+ingress_zone: wg
+socket_cgroups: [100, 200, 300]
+sequence:
+  - name: "another node's pod connects to the pod's port: tracked"
+    hook: tc_ingress
+    builder: tcp(src_ip="10.244.2.10", dst_ip="172.18.0.2", src_port=50000, dst_port=8443, syn=true, seq=7000)
+    expected: { bpf_action: allow }
+  - name: "the pod's SYN-ACK: established"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=8443, dst_port=50000, syn=true, ack=true, seq=9000, ack_seq=7001)
+    expected: { bpf_action: allow }
+  - name: "an answer to a connection nobody made: the default drops it"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=8443, dst_port=50001, syn=true, ack=true, seq=9000, ack_seq=7001)
+    expected: { bpf_action: drop }
+  - name: "over IPv6: tracked as it arrives"
+    hook: tc_ingress
+    builder: tcp6(src_ip="fd00:10:244:2::a", dst_ip="fd00:172:18::2", src_port=50002, dst_port=8443, syn=true, seq=7000)
+    expected: { bpf_action: allow }
+  - name: "the pod's IPv6 SYN-ACK: established"
+    builder: tcp6(src_ip="fd00:172:18::2", dst_ip="fd00:10:244:2::a", src_port=8443, dst_port=50002, syn=true, ack=true, seq=9000, ack_seq=7001)
+    expected: { bpf_action: allow }

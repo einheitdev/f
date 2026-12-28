@@ -1,0 +1,14 @@
+name: "an L3 device's zone translates no Service"
+# Agent-written (not yet reviewed by a person).
+source_fw: |
+  table services { kind = service max = 16 backends = svc_backends source = "/var/lib/f/tables/s.txt" writable = true }
+  table svc_backends { kind = backend max = 16 source = "/var/lib/f/tables/b.txt" writable = true }
+  endpoints wg { l3 = on services = services }
+
+  @tc_egress(wg)
+  allow
+test_packet:
+  builder: tcp()
+expected:
+  compiles: false
+  compile_error_pattern: "it has services"

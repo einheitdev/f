@@ -7828,7 +7828,7 @@ static __always_inline int fwl_handoff_to(struct __sk_buff *ctx,
   if (bpf_skb_change_head(ctx, sizeof(eth), 0) ||
       bpf_skb_store_bytes(ctx, 0, &eth, sizeof(eth), 0)) {{
     fwl_handoff_stat(FWL_HANDOFF_STAT_FAILED);
-    return TC_ACT_OK;
+    return {failed};
   }}
   fwl_handoff_stat(FWL_HANDOFF_STAT_HANDED);
   return bpf_redirect(ifindex, BPF_F_INGRESS);
@@ -7977,7 +7977,8 @@ def _emit_handoff_source(zp: ast.ZoneProgram, e: ast.EndpointsDecl,
     + _maybe_pin(_HANDOFF_DECL, pinned_shared)
   )
   helpers = (_FRAG_HELPERS
-             + _HANDOFF_HELPERS_TEMPLATE.format(zone_id=zone_id)
+             + _HANDOFF_HELPERS_TEMPLATE.format(zone_id=zone_id,
+                                                failed="TC_ACT_OK")
              + (_HANDOFF6_HELPERS_TEMPLATE.format(zone_id=zone_id)
                 if v6 else ""))
   prog = _HANDOFF_PROG_TEMPLATE.format(
@@ -13792,8 +13793,13 @@ def _emit_zone_source(
   names = MapNames(zp.unit_name if pinned_shared else None)
   # § Handoff: a handoff zone's one object is fixed, whatever its block.
   hand = next((e for e in (endpoints or ())
-               if target.is_tc and e.name == zone_name and e.is_handoff),
+               if target.is_tc and e.name == zone_name and e.is_handoff
+               and not e.l3_rules),
               None)
+  # § L3 devices: a zone of rules on a device with no link layer.
+  l3_zone = next((e for e in (endpoints or ())
+                  if target.is_tc and e.name == zone_name and e.is_l3
+                  and e.l3_rules), None)
   if hand is not None:
     hand_target = next(t for t in endpoints if t.name == hand.handoff)
     return _emit_handoff_source(zp, hand, hand_target, pinned_shared,
@@ -13955,9 +13961,13 @@ def _emit_zone_source(
     (e for e in (endpoints or ())
      if target.is_tc and e.name == zone_name and e.is_tunnel),
     None)
+  # A handoff zone with blocks of its own hands off first, at its
+  # @tc_ingress (§ L3 devices), with the fixed program's maps.
+  l3_hand = (l3_zone is not None and l3_zone.is_handoff
+             and zp.hook.kind == ast.HOOK_TC_INGRESS)
   ep_addr_decl = (_maybe_pin(_EP_ADDR_DECL, pinned_shared)
                   if (deliveries or guarded or masq_zone is not None
-                      or tun_zone is not None)
+                      or tun_zone is not None or l3_hand)
                   else "")
   guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
   # Drop events: only in a zone that asks, so every other object is
@@ -14222,11 +14232,29 @@ def _emit_zone_source(
   svc6 = svc_zone is not None and svc_zone.services6 is not None
   # IP fragments: every parse of either translation reads through them.
   frag_decl = ""
-  if svc_zone is not None or masq_zone is not None or frag_reads:
+  if (svc_zone is not None or masq_zone is not None or frag_reads
+      or l3_hand):
     frag_decl = _maybe_pin(_FRAG_DECL, pinned_shared)
     route_helpers += _FRAG_HELPERS
   if frag_reads:
     route_helpers += _FRAG_RULES_HELPERS
+  if l3_hand:
+    hand_target = next(t for t in endpoints if t.name == l3_zone.handoff)
+    hand6 = hand_target.translates6
+    hand_id = log_abi.zone_id(hand_target.name)
+    frag_decl += (_maybe_pin(_NAT_DECL, pinned_shared) + "\n"
+                  + (_maybe_pin(_MASQ6_DECL, pinned_shared) + "\n"
+                     if hand6 else "")
+                  + _maybe_pin(_HANDOFF_DECL, pinned_shared))
+    route_helpers += (
+      _HANDOFF_HELPERS_TEMPLATE.format(zone_id=hand_id,
+                                       failed="TC_ACT_SHOT")
+      + (_HANDOFF6_HELPERS_TEMPLATE.format(zone_id=hand_id)
+         if hand6 else "")
+      + _L3_HANDOFF_DISPATCH.format(
+        v6=("  if (ctx->protocol == bpf_htons(ETH_P_IPV6)) "
+            "return fwl_handoff6(ctx);\n" if hand6 else "")))
+    tc_pull += _L3_HANDOFF_CALL
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared, uses_ct)
@@ -14312,7 +14340,8 @@ def _emit_zone_source(
       route_helpers = l7park.note_redirects(route_helpers)
     route_helpers = (l7park.early(target.is_tc, l7_udp, l7_stamp) + "\n"
                      + _l7_cgroups_helper(zp) + route_helpers
-                     + l7park.late(target.is_tc, l7_link, l7_out))
+                     + l7park.late(target.is_tc, l7_link, l7_out,
+                                   l3=l3_zone is not None))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
                             counters=names.counters())
             if park is not None else None)
@@ -14343,6 +14372,9 @@ def _emit_zone_source(
     if l7_egress_reply:
       tc_pull += l7park.EGRESS_REPLY
   if l7_ingress_reply:
+    if l3_zone is not None:
+      tc_pull += _L3_RST_CALL
+      route_helpers += _OWN_RST_SEG_HELPER + _L3_RST_HELPER
     tc_pull += l7park.EGRESS_REPLY
     if tun_zone is not None:
       route_helpers += _OWN_RST_SEG_HELPER + _TUN_RST_HELPER
@@ -14388,7 +14420,8 @@ def _emit_zone_source(
     # The walks every prelude, the XDP NAT and the park read through
     # (`parse_through.py`), ahead of every helper that calls them.
     pt_helpers = pt.helpers_for(
-      nat_helpers + route_helpers + helper_defs + programs)
+      nat_helpers + route_helpers + helper_defs + programs,
+      l3=l3_zone is not None)
     src = f"""{_HEADER}{tc_decl}
 {scratch_struct}
 {maps_block}{scratch_map}{prog_array}
@@ -14397,6 +14430,8 @@ def _emit_zone_source(
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
     src = _retarget(src, target, zone_name)
+    if l3_zone is not None:
+      src = _l3_rewrite(src, zone_name)
     _check_map_scopes(src, names)
     return src
 
@@ -14470,7 +14505,8 @@ int fwl_prog(struct xdp_md *ctx) {{
     program_text = l7park.wrap(program_text, sealed=not target.is_tc,
                                injected=l7_link)
   pt_helpers = pt.helpers_for(
-    nat_helpers + route_helpers + helper_defs + program_text)
+    nat_helpers + route_helpers + helper_defs + program_text,
+    l3=l3_zone is not None)
   src = f"""{_HEADER}{tc_decl}
 {maps_block}
 {pt_helpers}{nat_helpers}{route_helpers}
@@ -14482,8 +14518,151 @@ char _license[] SEC("license") = "GPL";
     # the names this emission issued.
     return src, names
   src = _retarget(src, target, zone_name)
+  if l3_zone is not None:
+    src = _l3_rewrite(src, zone_name)
   _check_map_scopes(src, names)
   return src
+
+
+# --- L3 devices: blocks of rules on a device with no link layer ------
+#
+# FWL_V04_SPEC.md § L3 devices. A zone whose endpoint is an L3 device
+# (`l3 = on`, or a handoff zone with blocks of its own) is emitted as any
+# endpoints zone's and then given what an L3 device needs: its packets
+# start at the IP header, whose protocol the stack keeps in
+# `skb->protocol`. The parse's one question of where L3 starts
+# (`fwl_l3_of`) is answered from that (`parse_through.L3_OF_L3`), and the
+# few places that read an untagged frame's Ethernet header directly (the
+# prelude's EtherType and its test for an untagged frame, the fragment
+# note) read the packet's protocol and its start instead
+# (`_l3_rewrite`). The park's want_hop and reset are its L3 versions
+# (`l7park.TC_HELPERS_OUT_L3`). What is left must read no Ethernet
+# header: the rewrite fails the compile if one is.
+
+# A handoff zone with blocks of its own: the fixed handoff first, then
+# the rules (§ Handoff). A reply that cannot be handed is dropped: it is
+# none of the rules' packets, and the stack would deliver it to no
+# socket.
+_L3_HANDOFF_DISPATCH = """\
+static __always_inline int fwl_handoff(struct __sk_buff *ctx) {{
+  if (ctx->protocol == bpf_htons(ETH_P_IP)) return fwl_handoff4(ctx);
+{v6}  return TC_ACT_OK;
+}}
+"""
+
+_L3_HANDOFF_CALL = (
+  "  {\n"
+  "    int _hand = fwl_handoff(ctx);\n"
+  "    if (_hand != TC_ACT_OK) return _hand;\n"
+  "  }\n"
+)
+
+# An L3 zone whose @tc_egress holds the box's own flows: the park's
+# fail-closed RST to the box's socket is put into this device's ingress
+# (`l7park._TC_L3_RESET`), as the server's own would arrive. It carries
+# f-l7's mark, and nothing from the device does: WireGuard clears the
+# mark of what it decrypts (and a TUN device's packets are new). It is a
+# TCP RST, and only that is let by, before the server-facing check and
+# the rules, which judged its flow once.
+_L3_RST_HELPER = """\
+static __always_inline int fwl_l3_own_rst(struct __sk_buff *ctx) {
+  return fwl_l7_own_mark(ctx) && fwl_l7_rst_seg(ctx);
+}
+"""
+
+_L3_RST_CALL = "  if (fwl_l3_own_rst(ctx)) return TC_ACT_OK;\n"
+
+# The untagged frame's Ethernet header, as the emitted C reads it, and
+# what an L3 device's packet reads instead: no header, the protocol the
+# stack recorded. Every one of them is about an untagged frame (a tag
+# is read through `fwl_l3_of`, and a VLAN field is refused there).
+_L3_REWRITES = (
+  ("struct ethhdr *eth = data;",
+   "__u16 fwl_dev_proto = (__u16)ctx->protocol;"),
+  ("  if ((void *)(eth + 1) > data_end) return 0;\n", ""),
+  ("eth->h_proto", "fwl_dev_proto"),
+  ("(void *)(eth + 1)", "data"),
+)
+
+_L3_LEFT = re.compile(r"\bstruct ethhdr\b|\beth->|\beth \+ 1\b|"
+                      r"vlan_present|sizeof\(struct ethhdr\)")
+
+
+def _l3_rewrite(src: str, zone: str) -> str:
+  """`src`, a tc object of an L3 device's zone, reading the packet from
+  its IP header (§ L3 devices). Raises a codegen error where anything
+  that reads an Ethernet header is left: an object that read one at
+  the wrong offset would judge every packet by the wrong bytes."""
+  for old, new in _L3_REWRITES:
+    src = src.replace(old, new)
+  # The parks of the pods' zones, which an object holding no pod's flow
+  # carries unused (`l7park.TC_HELPERS`: clang drops what is not
+  # called), are the one place left that reads a frame's MACs.
+  live = _strip_unused_static(src)
+  # The handoff builds the frame it hands to the uplink, Ethernet
+  # header and all (§ Handoff): it writes one, and reads none.
+  live = _strip_function(live, "fwl_handoff_to")
+  left = _L3_LEFT.search(live)
+  if left is not None:
+    line = live[:left.start()].count("\n") + 1
+    raise _codegen_error(
+      f"zone {zone!r} is an L3 device's, and its program still reads an "
+      f"Ethernet header ({left.group(0)!r}, line {line} of the object): "
+      f"nothing that reads one may run there")
+  return src
+
+
+_STATIC_FN_RE = re.compile(
+  r"^static __always_inline [^\n(]*?\b(\w+)\(", re.MULTILINE)
+
+
+def _strip_function(src: str, name: str) -> str:
+  """`src` without the body of static function `name`."""
+  m = re.search(rf"^static __always_inline [^\n(]*?\b{name}\(", src,
+                re.MULTILINE)
+  if m is None:
+    return src
+  end = src.find("\n}\n", m.start())
+  return src if end < 0 else src[:m.start()] + src[end + 3:]
+
+
+def _strip_unused_static(src: str) -> str:
+  """`src` without the bodies of its `static __always_inline` functions
+  that nothing live calls: what clang leaves out of the object. Live is
+  what the rest of `src` (the programs, the global functions) calls,
+  and what a live function calls."""
+  spans = []
+  for m in _STATIC_FN_RE.finditer(src):
+    end = src.find("\n}\n", m.start())
+    if end >= 0:
+      spans.append((m.group(1), m.start(), end + 3))
+  if not spans:
+    return src
+  names = sorted({re.escape(n) for n, _, _ in spans})
+  ref = re.compile(r"\b(" + "|".join(names) + r")\(")
+  rest, last = [], 0
+  for _n, start, end in spans:
+    rest.append(src[last:start])
+    last = end
+  rest.append(src[last:])
+  calls = {}
+  for name, start, end in spans:
+    calls.setdefault(name, set()).update(
+      c for c in ref.findall(src[start:end]) if c != name)
+  live = set(ref.findall("".join(rest)))
+  todo = list(live)
+  while todo:
+    for c in calls.get(todo.pop(), ()):
+      if c not in live:
+        live.add(c)
+        todo.append(c)
+  out, last = [], 0
+  for name, start, end in spans:
+    if name not in live:
+      out.append(src[last:start])
+      last = end
+  out.append(src[last:])
+  return "".join(out)
 
 
 def _l7_prewrite(zp, park, rules_text, hold, term, counter_slots,

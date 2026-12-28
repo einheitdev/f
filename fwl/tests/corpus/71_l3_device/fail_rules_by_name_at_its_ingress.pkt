@@ -1,0 +1,13 @@
+name: "an L3 device's zone holds nothing that arrives by it"
+# Agent-written (not yet reviewed by a person).
+source_fw: |
+  endpoints wg { l3 = on }
+
+  @tc_ingress(wg)
+  drop if pkt.dst_port == 443 and tls.sni == "a.example"
+  allow
+test_packet:
+  builder: tcp()
+expected:
+  compiles: false
+  compile_error_pattern: "is an L3 device's"

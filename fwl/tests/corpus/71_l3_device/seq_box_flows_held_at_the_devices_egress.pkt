@@ -1,0 +1,65 @@
+name: "the box's own flows into an L3 device are held at its @tc_egress and decided"
+# Agent-written (not yet reviewed by a person).
+# An L3 device's zone (WireGuard's) holds the box's own connections to
+# other nodes' pods at its @tc_egress, as a tunnel's does: the packet
+# starts at its IP header. What the park lets by passes; a held segment
+# it drops is consumed. The decided flow's next segment follows the
+# decision; a denied flow's is consumed.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  endpoints pods
+  endpoints wg { l3 = on }
+
+  @tc_egress(wg)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+hook: tc_egress
+ingress_zone: wg
+sequence:
+  - name: "the box's SYN to another node's pod: pending, passed"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello is copied and consumed; f-l7 allows it"
+    builder: tls(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40000, sni="www.example.com", ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the flow's next segment follows the decision"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40000, dst_port=443, ack=true, psh=true, seq=3000, ack_seq=6000, payload_hex="17030300")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
+  - name: "a flow to a blocked name: the SYN"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: denied"
+    builder: tls(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40001, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "the box's next segment of the denied flow: consumed"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40001, dst_port=443, ack=true, psh=true, seq=1300, ack_seq=5001, payload_hex="17030300")
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "an IPv6 flow to a blocked name: the SYN"
+    builder: tcp6(src_ip="fd00:172:18::2", dst_ip="fd00:10:244:1::a", src_port=40004, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: denied"
+    builder: tls6(src_ip="fd00:172:18::2", dst_ip="fd00:10:244:1::a", src_port=40004, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "another port is not held"
+    builder: tls(src_ip="172.18.0.2", dst_ip="10.244.1.10", src_port=40003, dst_port=8443, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { state: none }

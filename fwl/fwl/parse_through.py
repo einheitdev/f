@@ -178,15 +178,30 @@ __attribute__((noinline)) int fwl_l4_lost(struct xdp_md *ctx) {{
 }}
 """
 
+# The same question on an L3 device (FWL_V04_SPEC.md § L3 devices), a tc
+# object's only: the packet starts at its IP header, and the stack says
+# which in `skb->protocol` (network order, as an EtherType). No tag can
+# be in front of it.
+L3_OF_L3 = """
+// Where the packet's L3 header starts (0: an L3 device's packet has no
+// link-layer header) and its protocol as an EtherType (network order,
+// bits 16-31), from skb->protocol.
+__attribute__((noinline)) __u64 fwl_l3_of(struct xdp_md *ctx) {
+  return (__u64)(__u16)ctx->protocol << 16;
+}
+"""
+
 HELPERS = DEFINES + L3_OF + IP6_CHAIN + L4_LOST
 
 
-def helpers_for(text: str) -> str:
-  """The walks `text` calls, each after the ones it calls, or ""."""
+def helpers_for(text: str, l3: bool = False) -> str:
+  """The walks `text` calls, each after the ones it calls, or "". `l3`:
+  the object runs on an L3 device (`L3_OF_L3`)."""
   lost = "fwl_l4_lost(" in text
   chain = lost or "fwl_ip6_chain(" in text
-  l3 = lost or "fwl_l3_of(" in text
-  if not (l3 or chain):
+  l3_of = lost or "fwl_l3_of(" in text
+  if not (l3_of or chain):
     return ""
-  return (DEFINES + (L3_OF if l3 else "") + (IP6_CHAIN if chain else "")
+  walk = L3_OF_L3 if l3 else L3_OF
+  return (DEFINES + (walk if l3_of else "") + (IP6_CHAIN if chain else "")
           + (L4_LOST if lost else ""))

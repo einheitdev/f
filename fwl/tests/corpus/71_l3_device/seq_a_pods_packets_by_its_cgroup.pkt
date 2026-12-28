@@ -1,0 +1,39 @@
+name: "a hostNetwork pod's packets into an L3 device, decided by its cgroup and tracked"
+# Agent-written (not yet reviewed by a person).
+# An L3 device's zone (a WireGuard device's): its @tc_egress reads the
+# packet from its IP header. The selected pod's socket (its cgroup under
+# the table's) may not open SMTP and may open only what `ours` names;
+# what it opens is tracked, so its next segment reads established.
+source_fw: |
+  table ours { kind = cidr4 max = 16 source = "/var/lib/f/tables/ours.txt" }
+  table pod_cg { kind = cgroup max = 16 source = "/var/lib/f/tables/pod_cg.txt" }
+  endpoints pods
+  endpoints wg { l3 = on }
+
+  @tc_egress(wg)
+  drop if pkt.cgroup in pod_cg and not (conntrack(pkt).state in [established, related]) and (pkt.proto == tcp and pkt.dst_port == 25)
+  drop if pkt.cgroup in pod_cg and not (conntrack(pkt).state in [established, related]) and not (pkt.dst_ip in ours)
+  allow if pkt.cgroup in pod_cg
+  allow
+table_data:
+  ours: ["10.244.2.0/25"]
+  pod_cg: [200]
+hook: tc_egress
+ingress_zone: wg
+socket_cgroups: [100, 200, 300]
+sequence:
+  - name: "its SYN to a pod there on 25: dropped"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=41000, dst_port=25, syn=true, seq=1000)
+    expected: { bpf_action: drop }
+  - name: "its SYN to one `ours` names on 443: allowed, tracked"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected: { bpf_action: allow }
+  - name: "its next segment: established"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.10", src_port=41001, dst_port=443, ack=true, seq=1001, ack_seq=7001)
+    expected: { bpf_action: allow }
+  - name: "its SYN to a pod `ours` does not name: dropped"
+    builder: tcp(src_ip="172.18.0.2", dst_ip="10.244.2.200", src_port=41002, dst_port=443, syn=true, seq=1000)
+    expected: { bpf_action: drop }
+  - name: "a datagram to it: dropped"
+    builder: udp(src_ip="172.18.0.2", dst_ip="10.244.2.200", src_port=41100, dst_port=53)
+    expected: { bpf_action: drop }

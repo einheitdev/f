@@ -838,7 +838,7 @@ class _ToAst(Transformer):
     kw_tok, name_tok = children[0], children[1]
     name = str(name_tok)
     switches = {"source_check": None, "snat_remote": False,
-                "stats": False}
+                "stats": False, "l3": None}
     spans: dict[str, Span] = {}
     services = None
     services6 = None
@@ -942,7 +942,7 @@ class _ToAst(Transformer):
             f"attributes are accelerate, drop_events, dsr, services, "
             f"services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
-            f"source_check, stats, tunnel, tunnel6, handoff, "
+            f"source_check, stats, tunnel, tunnel6, handoff, l3, "
             f"flow_records, flow_sample, l7_unavailable and l7_names)"
           ),
           span=span,
@@ -987,14 +987,41 @@ class _ToAst(Transformer):
         ),
         span=_span(kw_tok),
       ))
+    # A handoff zone's endpoint is an L3 device whatever it says; one
+    # that says otherwise asks for Ethernet where there is none.
+    if handoff is not None and switches["l3"] is False:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{name}' has handoff = {handoff[0]} and l3 = off; "
+          f"a handoff zone's endpoint is an L3 device (WireGuard), whose "
+          f"packets have no Ethernet header"
+        ),
+        span=spans.get("l3", _span(kw_tok)),
+      ))
+    l3 = bool(switches["l3"])
+    # An L3 device's packets come from wherever its routes lead: like a
+    # tunnel's, they are not one endpoint's, and it records no address.
+    if l3 and switches["source_check"]:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{name}' has l3 = on and source_check = on; an L3 "
+          f"device's packets come from other nodes, and it records no "
+          f"address to check them against"
+        ),
+        span=_span(kw_tok),
+      ))
     source_check = switches["source_check"]
     if source_check is None:
-      source_check = named_tunnel is None and handoff is None
+      source_check = (named_tunnel is None and handoff is None
+                      and not l3)
     return ast.EndpointsDecl(
       name=name, span=_span(kw_tok), source_check=source_check,
       tunnel=tunnel, tunnel6=tunnel6,
       handoff=handoff[0] if handoff else None,
       handoff_span=handoff[1] if handoff else None,
+      l3=l3, l3_span=spans.get("l3"),
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),

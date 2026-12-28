@@ -235,14 +235,18 @@ class TestRefused:
     assert hooks["tc_egress"].l7_park is not None
     assert hooks["tc_ingress"].l7_park is None
 
-  def test_tc_egress_of_a_handoff_zone(self):
-    with pytest.raises(FwlException) as exc:
-      analyzer.analyze(parser.parse(
-        "endpoints up { masquerade = cluster }\n"
-        "table cluster { kind = cidr4 max = 4 source = \"/c\" }\n"
-        "endpoints wg { handoff = up }\n@tc_egress(wg)\n"
-        'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
-    assert "wg" in exc.value.error.message
+  def test_tc_egress_of_a_handoff_zone_holds_the_boxs_own(self):
+    # A handoff zone with a block of its own is an L3 device's
+    # (FWL_V04_SPEC.md § L3 devices), whose @tc_egress holds the box's
+    # own connections; its @tc_ingress hands off and checks the replies.
+    p = analyzer.analyze(parser.parse(
+      "endpoints up { masquerade = cluster }\n"
+      "table cluster { kind = cidr4 max = 4 source = \"/c\" }\n"
+      "endpoints wg { handoff = up }\n@tc_egress(wg)\n"
+      'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    hooks = {z.hook.kind: z for z in p.programs if z.zone_name == "wg"}
+    assert hooks["tc_egress"].l7_park is not None
+    assert hooks["tc_ingress"].implied
 
   def test_tc_egress_holds_the_boxs_own(self):
     # The park for the box's own sockets, the zone given its @tc_ingress
@@ -267,7 +271,7 @@ class TestRefused:
 
   @pytest.mark.parametrize("attrs,want", [
     ("{ tunnel = nodes source_check = off }", "tunnel"),
-    ("{ handoff = up }", "handoff"),
+    ("{ handoff = up }", "an L3 device's"),
     ("{ masquerade = cluster }", "masquerades"),
   ])
   def test_tc_ingress_of_a_zone_it_cannot_serve(self, attrs, want):

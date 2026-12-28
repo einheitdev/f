@@ -1373,7 +1373,8 @@ def _bind_services(program: ast.Program) -> None:
   _bind_sockets(program)
   _bind_masquerade(program, decls, aliases, have)
   _bind_tunnel(program, decls, aliases, have)
-  _bind_handoff(program)
+  _bind_handoff(program, have)
+  _bind_l3(program, have)
   _imply_l7_hooks(program, have)
 
 
@@ -1546,20 +1547,21 @@ def _handoff_error(e: ast.EndpointsDecl, message: str,
   ))
 
 
-def _bind_handoff(program: ast.Program) -> None:
+def _bind_handoff(program: ast.Program, have: set | None = None) -> None:
   """Check each endpoints zone's `handoff = <endpoints zone>` (§ Handoff).
 
   A handoff zone's endpoint is an L3 device -- WireGuard -- whose
-  packets have no Ethernet header, which no rule of this language reads
-  at the right offsets. So its program is fixed and the policy writes
-  no block for it: the analyzer gives it its one, an implied
-  @tc_ingress, and the emitter writes what it does. The zone does
-  nothing else either: no Services, no masquerade, no tunnel, no
-  sockets, no drop events. The zone it names must be another endpoints
-  zone that translates addresses (`masquerade`, `masquerade6` or
-  `snat_remote`) and is not itself a handoff zone: the packets handed
-  to it are the replies its reverse translation holds a mapping for.
-  Idempotent, because a program may be analyzed twice.
+  packets have no Ethernet header. Its handoff is fixed, and the zone
+  does nothing else: no Services, no masquerade, no tunnel, no
+  sockets, no drop events. A policy that writes no block for it gets
+  the fixed program alone, an implied @tc_ingress. One that writes a
+  block for it (§ L3 devices) gets the handoff first at its
+  @tc_ingress, then the rules, and both hooks. The zone it names must
+  be another endpoints zone that translates addresses (`masquerade`,
+  `masquerade6` or `snat_remote`) and is not itself a handoff zone:
+  the packets handed to it are the replies its reverse translation
+  holds a mapping for. Idempotent, because a program may be analyzed
+  twice.
   """
   by_name = {e.name: e for e in program.endpoints}
   for e in program.endpoints:
@@ -1596,17 +1598,13 @@ def _bind_handoff(program: ast.Program) -> None:
         "mapping for are handed to it, and it holds none")
     written = [zp for zp in program.programs
                if zp.zone_name == e.name and not zp.implied]
-    if written:
-      raise FwlException(FwlError(
-        category="semantic",
-        message=(
-          f"@{written[0].hook.kind}({e.name}): endpoints '{e.name}' has "
-          f"handoff = {e.handoff}, whose program is fixed; its endpoint "
-          f"is an L3 device, where no rule reads a packet, so write no "
-          f"block for it"
-        ),
-        span=written[0].hook.span,
-      ))
+    if written or e.l3_rules:
+      # Its blocks are the policy's (§ L3 devices): the handoff runs
+      # first at its @tc_ingress, whichever block was written.
+      object.__setattr__(e, "l3_rules", True)
+      if have is not None:
+        _imply_both_hooks(program, e, have)
+      continue
     if not any(zp.zone_name == e.name for zp in program.programs):
       program.programs.append(ast.ZoneProgram(
         hook=ast.Hook(interface=e.name, span=e.span,
@@ -1615,14 +1613,130 @@ def _bind_handoff(program: ast.Program) -> None:
       ))
 
 
-def handoff_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
-  """The endpoints declaration of a tc block whose zone is a handoff
-  zone, or None. Public so the emitter, the manifest and the oracles
-  ask one question."""
+# What an L3 device's zone does not do: each attribute, and why.
+_L3_REFUSED = (
+  ("services", "Services are translated at the pods' and the uplink's "
+   "zones"),
+  ("services6", "Services are translated at the pods' and the uplink's "
+   "zones"),
+  ("masquerade", "the uplink masquerades"),
+  ("masquerade6", "the uplink masquerades"),
+  ("snat_remote", "the uplink sends Service flows on"),
+  ("dsr", "the uplink sends Service flows on"),
+  ("accelerate", "XDP runs on an Ethernet device"),
+  ("tunnel", "a tunnel's device carries Ethernet frames"),
+  ("tunnel6", "a tunnel's device carries Ethernet frames"),
+  ("sockets", "the node's sockets are translated with the pods' zone"),
+  ("drop_events", "its drops are recorded at the pods' zone"),
+  ("stats", "its verdicts are not counted yet"),
+  ("flow_records", "its flows are recorded at the pods' zone"),
+)
+
+
+def _l3_error(e: ast.EndpointsDecl, message: str, span=None):
+  """A semantic error about L3 zone `e`."""
+  return FwlException(FwlError(
+    category="semantic",
+    message=f"endpoints '{e.name}' is an L3 device's: {message}",
+    span=span or e.l3_span or e.span,
+  ))
+
+
+def _bind_l3(program: ast.Program, have: set) -> None:
+  """Check each endpoints zone whose endpoint is an L3 device (`l3 =
+  on`, or a handoff zone with blocks of its own; FWL_V04_SPEC.md § L3
+  devices).
+
+  Its packets have no Ethernet header: the emitter reads the IP header
+  at the start of the packet, by its `skb->protocol`, and nothing of
+  this language that reads or writes a link-layer header has a place
+  there. So such a zone holds blocks of rules (no `def` body) that
+  allow, drop and count, read the IP and transport headers, conntrack,
+  tables, the socket's cgroup and the box's own addresses, and hold
+  the box's own connections for f-l7 at its @tc_egress; it refuses a
+  VLAN field, `reject` (an answer is built as a frame), `redirect`
+  (a delivery is a frame into a veth), NAT rewrites, `proxy to`, L7
+  rules at its @tc_ingress (nothing forwarded is held there), and the
+  zone attributes of `_L3_REFUSED`. A zone with blocks is given both
+  hooks, as a tunnel's is: the @tc_ingress of one whose @tc_egress
+  holds the box's own flows runs the server-facing check, and a
+  connection its @tc_egress rules read the state of is tracked as it
+  arrives where the policy says so.
+  """
+  for e in program.endpoints:
+    if not e.is_l3:
+      continue
+    if e.is_handoff and not e.l3_rules:
+      continue
+    for attr, why in _L3_REFUSED:
+      value = getattr(e, attr)
+      if value is not None and value is not False and value != 0:
+        raise _l3_error(e, f"it has {attr}, and {why}", e.span)
+    written = any(zp.zone_name == e.name for zp in program.programs)
+    if not e.is_handoff:
+      # One whose policy writes no block has no program: its device is
+      # attached and runs nothing of f's.
+      if not (written or e.l3_rules):
+        continue
+      object.__setattr__(e, "l3_rules", True)
+    for zp in program.programs:
+      if zp.zone_name != e.name or not zp.hook.is_tc:
+        continue
+      where = f"@{zp.hook.kind}({e.name})"
+      if zp.function is not None:
+        raise _l3_error(e, f"{where} is a `def` body; an L3 device's "
+                        f"block is rules", zp.hook.span)
+      for rule in zp.rules:
+        _check_l3_rule(e, zp, rule, where)
+    _imply_both_hooks(program, e, have)
+
+
+def _check_l3_rule(e: ast.EndpointsDecl, zp: ast.ZoneProgram, rule,
+                   where: str) -> None:
+  """Refuse what rule `rule` of L3 zone `e`'s block cannot do there."""
+  if rule.action in (ast.Action.REJECT, ast.Action.REDIRECT,
+                     ast.Action.PROXY) or rule.action in ast.NAT_ACTIONS:
+    raise _l3_error(
+      e, f"{where} line {rule.span.line if rule.span else '?'}: "
+      f"`{rule.action.value}` builds or sends a frame, and the device "
+      f"carries none", rule.span)
+  fields = _all_fields(rule.condition)
+  vlan = sorted(fields & ast.VLAN_FIELDS)
+  if vlan:
+    raise _l3_error(
+      e, f"{where} reads {vlan[0]}, and its packets have no link-layer "
+      f"header", rule.span)
+  if (zp.hook.kind == ast.HOOK_TC_INGRESS
+      and l7_rules.is_l7_rule(rule)):
+    raise _l3_error(
+      e, f"{where} has a rule by name; f-l7 holds the box's own "
+      f"connections at an L3 device's @tc_egress, and nothing that "
+      f"arrives by it", rule.span)
+
+
+def l3_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone's endpoint is
+  an L3 device and whose blocks are rules (`_bind_l3`), or None. A
+  handoff zone with no block of its own is not one: its program is the
+  fixed handoff alone (`handoff_zone`)."""
   if not zp.hook.is_tc:
     return None
   for e in getattr(program, "endpoints", ()):
-    if e.name == zp.zone_name and e.is_handoff:
+    if e.name == zp.zone_name and e.is_l3 and e.l3_rules:
+      return e
+  return None
+
+
+def handoff_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone is a handoff
+  zone with its fixed program alone, or None. A handoff zone with
+  blocks of its own is an L3 zone (`l3_zone`), whose @tc_ingress hands
+  off first. Public so the emitter, the manifest and the oracles ask
+  one question."""
+  if not zp.hook.is_tc:
+    return None
+  for e in getattr(program, "endpoints", ()):
+    if e.name == zp.zone_name and e.is_handoff and not e.l3_rules:
       return e
   return None
 

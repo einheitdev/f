@@ -1,0 +1,13 @@
+name: "an L3 device's zone delivers to no endpoint"
+# Agent-written (not yet reviewed by a person).
+source_fw: |
+  endpoints pods
+  endpoints wg { l3 = on }
+
+  @tc_ingress(wg)
+  redirect to pods
+test_packet:
+  builder: tcp()
+expected:
+  compiles: false
+  compile_error_pattern: "builds or sends a frame"
