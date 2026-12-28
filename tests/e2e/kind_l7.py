@@ -38,8 +38,9 @@ transcript:
       line) with the name, and the allowed names `f-agent flows`;
   L9. strict reverse-path filtering on every node (rp_filter 1 on all,
       default and eth0, inside the kind nodes): L2 and L4 still pass.
-      Natively routed the agents leave it strict, and /status says no
-      `rp_filter`. With the tunnel, where a node's own connection to
+      Natively routed, and with WireGuard (tunnel or not), the agents
+      leave it strict, and /status says no `rp_filter`. With the
+      tunnel, where a node's own connection to
       another node's pod, and a pod's to a node's address, are
       answered by the underlay, which strict filtering refuses over
       IPv4, every agent loosens eth0 again (2) within 30 s, leaves
@@ -1506,6 +1507,14 @@ def node_rp(docker, node, dev):
     [docker, "exec", node, "sysctl", "-n", f"net.ipv4.conf.{dev}.rp_filter"],
     capture_output=True, text=True, check=False).stdout.strip()
 
+def vxlan_routing(routing, encryption):
+  """What L9 expects of the agents: `tunnel` where pods' traffic between
+  nodes crosses the VXLAN tunnel, which WireGuard replaces whatever
+  `routing` says (docs/kubernetes.md, "Encryption between nodes"); else
+  `native`, where the agents leave reverse-path filtering alone."""
+  return "tunnel" if (routing == "tunnel"
+                      and encryption == "none") else "native"
+
 def rp_filter_check(run, docker, nodes, routing):
   """(ok, detail) of what each node's agent does with the strict
   filtering L9 set (docs/kubernetes.md, "Reverse-path filtering").
@@ -1514,8 +1523,8 @@ def rp_filter_check(run, docker, nodes, routing):
   new value, `/status` says eth0 and f_vxlan loose in effect, and the
   first node's own IPv4 connection to the server pod on the last node,
   which leaves through the tunnel and is answered by the underlay, is
-  answered. Natively routed: nothing is loosened, `/status` says no
-  `rp_filter`."""
+  answered. Natively routed, or with WireGuard (`vxlan_routing`):
+  nothing is loosened, `/status` says no `rp_filter`."""
   if routing != "tunnel":
     time.sleep(RP_LOOSEN_S / 3)
     eth0 = {n: node_rp(docker, n, "eth0") for n in nodes}
@@ -2652,7 +2661,7 @@ def main():
     else:
       if not args.node_only:
         scenario(run, results, args.docker, web, nodes, has6,
-                 routing=args.routing)
+                 routing=vxlan_routing(args.routing, args.encryption))
         seccomp_check(run, results)
         firewall_scenario(run, results, nodes, has6)
         names_scenario(run, results, nodes, web)

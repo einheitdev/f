@@ -373,3 +373,9 @@ def test_l24_wants_both_ends_reset_whichever_the_shape():
   answered = dict(killed, result="DATA", server={"bytes": 300,
                                                  "end": "EOF"}, len=300)
   assert not kind_l7.fc_verdict(answered)
+
+def test_l9_expects_the_tunnels_filtering_only_without_wireguard():
+  assert kind_l7.vxlan_routing("tunnel", "none") == "tunnel"
+  assert kind_l7.vxlan_routing("tunnel", "wireguard") == "native"
+  assert kind_l7.vxlan_routing("native", "wireguard") == "native"
+  assert kind_l7.vxlan_routing("native", "none") == "native"
