@@ -176,11 +176,10 @@ host network.
       the server pod by evil.allowed.test and lets www.allowed.test by.
       Natively routed these leave by the uplink; through the tunnel
       they are decided at the tunnel's device, before they are
-      encapsulated; through WireGuard they are not decided (the
-      WireGuard device is an L3 device, which fwl writes no rules for,
-      and the uplink sees them encrypted), which the check expects
-      there: answered, by every name and port;
-  L24. failing closed through the tunnel: with `host-tun` in force and
+      encapsulated; through WireGuard at the WireGuard device, before
+      they are encrypted (an L3 device's zone);
+  L24. failing closed through the tunnel or WireGuard: with `host-tun`
+      in force and
       a server pod of its own on the last node (`fc-srv`, which logs
       the bytes it read per connection and how it ended), host-0
       connects to it, both families: with f-l7 up, an allowed
@@ -188,8 +187,8 @@ host network.
       f-l7 SIGKILLed on the first node after the handshake, and the
       hello sent 1.6 s later (its heartbeat stale, f-l7 checked not yet
       back; else again, up to three times), both ends are reset within
-      a second and the server read 0 bytes. Through WireGuard the
-      connection is not held (as L23), so it is answered either way;
+      a second and the server read 0 bytes, whichever way the node
+      reaches the other node's pods;
 
 Then rules by name timed (`--names-only` runs this alone):
 
@@ -1747,8 +1746,7 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
   """L18-L21, L23 and L24: the node's own connections by name, a
   hostNetwork pod's by its policy, from its start, per packet, to
   another node's pod, and failing closed without f-l7. `names`: the
-  web servers' containers (web_names); `encryption` the cluster's
-  (`decided_across`)."""
+  web servers' containers (web_names); `encryption` the cluster's."""
   fams = (4, 6) if has6 else (4,)
   w4, w6 = web["l7-web"]
   addr = {4: w4, 6: w6}
@@ -2119,14 +2117,6 @@ def packets_scenario(run, results, docker, nodes, web, has6, image, names):
     + "; ".join(f"{n}: {w[:300]}" for n, w in said.items())
     + "; " + detail)
 
-def decided_across(encryption):
-  """Whether a hostNetwork pod's connections to another node's pods are
-  decided on a cluster of `encryption`: natively routed (they leave the
-  uplink as they are) and through the tunnel (at its device), not
-  through WireGuard (docs/kubernetes.md, "hostNetwork pods by
-  name")."""
-  return encryption != "wireguard"
-
 def tunnel_scenario(run, results, docker, nodes, has6, encryption):
   """L23: a selected hostNetwork pod's connections to a pod on another
   node, per packet and by name, and the node's own by name."""
@@ -2136,9 +2126,7 @@ def tunnel_scenario(run, results, docker, nodes, has6, encryption):
   i0, near = 0, nodes[0]
   if srv["node"] == near:
     raise RuntimeError(f"the server pod is on {near}, beside host-0")
-  decided = decided_across(encryption)
-  cut = {"RST": "RST" if decided else "OK",
-         "NOCONN": "NOCONN" if decided else "OK"}
+  cut = {"RST": "RST", "NOCONN": "NOCONN"}
   # From the first node's "in force" to host-0's first connection to
   # the server pod on 80 it drops (enforce_timing probes from host-0).
   timing = enforce_timing(run, [near], "host-tun", srv["4"], 80,
@@ -2178,7 +2166,7 @@ def tunnel_scenario(run, results, docker, nodes, has6, encryption):
     cases += [
       (f"node {i0} IPv{f} srv evil by nodes-no-evil", node_hello(
         run, docker, near, a, f, "evil.allowed.test"),
-       "RST" if decided else "REACHED"),
+       "RST"),
       (f"node {i0} IPv{f} srv www by nodes-no-evil", node_hello(
         run, docker, near, a, f, "www.allowed.test"), "REACHED"),
     ]
@@ -2186,14 +2174,14 @@ def tunnel_scenario(run, results, docker, nodes, has6, encryption):
   base.wait("nodes-no-evil gone on every node", lambda: all(
     firewall_state(d, "nodes-no-evil") == "absent"
     for d in agent_status(run).values()), timeout=300, every=1)
-  how = ("decided" if decided else
-         "not decided through WireGuard, as documented")
+  via = {"wireguard": "at the WireGuard device"}.get(
+    encryption, "before it leaves")
   name = ("L23. a selected hostNetwork pod to a pod on another node, per "
-          f"packet and by name, and the node's own by name: {how}; the "
-          "other pod and the node untouched")
+          f"packet and by name, and the node's own by name: decided "
+          f"{via}; the other pod and the node untouched")
   judge(results, name, cases)
   ok, detail = results[name]
-  timed = timing_ok(timing, [near]) if decided else True
+  timed = timing_ok(timing, [near])
   results[name] = (
     ok and len(states) >= 2 and set(states.values()) == {"enforced"}
     and timed,
@@ -2324,14 +2312,12 @@ def fc_one(run, docker, node, addr, family, kill, pod="host-0",
     rec["server_after"] = round(srv["t_end"] - rec["sent"], 3)
   return rec
 
-def fc_verdict(rec, decided):
-  """Whether L24's record is what it should be: fail closed (both ends
-  reset within a second, the server read nothing) where the hostNetwork
-  pod's connections are held, else answered as if f-l7 were there."""
+def fc_verdict(rec):
+  """Whether L24's record is what it should be: answered whole with
+  f-l7 up; with it killed, fail closed (both ends reset within a
+  second, the server read nothing)."""
   srv = rec.get("server") or {}
   if not rec.get("kill"):
-    return rec.get("result") == "DATA" and srv.get("bytes") == rec.get("len")
-  if not decided:
     return rec.get("result") == "DATA" and srv.get("bytes") == rec.get("len")
   return (rec.get("result") == "RST" and rec.get("after", 99) < 1.0
           and srv.get("bytes") == 0 and srv.get("end") == "RST"
@@ -2343,7 +2329,6 @@ def failclosed_scenario(run, results, docker, nodes, has6, image,
   pod fails closed when f-l7 dies."""
   fams = (4, 6) if has6 else (4,)
   near, far = nodes[0], nodes[-1]
-  decided = decided_across(encryption)
   srv = {"apiVersion": "v1", "kind": "Pod",
          "metadata": {"name": "fc-srv", "namespace": "demo",
                       "labels": {"role": "fc-srv"}},
@@ -2371,7 +2356,7 @@ def failclosed_scenario(run, results, docker, nodes, has6, image,
     time.sleep(5)
     ctl = fc_one(run, docker, near, ips[f], f, kill=False)
     recs.append(ctl)
-    cases.append((f"IPv{f} f-l7 up", fc_verdict(ctl, decided)))
+    cases.append((f"IPv{f} f-l7 up", fc_verdict(ctl)))
     rec = None
     for _ in range(3):
       base.wait("f-l7 up on the first node", lambda: f_l7_status(
@@ -2383,7 +2368,7 @@ def failclosed_scenario(run, results, docker, nodes, has6, image,
       if not rec["f_l7_at_send"]:
         break
     held = (rec is not None and not rec["f_l7_at_send"]
-            and fc_verdict(rec, decided))
+            and fc_verdict(rec))
     cases.append((f"IPv{f} f-l7 killed", held))
   base.wait("f-l7 up on the first node", lambda: f_l7_status(
     run, docker, near).get("Seccomp", "").strip() == "2", timeout=300)
@@ -2394,8 +2379,8 @@ def failclosed_scenario(run, results, docker, nodes, has6, image,
   run.k("delete", "pod", "-n", "demo", "fc-srv", "--wait=false",
         check=False)
   how = ("fails closed: both ends reset within a second, the server "
-         "read nothing" if decided else
-         "not held through WireGuard, so answered, as documented")
+         "read nothing"
+         + (" (through WireGuard)" if encryption == "wireguard" else ""))
   short = [{k: r.get(k) for k in ("family", "kill", "result", "after",
                                   "server_after", "f_l7_at_send")}
            | {"server": {k: (r.get("server") or {}).get(k)

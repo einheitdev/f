@@ -362,6 +362,14 @@ def test_l23s_policy_passes_the_agents_check():
   assert c.embedded.host_network
   assert [r.index for r in c.embedded.pods_by_name()] == [2]
 
-def test_l23_expects_a_decision_except_through_wireguard():
-  assert kind_l7.decided_across("none")
-  assert not kind_l7.decided_across("wireguard")
+def test_l24_wants_both_ends_reset_whichever_the_shape():
+  up = {"kill": False, "result": "DATA", "len": 300,
+        "server": {"bytes": 300, "end": "EOF"}}
+  assert kind_l7.fc_verdict(up)
+  killed = {"kill": True, "result": "RST", "after": 0.01,
+            "server_after": 0.02, "server": {"bytes": 0, "end": "RST"}}
+  assert kind_l7.fc_verdict(killed)
+  # Answered with f-l7 gone is no longer what any shape expects.
+  answered = dict(killed, result="DATA", server={"bytes": 300,
+                                                 "end": "EOF"}, len=300)
+  assert not kind_l7.fc_verdict(answered)
