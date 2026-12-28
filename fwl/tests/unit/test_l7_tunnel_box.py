@@ -381,12 +381,29 @@ def test_a_frame_marked_on_the_underlay_still_meets_the_source_check():
   assert "decapsulated" not in out["spoofed"], out
 
 
+# What `fwl_tun_own_rst` asks besides the key: f-l7's mark on a TCP RST.
+_RST_CHECK = "if (!fwl_l7_own_mark(ctx) || !fwl_l7_rst_seg(ctx)) return 0;"
+
+
+@_SKIP
+def test_without_the_key_check_a_marked_datagram_is_still_no_rst():
+  # The marked frames from the underlay are datagrams: even planted
+  # without the key check, only a TCP RST is taken for f's own.
+  egress, ingress = _objects(HOLDS)
+  out = _run_spoof(egress, ingress.replace(_KEY_CHECK, "return 1;"))
+  assert out["legit"].get("decapsulated") == 1, out
+  assert out["spoofed"].get("bad_source") == 1, out
+
+
 @_SKIP
 def test_planted_an_own_rst_check_of_the_mark_alone_lets_it_by():
   # The mark does reach the device's @tc_ingress: a check that read the
   # mark alone would let the spoofed frame by, unchecked and uncounted.
   egress, ingress = _objects(HOLDS)
-  out = _run_spoof(egress, ingress.replace(_KEY_CHECK, "return 1;"))
+  assert _RST_CHECK in ingress
+  planted = ingress.replace(_RST_CHECK, "if (!fwl_l7_own_mark(ctx)) "
+                            "return 0;").replace(_KEY_CHECK, "return 1;")
+  out = _run_spoof(egress, planted)
   for name in ("legit", "spoofed"):
     assert "decapsulated" not in out[name], out
     assert "bad_source" not in out[name], out

@@ -818,6 +818,32 @@ class TestTheTunnel:
       act, _, mark = b.run_skb(rst, mark=MARK)
       assert act == XdpAction.PASS and mark == MARK
 
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("what,frame", [
+    ("a data segment", lambda: l7_bench.frame(
+      S4, C4, 443, 40100, seq=5, flags="PA", payload=b"x" * 40)),
+    ("an ACK", lambda: l7_bench.frame(S4, C4, 443, 40100, seq=5,
+                                      flags="A")),
+    ("a SYN", lambda: l7_bench.frame(S4, C4, 443, 40100, seq=5,
+                                     flags="S")),
+    ("a datagram", lambda: l7_bench.datagram(S4, C4, 443, 40100,
+                                             b"x" * 20)),
+    ("an IPv6 data segment", lambda: l7_bench.frame(
+      S6, C6, 443, 40100, seq=5, flags="PA", payload=b"x" * 40)),
+  ])
+  def test_only_a_tcp_rst_with_the_mark_goes_on(self, what, frame):
+    """What the park puts into the device's ingress is a TCP RST and
+    nothing else: anything else with f-l7's mark and no key is refused
+    as it always was (`no_key`)."""
+    p = _analyze(_TUNNEL.replace("{egress}", self.HOLDS))
+    with l7_bench.L7Bench(_emit(p, "overlay", "tc_ingress")) as b:
+      _mark(b)
+      act, _, _ = b.run_skb(frame(), mark=MARK)
+      assert act == XdpAction.DROP, what
+      rst6 = l7_bench.frame(S6, C6, 443, 40100, seq=5, flags="R")
+      assert b.run_skb(rst6, mark=MARK)[0] == XdpAction.PASS
+      assert b.run_skb(rst6)[0] == XdpAction.DROP
+
 
 _UPLINK_CASE = """\
 name: "the uplink's masquerade, for the mark"

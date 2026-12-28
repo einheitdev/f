@@ -7466,19 +7466,57 @@ _TUN_IN_CALL = (
   "  }\n"
 )
 
+# Whether the packet is a TCP segment with RST set, IPv4 with no options
+# or IPv6 with no extension header: what the park's fail-closed reset to
+# the box's socket is (`l7park`'s `fwl_l7_reset`, which refuses any
+# other). Read where `fwl_l3_of` says the IP header is: an Ethernet
+# frame's, or an L3 device's packet's.
+_OWN_RST_SEG_HELPER = """\
+static __always_inline int fwl_l7_rst_seg(struct __sk_buff *ctx) {
+  __u64 l2 = fwl_l3_of(ctx);
+  __u16 proto = (__u16)(l2 >> 16);
+  __u32 off = l2 & 0x1F;
+  if (proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr ip;
+    if (bpf_skb_load_bytes(ctx, off, &ip, sizeof(ip)) ||
+        ip.protocol != IPPROTO_TCP || ip.ihl != 5 ||
+        (ip.frag_off & bpf_htons(0x3FFF)))
+      return 0;
+    off += sizeof(ip);
+  } else if (proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr ip6;
+    if (bpf_skb_load_bytes(ctx, off, &ip6, sizeof(ip6)) ||
+        ip6.nexthdr != IPPROTO_TCP)
+      return 0;
+    off += sizeof(ip6);
+  } else {
+    return 0;
+  }
+  __u8 flags = 0;
+  if (bpf_skb_load_bytes(ctx, off + 13, &flags, 1)) return 0;
+  return (flags & 0x04) != 0;
+}
+
+// Whether the packet carries f-l7's mark (fd.yaml `l7.mark`).
+static __always_inline int fwl_l7_own_mark(struct __sk_buff *ctx) {
+  __u32 k = FWL_L7_CFG_MARK;
+  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  return m && *m && (ctx->mark & (__u32)*m) == (__u32)*m;
+}
+"""
+
 # A tunnel zone whose @tc_egress holds the box's own flows: the park's
 # fail-closed RST to the box's socket (`l7park`'s `fwl_l7_reset`) is put
 # into this device's ingress, as the server's own would arrive, and has
 # no key, which `fwl_tun_in` refuses (`no_key`). It carries f-l7's mark,
 # and only f does: every packet from the wire was decapsulated by the
-# device, which gave it a key. It goes on to the stack, before the
-# decapsulation's checks and their stamp, which speak for a packet from
-# another node.
+# device, which gave it a key. It is a TCP RST, and nothing else the
+# park puts there is: anything else with the mark and no key is refused
+# as before. It goes on to the stack, before the decapsulation's checks
+# and their stamp, which speak for a packet from another node.
 _TUN_RST_HELPER = """\
 static __always_inline int fwl_tun_own_rst(struct __sk_buff *ctx) {
-  __u32 k = FWL_L7_CFG_MARK;
-  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
-  if (!m || !*m || (ctx->mark & (__u32)*m) != (__u32)*m) return 0;
+  if (!fwl_l7_own_mark(ctx) || !fwl_l7_rst_seg(ctx)) return 0;
   struct bpf_tunnel_key key = {};
   return bpf_skb_get_tunnel_key(ctx, &key, sizeof(key), 0) != 0;
 }
@@ -14307,7 +14345,7 @@ def _emit_zone_source(
   if l7_ingress_reply:
     tc_pull += l7park.EGRESS_REPLY
     if tun_zone is not None:
-      route_helpers += _TUN_RST_HELPER
+      route_helpers += _OWN_RST_SEG_HELPER + _TUN_RST_HELPER
   # `pkt.to_box`: the box's own addresses, the park's maps (declared
   # above where the object has the park's), and the lookup.
   if any(reads_to_box(u) for u in units):
