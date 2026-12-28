@@ -153,9 +153,11 @@ from f_agent import wireguard as wg_mod
 UPLINK_ZONE = "uplink"
 # The endpoints zone of the node's tunnel device, in `routing: tunnel`.
 TUNNEL_ZONE = "overlay"
-# The endpoints zone of the node's WireGuard device, with encryption and
-# NodePorts: it hands the replies of flows sent on to other nodes to the
-# uplink (`handoff`).
+# The endpoints zone of the node's WireGuard device, with encryption: an
+# L3 device's (fwl's `l3 = on`), whose @tc_egress decides what the node
+# and its hostNetwork pods send to other nodes' pods; with NodePorts it
+# also hands the replies of flows sent on to other nodes to the uplink
+# (`handoff`, an L3 device's zone too).
 WIREGUARD_ZONE = "wg"
 ROUTING_MODES = ("native", "tunnel")
 # How a NodePort flow sent on to a backend on another node is answered:
@@ -1196,6 +1198,13 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
         f"endpoints {WIREGUARD_ZONE} {{ handoff = {UPLINK_ZONE} }}",
         "",
       ]
+    elif config.wireguard:
+      out += [
+        "# The node's WireGuard device, an L3 device: what the node sends",
+        "# to other nodes' pods leaves by it.",
+        f"endpoints {WIREGUARD_ZONE} {{ l3 = on }}",
+        "",
+      ]
     out += [f"@tc_ingress({UPLINK_ZONE})"]
     own_in = _firewall_lines(firewall, fwpol.HOST_ZONE, "tc_ingress")
     out += own_in
@@ -1251,6 +1260,9 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
                                    hostnet=fw_hostnet)
     out += (tun_rules + tun_named + tun_admit) or ["allow"]
     out.append("")
+  if config.wireguard:
+    out += _wireguard_blocks(firewall, fw_l7, fw_hostnet, fw_hostnet_pkt,
+                             dual)
   out += [
     "# What a pod sends: its egress policy, then the destination's",
     "# ingress policy, before conntrack admits the flow. Both read the",
@@ -1445,8 +1457,50 @@ def _track_the_nodes_own(config, admits=False, dual=False):
     "allow if " + " and ".join(cond),
   ] + (["allow"] if admits else [])
 
-def _hostnet_tunnel_lines(firewall, hostnet, dual=False):
-  """The tunnel device's @tc_egress for the policies `hostnet` names
+def _wireguard_blocks(firewall, fw_l7, fw_hostnet, fw_hostnet_pkt,
+                      dual=False):
+  """The blocks of the WireGuard device's zone (an L3 device's, fwl's
+  `l3 = on`), as the tunnel device's @tc_egress has them: the node's own
+  connections and its hostNetwork pods' to other nodes' pods are routed
+  into the device with their socket, unencrypted until it encrypts
+  them. Its @tc_egress decides them before they are encrypted: the per
+  packet rules of the hostNetwork pods `fw_hostnet_pkt`'s policies
+  select, by their cgroups (`_hostnet_tunnel_lines`), the rules by name
+  of the uplink's @tc_egress and of the pods blocks for the hostNetwork
+  pods `fw_hostnet`'s select, held by the park as at the uplink. Its
+  @tc_ingress, where per-packet rules read conntrack state, tracks a
+  connection to the node's own addresses as it arrives (another node's
+  pod to a hostNetwork pod here, through WireGuard, which the uplink
+  sees only encrypted), so the pod's answers read `established` at its
+  @tc_egress; the rest passes untracked (pods' packets are tracked at
+  their veths). None of it where nothing is decided there: the zone
+  then runs nothing of f's (or, with NodePorts, its handoff alone)."""
+  rules, admit = _hostnet_tunnel_lines(firewall, fw_hostnet_pkt, dual,
+                                       via="WireGuard")
+  named = _firewall_l7_lines(firewall, fw_l7, dual,
+                             block=fwpol.L7_NODE_BLOCK, hostnet=fw_hostnet)
+  if not (rules or named):
+    return []
+  out = []
+  if _hostnet_reads_state(firewall, fw_hostnet_pkt):
+    cond = ["pkt.to_box", "conntrack(pkt).state != invalid"]
+    if dual:
+      cond.insert(0, f"({fwpol.PARSE6})")
+    out += [
+      f"@tc_ingress({WIREGUARD_ZONE})",
+      "# A connection to the node's own addresses is tracked as it arrives",
+      "# through WireGuard: the rules of a hostNetwork pod's at the",
+      "# device's @tc_egress read its answers as established. The rest",
+      "# passes untracked.",
+      "allow if " + " and ".join(cond),
+      "",
+    ]
+  out += [f"@tc_egress({WIREGUARD_ZONE})"] + rules + named + admit + [""]
+  return out
+
+def _hostnet_tunnel_lines(firewall, hostnet, dual=False, via="the tunnel"):
+  """The tunnel device's (or, `via` "WireGuard", the WireGuard device's,
+  `_wireguard_blocks`) @tc_egress for the policies `hostnet` names
   (`_hostnet`): their rules of the pods' @tc_ingress that decide every
   packet, as at the uplink, for what the hostNetwork pods they select
   send to other nodes' pods. The stack routes those packets into the
@@ -1472,7 +1526,7 @@ def _hostnet_tunnel_lines(firewall, hostnet, dual=False):
     parse6 = False
     out += [f"# FirewallPolicy {fw.name}: what its pods block decides per "
             "packet, for the hostNetwork pods it selects, by their "
-            "cgroups, to other nodes' pods through the tunnel"] + lines
+            f"cgroups, to other nodes' pods through {via}"] + lines
     admit.append(f"allow if pkt.cgroup in {fw.cgroup_table()}")
   if admit:
     admit = ["# Their packets that pass are tracked, as at the uplink; "
@@ -2148,16 +2202,19 @@ def hook_maps(text, zone, hook):
   src = files.get(f"{zone}.{hook}.bpf.c", "")
   return len(set(_MAP_DECL.findall(src)))
 
-def hostnet_maps(text, tunnel=False):
+def hostnet_maps(text, tunnel=False, wireguard=False):
   """(the most maps an object of `text` that decides hostNetwork pods'
-  packets declares (`hook_maps`), whose: `uplink` or `tunnel device`):
-  the uplink's @tc_egress, and with `tunnel` the tunnel device's
-  (`_hostnet_tunnel_lines`)."""
+  packets declares (`hook_maps`), whose: `uplink`, `tunnel device` or
+  `WireGuard device`): the uplink's @tc_egress, with `tunnel` the
+  tunnel device's (`_hostnet_tunnel_lines`), with `wireguard` the
+  WireGuard device's (`_wireguard_blocks`)."""
   from fwl import analyzer, emitter, parser  # noqa: PLC0415
   files = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))
   hooks = [("uplink", UPLINK_ZONE)]
   if tunnel:
     hooks.append(("tunnel device", TUNNEL_ZONE))
+  if wireguard:
+    hooks.append(("WireGuard device", WIREGUARD_ZONE))
   return max((len(set(_MAP_DECL.findall(
     files.get(f"{z}.tc_egress.bpf.c", "")))), w) for w, z in hooks)
 
@@ -2475,7 +2532,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   hostnet_on = [fw.name for fw in fw_here
                 if fw.name in fw_hostnet or fw.name in fw_hostnet_pkt]
   if hostnet_on:
-    used, where = hostnet_maps(text, config.tunnel)
+    used, where = hostnet_maps(text, config.tunnel, config.wireguard)
     while used > MAPS_MAX and hostnet_on:
       name = hostnet_on.pop()
       for on in (fw_hostnet, fw_hostnet_pkt):
@@ -2487,7 +2544,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       over = used
       text = text_of(fw_proxy)
       over_at = where
-      used, where = hostnet_maps(text, config.tunnel)
+      used, where = hostnet_maps(text, config.tunnel, config.wireguard)
       if not hostnet_uids.get(name):
         # It selects no hostNetwork pod here: nothing to say.
         continue

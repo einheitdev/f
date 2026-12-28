@@ -1369,7 +1369,7 @@ class Agent:
         LOG.warning("wireguard: cannot make %s: %s", self.wg.name,
                     node.describe_error(exc))
         return
-    # The device the policy's handoff zone is attached to, now that it
+    # The device the policy's WireGuard zone is attached to, now that it
     # is up (reconcile.py).
     self.rec.wg_dev = self.wg.name
     if self.wg_publisher is not None:

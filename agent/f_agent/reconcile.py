@@ -356,10 +356,11 @@ class Reconciler:
     # Encapsulation: the node's VXLAN device, once the agent made it,
     # attached to the tunnel zone.
     self.tunnel_dev = None
-    # Encryption with NodePorts: the node's WireGuard device, once the
-    # agent made it, attached to the handoff zone; and whether fd holds
-    # it there, which is what lets the agent tell the other nodes to
-    # send this node's replies through the device (wireguard.py).
+    # Encryption: the node's WireGuard device, once the agent made it,
+    # attached to its zone; and, with NodePorts, whether fd holds it in
+    # that zone as the handoff's, which is what lets the agent tell the
+    # other nodes to send this node's replies through the device
+    # (wireguard.py).
     self.wg_dev = None
     self.handoff_ready = False
     # table name -> {entry as planned: (key, value)}: each entry's
@@ -1023,9 +1024,13 @@ class Reconciler:
         attaches.append({"ifname": self.tunnel_dev,
                          "ident": ids.REMOTE_NODE,
                          "zone": translate.TUNNEL_ZONE})
-    if translate.has_handoff(self.config) and self.wg_dev:
+    if self.config.wireguard and self.wg_dev:
       # The WireGuard device: what arrives through it is other nodes';
-      # it records no address, and its program checks no source.
+      # it records no address, and its programs check no source. Its
+      # zone hands replies off with NodePorts, and decides what the node
+      # and its hostNetwork pods send through it where a FirewallPolicy
+      # does (translate._wireguard_blocks); with neither it runs
+      # nothing.
       row = rows.get(self.wg_dev)
       if (row is None or not row.get("present", True)
           or row.get("zone") != translate.WIREGUARD_ZONE):

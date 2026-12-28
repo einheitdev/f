@@ -735,6 +735,211 @@ class TestTunnelByName:
     path.write_text(_tunnel_case(p, steps, socket_cgroups=chain))
     tl._run(path)
 
+def _wg_block(text, hook="tc_egress"):
+  """The rules of the WireGuard device's block, its header left out."""
+  return tl._block(text, hook=hook, zone="wg").split("\n", 1)[1]
+
+def _wg_case(p, steps, socket_cgroups=(), box=()):
+  """A .pkt case of the node's text at the WireGuard device: `steps` as
+  `_steps` gives them, at its @tc_egress, or its @tc_ingress where a
+  step's fifth item says `tc_ingress`."""
+  words = set((_wg_block(p.text) + "\n" + (
+    _wg_block(p.text, "tc_ingress") if "@tc_ingress(wg)" in p.text
+    else "")).replace("(", " ").replace(")", " ").split())
+  tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
+  seq = []
+  for name, builder, action, *rest in steps:
+    l7 = rest[0] if rest and rest[0] else None
+    hook = rest[1] if len(rest) > 1 else None
+    seq.append("\n".join(
+      [f'  - name: "{name}"']
+      + ([f"    hook: {hook}"] if hook else [])
+      + [f"    builder: {builder}",
+         f"    expected: {{ bpf_action: {action}"
+         + (f", l7: {l7}" if l7 else "") + " }"]))
+  tdata = "\n".join(f"  {n}: {json.dumps(v)}" for n, v in tables.items())
+  return f"""name: "the node's text at the WireGuard device"
+source_fw: |
+{textwrap.indent(p.text, "  ")}
+hook: tc_egress
+ingress_zone: wg
+table_data:
+{tdata}
+socket_cgroups: {list(socket_cgroups)}
+box_addresses: {json.dumps(list(box))}
+sequence:
+{chr(10).join(seq)}
+"""
+
+class TestWireGuard:
+  """Through WireGuard: its device's @tc_egress decides the selected
+  pods' packets to other nodes' pods before they are encrypted, and its
+  @tc_ingress tracks what arrives for the node's own addresses."""
+
+  def _plan(self, dual=False, nodeports=False, **over):
+    over.setdefault("tables", {"ours": ["203.0.113.0/24", THEIRS]})
+    c = _cluster(packets(**over))
+    if dual:
+      c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+      c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+      c.nodes["n1"].internal_ips6 = (NODE6,)
+      c.nodes["n2"].internal_ips6 = ("fd00:172:18::3",)
+    return _plan(c, encryption="wireguard", nodeports=nodeports, l7=False)
+
+  @pytest.mark.parametrize("nodeports,decl", [
+    (False, "endpoints wg { l3 = on }"),
+    (True, "endpoints wg { handoff = uplink }")])
+  def test_its_rules_are_at_the_wireguard_device(self, nodeports, decl):
+    p = self._plan(nodeports=nodeports)
+    assert p.firewall_partial == {}
+    assert decl in p.text.split("\n")
+    e = tf.checked(packets())
+    cg = e.cgroup_table()
+    est = "conntrack(pkt).state in [ established , related ]"
+    wg = [ln for ln in _wg_block(p.text).split("\n")
+          if ln and not ln.startswith("#")]
+    assert wg == [
+      f"drop if pkt.cgroup in {cg} and not ({est}) and "
+      "(pkt.proto == tcp and pkt.dst_port == 25)",
+      f"drop if pkt.cgroup in {cg} and not ({est}) and not "
+      f"(pkt.dst_ip in {e.prefix}_ours)",
+      f"allow if pkt.cgroup in {cg}"]
+    # What arrives for the node's own addresses is tracked.
+    wgin = [ln for ln in _wg_block(p.text, "tc_ingress").split("\n")
+            if ln and not ln.startswith("#")]
+    assert wgin == [
+      "allow if pkt.to_box and conntrack(pkt).state != invalid"]
+    # At the uplink the WireGuard around them is still left alone.
+    assert all("pkt.src_port == 51871" in ln for ln in _cg_lines(p.text))
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_a_block_that_reads_no_state_tracks_nothing(self):
+    pol = PACKETS.replace(
+      "allow if conntrack(pkt).state in [established, related]\n", "")
+    p = self._plan(policy=pol)
+    assert "@tc_ingress(wg)" not in p.text
+    assert "@tc_egress(wg)" in p.text
+
+  @pytest.mark.parametrize("nodeports", [False, True])
+  def test_without_one_here_the_device_is_as_before(self, nodeports):
+    c = _cluster(packets())
+    for k in ("shop/agent", "shop/other"):
+      del c.pods[k]
+    p = _plan(c, encryption="wireguard", nodeports=nodeports, l7=False)
+    assert "@tc_egress(wg)" not in p.text
+    assert "@tc_ingress(wg)" not in p.text
+    # With NodePorts the text is the one before: the handoff alone.
+    if nodeports:
+      assert "endpoints wg { handoff = uplink }" in p.text
+      assert "l3 = on" not in p.text
+
+  def test_past_the_maps_the_wireguard_device_says_so(self, monkeypatch):
+    monkeypatch.setattr(translate, "MAPS_MAX", 0)
+    p = _plan(_cluster(packets()), encryption="wireguard", l7=False)
+    assert "pkt.cgroup" not in p.text
+    assert "program would use" in p.firewall_partial["agents-out"]
+
+  @pytest.mark.parametrize("dual", [False, True])
+  @pytest.mark.parametrize("mine", [True, False], ids=["the-pod", "another"])
+  def test_the_device_decides_the_pods_packets(self, tmp_path, dual, mine):
+    p = self._plan(dual)
+    assert p.firewall_partial == {}
+    chain = (200, AGENT_CG, 300) if mine else (200, 301)
+    path = tmp_path / "wg.pkt"
+    path.write_text(_wg_case(p, _tunnel_steps(mine, dual),
+                             socket_cgroups=chain))
+    tl._run(path)
+
+  @pytest.mark.parametrize("nodeports", [False, True])
+  def test_its_answers_to_another_nodes_pod_are_established(
+      self, tmp_path, nodeports):
+    # A pod it selects serves on the node's address; another node's pod,
+    # one `ours` does not name, connects through WireGuard. Without the
+    # device's tracking the pod's SYN-ACK would meet the default drop.
+    p = self._plan(nodeports=nodeports)
+    syn_in = ('tcp(src_ip="10.244.2.200", dst_ip="172.18.0.2", '
+              'src_port=50000, dst_port=8443, syn=true, seq=7000)')
+    synack = ('tcp(src_ip="172.18.0.2", dst_ip="10.244.2.200", '
+              'src_port=8443, dst_port=50000, syn=true, ack=true, '
+              'seq=9000, ack_seq=7001)')
+    other = synack.replace("dst_port=50000", "dst_port=50001")
+    steps = [
+      ("another node's pod connects to the pod: tracked", syn_in, "allow",
+       None, "tc_ingress"),
+      ("the pod's SYN-ACK: established", synack, "allow"),
+      ("an answer to nothing tracked: the default drops it", other,
+       "drop"),
+    ]
+    path = tmp_path / "wg.pkt"
+    path.write_text(_wg_case(p, steps, socket_cgroups=(200, AGENT_CG, 300),
+                             box=("172.18.0.2",)))
+    tl._run(path)
+
+class TestWireGuardByName:
+  """Through WireGuard, the rules by name: the selected pods' (its pods
+  block's, by their cgroups) and the node's own (the uplink's block) at
+  the device's @tc_egress, where the park holds the node's sockets'
+  connections to other nodes' pods before they are encrypted."""
+
+  def _plan(self, *policies, nodeports=False):
+    c = _cluster(*policies)
+    return _plan(c, encryption="wireguard", nodeports=nodeports,
+                 drop_events=100)
+
+  @pytest.mark.parametrize("nodeports", [False, True])
+  def test_both_are_at_the_wireguard_device(self, nodeports):
+    pol = packets(policy=NAMED, tables={})
+    p = self._plan(pol, tn.node_names(), nodeports=nodeports)
+    assert p.firewall_partial == {}
+    wg = _wg_block(p.text)
+    cg = tf.checked(pol).cgroup_table()
+    by_name = [ln for ln in wg.split("\n")
+               if ln.startswith("drop if") and ("tls.sni" in ln)]
+    assert len(by_name) == 2
+    assert f"pkt.cgroup in {cg}" in by_name[0]
+    assert "pkt.cgroup" not in by_name[1]
+    lines = [ln for ln in wg.split("\n") if ln and ln[0] != "#"]
+    assert lines[0].startswith(f"drop if pkt.cgroup in {cg}")
+    assert lines[-1] == f"allow if pkt.cgroup in {cg}"
+    analyzer.analyze(parser.parse(p.text))
+
+  def test_the_nodes_alone_without_a_host_network_pod(self):
+    c = tf.cluster(tn.node_names())
+    p = tf.plan(c, l7=True, encryption="wireguard", masquerade=True)
+    wg = _wg_block(p.text)
+    assert "tls.sni in" in wg and "pkt.cgroup" not in wg
+
+  @pytest.mark.parametrize("mine", [True, False], ids=["the-pod", "another"])
+  def test_the_device_holds_and_decides(self, tmp_path, mine):
+    pol = packets(policy=NAMED, tables={})
+    p = self._plan(pol)
+    pod = "10.244.2.10"
+    if mine:
+      steps = [
+        ("the pod's SYN to 25 there: dropped per packet",
+         _syn(pod, 25), "drop"),
+        ("the pod's SYN to 443 there: held", _syn(pod, 443, 41001),
+         "allow", "{ state: pending }"),
+        ("its hello names x.test: denied",
+         tl._hello("172.18.0.2", 41001, "x.test", dst=pod), "drop",
+         "{ state: deny }"),
+        ("another flow's SYN: held", _syn(pod, 443, 41002), "allow",
+         "{ state: pending }"),
+        ("its hello names y.test: allowed",
+         tl._hello("172.18.0.2", 41002, "y.test", dst=pod), "drop",
+         "{ state: allow }"),
+      ]
+    else:
+      steps = [
+        ("another socket's SYN to 25 passes", _syn(pod, 25), "allow"),
+        ("and to 443 is not held", _syn(pod, 443, 41001), "allow",
+         "{ state: none }"),
+      ]
+    chain = (200, AGENT_CG, 300) if mine else (200, 301)
+    path = tmp_path / "wg.pkt"
+    path.write_text(_wg_case(p, steps, socket_cgroups=chain))
+    tl._run(path)
+
 class TestExplain:
   """f-agent explain from and to a selected hostNetwork pod."""
 
@@ -855,11 +1060,52 @@ class TestExplain:
     hop = json.loads(out.getvalue())["report"]["legs"][0]["hops"][-1]
     assert (hop["zone"], hop["hook"]) == ("overlay", "tc_egress")
 
-  def test_to_another_nodes_pod_through_wireguard_is_not_decided(self):
+  @pytest.mark.parametrize("nodeports", [False, True])
+  def test_to_another_nodes_pod_through_wireguard_is_decided(self,
+                                                             nodeports):
     # It leaves the uplink inside the node's WireGuard, which the rules
-    # leave alone.
+    # leave alone: it is decided at the WireGuard device, before it is
+    # encrypted.
     c = _cluster(packets())
+    config = translate.Config(masquerade=True, encryption="wireguard",
+                              nodeports=nodeports)
     rc, doc = self._ask(c, "pod shop/agent", "pod other/sshd:22/tcp",
+                        config)
+    assert rc == 1 and doc["headline"].startswith(
+      "DROPPED by FirewallPolicy agents-out, its default"), doc["headline"]
+    hop = doc["legs"][0]["hops"][-1]
+    assert (hop["zone"], hop["hook"]) == ("wg", "tc_egress")
+    rc, doc = self._ask(c, "pod shop/other", "pod other/sshd:22/tcp",
+                        config)
+    assert rc == 0, doc["headline"]
+
+  def test_by_name_to_another_nodes_pod_through_wireguard(self):
+    c = _cluster(packets(policy=NAMED, tables={}))
+    views = explain.model_views(c, translate.Config(
+      masquerade=True, encryption="wireguard", l7=True))
+
+    def ask(src, sni):
+      out = io.StringIO()
+      rc = explain.cli(["--from", "pod", src, "--to", "pod",
+                        "other/sshd:443/tcp", "--sni", sni, "--json"],
+                       out=out, err=io.StringIO(),
+                       gather_fn=lambda _a: (c, views))
+      return rc, json.loads(out.getvalue())
+    rc, doc = ask("shop/agent", "x.test")
+    assert rc == 1 and doc["headline"].startswith(
+      "DROPPED by FirewallPolicy agents-out, rule 2"), doc["headline"]
+    hop = doc["legs"][0]["hops"][-1]
+    assert (hop["zone"], hop["hook"]) == ("wg", "tc_egress")
+    rc, doc = ask("shop/agent", "y.test")
+    assert rc == 0, doc["headline"]
+    rc, doc = ask("shop/other", "x.test")
+    assert rc == 0, doc["headline"]
+
+  def test_a_pods_packet_through_wireguard_is_its_veths(self):
+    # A pod's packet to another node's pod crosses the device too,
+    # forwarded: nothing there decides it.
+    c = _cluster(packets())
+    rc, doc = self._ask(c, "pod other/sshd", "pod other/sshd:22/tcp",
                         translate.Config(masquerade=True,
                                          encryption="wireguard"))
     assert rc == 0, doc["headline"]

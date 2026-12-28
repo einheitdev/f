@@ -837,10 +837,30 @@ def test_the_device_is_attached_to_the_handoff_zone(env):  # noqa: F811
   assert rec.handoff_ready
   # Gone from fd (the device made again): not held until attached.
   assert not rec._handoff_held({"endpoints": []})
-  # Without NodePorts there is no zone to attach it to.
+  # Without NodePorts nothing is handed off (its zone is an L3
+  # device's alone).
   rec.config = dataclasses.replace(rec.config, nodeports=False)
   plan = translate.translate(_cluster(), ids.Allocator(), rec.config)
   rec.sync(plan, {}, lambda n: True)
+  assert not rec.handoff_ready
+
+def test_without_nodeports_the_device_is_attached_to_its_zone(
+    env):  # noqa: F811
+  # Its zone (`l3 = on`) runs nothing of f's until a FirewallPolicy
+  # decides what the node sends through it; fd holds the device there
+  # all the same, and nothing hands off.
+  fd, rec, config, _paths, _compiled, _tmp = env
+  rec.config = dataclasses.replace(config, encryption="wireguard",
+                                   nodeports=False)
+  rec.uplink, rec.uplink_addr, rec.uplink_mac = ("eth0", "172.18.0.2",
+                                                 "02:00:00:00:00:01")
+  plan = translate.translate(_cluster(), ids.Allocator(), rec.config)
+  assert "endpoints wg { l3 = on }" in plan.text
+  assert "@tc_egress(wg)" not in plan.text
+  rec.wg_dev = "f_wg"
+  rec.sync(plan, {}, lambda n: True)
+  assert fd.endpoints["f_wg"]["ident"] == ids.REMOTE_NODE
+  assert ("attach", "f_wg", ids.REMOTE_NODE, False) in fd.calls
   assert not rec.handoff_ready
 
 def test_the_handoff_is_said_once_fd_holds_the_device(tmp_path,

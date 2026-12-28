@@ -1092,9 +1092,20 @@ class Explainer:
     carry it only encrypted, inside the node's own UDP, which no rule
     of theirs reads as the packet (its envelope is the node's, and a
     hostNetwork pod's rules there leave it alone:
-    `translate.hostnet_unless`), and nothing at the devices decides a
-    pod's packet."""
+    `translate.hostnet_unless`); the devices' blocks decide it where a
+    FirewallPolicy writes them (`translate._wireguard_blocks`: the
+    node's own and its hostNetwork pods' packets, at `a`'s @tc_egress,
+    and their connections tracked as they arrive at `b`'s
+    @tc_ingress)."""
     if self.config.wireguard and to_pod:
+      for node, hook in ((a, "tc_egress"), (b, "tc_ingress")):
+        h = self._wg_hop(node, hook, packet)
+        if h is None:
+          continue
+        hops.append(h)
+        if h.verdict == "drop":
+          return h.out, None, h
+        packet = h.out
       return packet, None, None
     if self.config.tunnel:
       h = self._hop(a, translate.TUNNEL_ZONE, "tc_egress", packet)
@@ -1130,6 +1141,17 @@ class Explainer:
         return g.out, None, g
       packet = g.out
     return packet, None, None
+
+  def _wg_hop(self, node, hook, packet):
+    """The WireGuard device's `hook` on `node`, where its zone has blocks
+    of rules (not a handoff's fixed program alone); None otherwise."""
+    st = self.state.get(node)
+    block = st.blocks.get((translate.WIREGUARD_ZONE, hook)) if st else None
+    if block is None or not any(
+        e.name == translate.WIREGUARD_ZONE and e.l3_rules
+        for e in block.endpoints):
+      return None
+    return self._hop(node, translate.WIREGUARD_ZONE, hook, packet)
 
   def _route(self, at, packet, hops, from_wire=False, depth=0):
     """Carry `packet` from node `at` -- past its sender's own hook, or
