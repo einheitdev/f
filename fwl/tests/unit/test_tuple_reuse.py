@@ -20,6 +20,17 @@ flow (the port in `fwl_svc_fwd`); its replies are given the client's
 own port back (`fwl_svc_life.cport`). Through 0.12 the newer flow took
 the tuple instead, and the open connection was lost.
 
+A `snat_remote` zone (the uplink) moves nothing. There, a newer flow
+that would share a 4-tuple at an address of the node's own -- a
+LoadBalancer connection to a backend at the node's address and a
+direct one to that address and port, from one client port, in either
+order, or two frontends with one such backend -- has its opening
+packet dropped, counted `clash`, and the older connection keeps the
+tuple; a direct flow to an address that is no local endpoint's still
+takes it. Before, the newer flow took the tuple there, and the older
+connection was reset or stalled (kind_gateway's G11 and G12 under a
+connection flood).
+
 This file holds the lifetime model to the program's constants, the
 loader to what it refuses, the multi-object sequence to sharing what it
 must and nothing else, and plants defects -- in the interpreter and in
@@ -726,3 +737,112 @@ class TestTheCorpusIsNotVacuous:
     text = getattr(emitter, which)
     assert text.count(cut) == 1, (which, cut)
     monkeypatch.setattr(emitter, which, text.replace(cut, paste))
+
+
+# The uplink's cases: a 4-tuple held at the node's own address.
+_UPLINK_DIRECT = _cases("seq_uplink_a_direct", "seq_uplink6_a_direct")
+_UPLINK_SERVICE = _cases("seq_uplink_an_lb", "seq_uplink6_an_lb",
+                         "pass_uplink_a_second_frontends")
+_UPLINK_KEPT = _cases("seq_uplink_an_lb_connection_with_a_kept_backend")
+_UPLINK_PASSING = _cases("pass_uplink_a_direct_syn_passing_through")
+
+
+class TestTheUplinkKeepsATupleHeldHere:
+  """A `snat_remote` zone drops the newer flow's opening packet where a
+  4-tuple would be shared at an address of the node's, and lets a flow
+  passing through take it."""
+
+  def test_the_cases_are_there(self):
+    assert len(_UPLINK_DIRECT) == 2
+    assert len(_UPLINK_SERVICE) == 4
+    assert len(_UPLINK_KEPT) == 1
+    assert len(_UPLINK_PASSING) == 1
+
+  def test_a_snat_remote_zone_drops_and_a_pod_zone_moves(self):
+    source = _SOURCE.replace(
+      "endpoints pods { services = services services6 = services6 }",
+      "endpoints pods { services = services services6 = services6 "
+      "source_check = off snat_remote = on }")
+    text = emitter.emit(_hook(analyzer.analyze(parser.parse(source)),
+                              "tc_ingress"))
+    assert "bpf_map_lookup_elem(&fwl_ep_addr4, &f->daddr) &&" in text
+    assert "bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip)) {" in text
+    assert text.count("struct fwl_ep_key6 hk6") == 2
+    moving = emitter.emit(_hook(_program(), "tc_ingress"))
+    assert "hk6" not in moving
+    assert "&fwl_ep_addr4, &f->daddr) &&" not in moving
+
+  # The interpreter.
+
+  @pytest.mark.parametrize("path", _UPLINK_DIRECT, ids=lambda p: p.stem)
+  def test_an_interpreter_where_a_direct_flow_takes_a_held_tuple_goes_red(
+      self, monkeypatch, path):
+    real = interpreter._svc_direct
+    monkeypatch.setattr(interpreter, "_svc_direct",
+                        lambda *a, **k: real(*a, **{**k, "hold": False}))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _UPLINK_SERVICE, ids=lambda p: p.stem)
+  def test_an_interpreter_where_a_service_flow_takes_a_held_tuple_goes_red(
+      self, monkeypatch, path):
+    real = interpreter._svc_record
+    monkeypatch.setattr(interpreter, "_svc_record",
+                        lambda *a, **k: real(*a, **{**k, "hold": False}))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _UPLINK_PASSING, ids=lambda p: p.stem)
+  def test_an_interpreter_holding_every_address_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_local", lambda *a, **k: True)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  # The emitted program, under BPF_PROG_TEST_RUN.
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("which,paths", [
+    ("_SVC_HOLD_NEW", [_case(
+      "seq_uplink_a_direct_connection_on_a_live_lb_flows_tuple_is_dropped")]),
+    ("_SVC6_HOLD_NEW", [_case(
+      "seq_uplink6_a_direct_connection_on_a_live_lb_flows_tuple_is_dropped")]),
+    ("_SVC_HOLD_SERVICE", [
+      _case("seq_uplink_an_lb_connection_on_a_live_direct_flows_tuple_is_"
+            "dropped"),
+      _case("pass_uplink_a_second_frontends_syn_on_a_live_tuple_is_dropped")]),
+    ("_SVC6_HOLD_SERVICE", [_case(
+      "seq_uplink6_an_lb_connection_on_a_live_direct_flows_tuple_is_"
+      "dropped")]),
+  ])
+  def test_a_program_that_takes_a_held_tuple_fails_on_bpf(
+      self, monkeypatch, which, paths):
+    monkeypatch.setattr(emitter, which, "")
+    for path in paths:
+      TestTheCorpusIsNotVacuous._red_on_bpf(path)
+
+  @_SKIP_NO_BPF
+  def test_a_program_holding_every_address_fails_on_bpf(self, monkeypatch):
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, "_SVC_HOLD_NEW",
+      "  if (bpf_map_lookup_elem(&fwl_ep_addr4, &f->daddr) &&\n"
+      "      fwl_svc_held(",
+      "  if (fwl_svc_held(")
+    TestTheCorpusIsNotVacuous._red_on_bpf(_UPLINK_PASSING[0])
+
+  @pytest.mark.parametrize("path", _UPLINK_KEPT, ids=lambda p: p.stem)
+  def test_an_interpreter_reading_no_established_direct_flow_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_ct_opened", lambda *a: False)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  def test_a_program_reading_conntrack_only_for_a_fresh_backend_fails(
+      self, monkeypatch):
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, "_SVC_HOLD_SERVICE",
+      "               : fwl_svc_ct_held(&t) &&\n"
+      "                 (fresh || fwl_svc_ct_opened(&t))) {{\n",
+      "               : fresh && fwl_svc_ct_held(&t)) {{\n")
+    TestTheCorpusIsNotVacuous._red_on_bpf(_UPLINK_KEPT[0])

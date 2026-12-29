@@ -1,0 +1,70 @@
+name: "on the uplink, a direct SYN to an address that is not the node's takes a live flow's tuple, as before"
+# A direct flow to an address of no local endpoint may be passing
+# through to another node, whose replies need never come back through
+# this one: the uplink still lets it take the tuple, the live entry
+# deleted, as it did before.
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "172.18.0.0/16"]
+  services: ["172.18.255.200:443/tcp=7", "172.18.255.201:443/tcp=7"]
+  svc_backends: ["7/172.18.0.3:29000"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+  services:
+    rev:
+      - {flow: "10.244.1.20:8080 > 203.0.113.5:51000 tcp", frontend: "172.18.255.200:443", state: [replied], age: 5}
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.244.1.20"
+    src_port: 51000
+  service_stats: {}
+  service_flows:
+    fwd: []
+    rev: []

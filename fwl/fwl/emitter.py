@@ -4507,11 +4507,27 @@ static __always_inline int fwl_svc_ct_held(const struct fwl_svc_flow *t) {{
          !((cv->state & {reset:#04x}) ||
            (cv->state & {fins:#04x}) == {fins:#04x});
 }}
+
+// Whether that flow is a TCP connection its opener has gone on with past
+// its SYN (`opening` cleared): an established connection, never a
+// Service flow's own SYN sent again.
+static __always_inline int fwl_svc_ct_opened(const struct fwl_svc_flow *t) {{
+  struct fwl_conn_key ck = {{
+    .src_addr = t->saddr, .dst_addr = t->daddr,
+    .src_port = bpf_ntohs(t->sport), .dst_port = bpf_ntohs(t->dport),
+    .proto = t->proto }};
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack, &ck);
+  return cv && t->proto == IPPROTO_TCP && !(cv->state & {opening:#04x});
+}}
 """
 
 _SVC_CT_NONE = """\
 // This object keeps no conntrack: no direct flow is known.
 static __always_inline int fwl_svc_ct_held(const struct fwl_svc_flow *t) {{
+  return 0;
+}}
+
+static __always_inline int fwl_svc_ct_opened(const struct fwl_svc_flow *t) {{
   return 0;
 }}
 """
@@ -4587,6 +4603,95 @@ static __always_inline int fwl_svc6_ct_held(const __be32 *c, const __be32 *b,
          !((cv->state & {reset:#04x}) ||
            (cv->state & {fins:#04x}) == {fins:#04x});
 }}
+
+// fwl_svc_ct_opened over conntrack6.
+static __always_inline int fwl_svc6_ct_opened(const __be32 *c,
+                                              const __be32 *b, __be16 cp,
+                                              __be16 bp, __u8 proto) {{
+  struct fwl_conn_key6 ck = {{}};
+  __builtin_memcpy(ck.src_addr, c, 16);
+  __builtin_memcpy(ck.dst_addr, b, 16);
+  ck.src_port = bpf_ntohs(cp);
+  ck.dst_port = bpf_ntohs(bp);
+  ck.proto = proto;
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack6, &ck);
+  return cv && proto == IPPROTO_TCP && !(cv->state & {opening:#04x});
+}}
+"""
+
+# What a `snat_remote` zone (the uplink), which moves nothing, does
+# instead where a 4-tuple would be shared at this node: an address `fd`
+# recorded for it (`fwl_ep_addr4`/`6`: the node's own, its pods'), the
+# same connection twice to the socket there. The flow that holds the
+# tuple keeps it, and the opening packet of the newer one is dropped and
+# counted `clash`, as netfilter refuses a conntrack entry whose reply
+# tuple another holds. Otherwise the newer SYN would meet the older
+# connection's socket, whose challenge ACK the client's newer socket
+# answers with a reset that ends the older connection; and the older
+# flow's reverse entry would be gone or another's, its replies no longer
+# given its frontend. A flow passing through to another address still
+# takes the tuple: its replies may never come back through this node.
+#
+# A direct flow that opens on a tuple a live Service flow holds.
+_SVC_HOLD_NEW = """\
+  if (bpf_map_lookup_elem(&fwl_ep_addr4, &f->daddr) &&
+      fwl_svc_held(f->proto, bpf_map_lookup_elem(&{life_map}, &rk), now)) {{
+    fwl_svc_stat(FWL_SVC_STAT_CLASH);
+    return XDP_DROP;
+  }}
+"""
+
+# A Service flow to a backend here that opens on a tuple another live
+# flow holds: another frontend's recorded one, or, with no entry, a
+# direct one the node's conntrack has -- any that has not closed for a
+# backend just chosen; for a backend the flow kept (its `fwl_svc_fwd`
+# entry outlived its reverse entry, which a direct flow took once the
+# flow ended), one established past its SYN, as the flow's own SYN sent
+# again never is.
+_SVC_HOLD_SERVICE = """\
+    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp)) &&
+        bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip)) {{
+      struct fwl_svc_flow t = {{}};
+      t.saddr = f.saddr;
+      t.daddr = be.ip;
+      t.sport = out;
+      t.dport = be.port;
+      t.proto = proto;
+      if (have ? !ours && fwl_svc_held(proto, hl, now)
+               : fwl_svc_ct_held(&t) &&
+                 (fresh || fwl_svc_ct_opened(&t))) {{
+        fwl_svc_stat(FWL_SVC_STAT_CLASH);
+        return XDP_DROP;
+      }}
+    }}
+"""
+
+_SVC6_HOLD_NEW = """\
+  {{
+    struct fwl_ep_key6 hk6 = {{}};
+    __builtin_memcpy(hk6.addr, f->daddr, 16);
+    if (bpf_map_lookup_elem(&fwl_ep_addr6, &hk6) &&
+        fwl_svc_held(f->proto, bpf_map_lookup_elem(&{life_map}, &rk),
+                     now)) {{
+      fwl_svc_stat(FWL_SVC_STAT_CLASH);
+      return XDP_DROP;
+    }}
+  }}
+"""
+
+_SVC6_HOLD_SERVICE = """\
+    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
+      struct fwl_ep_key6 hk6 = {{}};
+      __builtin_memcpy(hk6.addr, be.ip, 16);
+      if (bpf_map_lookup_elem(&fwl_ep_addr6, &hk6) &&
+          (have ? !ours && fwl_svc_held(proto, hl, now)
+                : fwl_svc6_ct_held(f->saddr, be.ip, out, be.port, proto) &&
+                  (fresh || fwl_svc6_ct_opened(f->saddr, be.ip, out,
+                                               be.port, proto)))) {{
+        fwl_svc_stat(FWL_SVC_STAT_CLASH);
+        return XDP_DROP;
+      }}
+    }}
 """
 
 _SVC6_CT_NONE = """\
@@ -4594,6 +4699,12 @@ _SVC6_CT_NONE = """\
 static __always_inline int fwl_svc6_ct_held(const __be32 *c, const __be32 *b,
                                             __be16 cp, __be16 bp,
                                             __u8 proto) {{
+  return 0;
+}}
+
+static __always_inline int fwl_svc6_ct_opened(const __be32 *c,
+                                              const __be32 *b, __be16 cp,
+                                              __be16 bp, __u8 proto) {{
   return 0;
 }}
 """
@@ -4611,16 +4722,21 @@ def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
   }
   fins = CT_FIN_FORWARD | CT_FIN_REVERSE
   if v6:
-    held = (_SVC6_CT_HELD.format(reset=CT_RESET, fins=fins) if ct
+    held = (_SVC6_CT_HELD.format(reset=CT_RESET, fins=fins,
+                                 opening=CT_OPENING) if ct
             else _SVC6_CT_NONE.format())
     kept, new, service = _SVC6_MOVE_KEPT, _SVC6_MOVE_NEW, _SVC6_MOVE_SERVICE
   else:
-    held = (_SVC_CT_HELD.format(reset=CT_RESET, fins=fins) if ct
+    held = (_SVC_CT_HELD.format(reset=CT_RESET, fins=fins,
+                                opening=CT_OPENING) if ct
             else _SVC_CT_NONE.format())
     kept, new, service = _SVC_MOVE_KEPT, _SVC_MOVE_NEW, _SVC_MOVE_SERVICE
   if e.snat_remote:
-    return {"ct_held": held, "move_kept": "", "move_new": "",
-            "move_service": ""}
+    hold_new, hold_service = ((_SVC6_HOLD_NEW, _SVC6_HOLD_SERVICE) if v6
+                              else (_SVC_HOLD_NEW, _SVC_HOLD_SERVICE))
+    return {"ct_held": held, "move_kept": "",
+            "move_new": hold_new.format(**names),
+            "move_service": hold_service.format(**names)}
   return {"ct_held": held, "move_kept": kept.format(**names),
           "move_new": new.format(**names),
           "move_service": service.format(**names)}

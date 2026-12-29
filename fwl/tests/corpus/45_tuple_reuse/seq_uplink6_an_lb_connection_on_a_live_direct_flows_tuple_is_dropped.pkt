@@ -1,0 +1,95 @@
+name: "on the uplink, a IPv6 LoadBalancer connection to a backend at the node's own address on a live direct connection's 4-tuple is dropped"
+# The other order: the node's conntrack holds a direct connection
+# from port 51000 to the node's address and port, and a SYN from that
+# port to a LoadBalancer address chooses that address and port as its
+# backend. The uplink moves nothing, so the SYN is dropped, counted
+# `clash`; from another port it is translated.
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+  endpoints pods { services = services services6 = services6 }
+  endpoints uplink { services = services services6 = services6 source_check = off masquerade = cluster snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.src_ip6 in fd00:dead::/32
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "172.18.0.0/16"]
+  services: ["172.18.255.200:443/tcp=7", "172.18.255.201:443/tcp=7"]
+  svc_backends: ["7/172.18.0.3:29000"]
+  services6: ["[fc00:f853:ccd:e793::ffff:100]:443/tcp=9"]
+  svc_backends6: ["9/[fc00:f853:ccd:e793::3]:29000"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+sequence:
+  - name: "a direct connection to the node's address and port from port 51000"
+    builder: tcp6(src_ip="2001:db8::5", dst_ip="fc00:f853:ccd:e793::3", src_port=51000, dst_port=29000, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fc00:f853:ccd:e793::3"
+        src_port: 51000
+      service_stats: {}
+  - name: "a connection to the LoadBalancer from port 51000 is dropped"
+    builder: tcp6(src_ip="2001:db8::5", dst_ip="fc00:f853:ccd:e793::ffff:100", src_port=51000, dst_port=443, syn=true)
+    expected:
+      bpf_action: drop
+      service_stats: {selected: 1, clash: 1}
+  - name: "from port 51001 it is translated"
+    builder: tcp6(src_ip="2001:db8::5", dst_ip="fc00:f853:ccd:e793::ffff:100", src_port=51001, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fc00:f853:ccd:e793::3"
+        dst_port: 29000
+        src_port: 51001
+      service_stats: {translated: 1, selected: 1}

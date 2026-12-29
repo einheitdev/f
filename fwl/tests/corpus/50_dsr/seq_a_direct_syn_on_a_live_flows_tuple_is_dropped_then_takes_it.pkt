@@ -1,4 +1,8 @@
-name: "a SYN to the backend's own address without the option, on a tuple a direct server return flow recorded, takes the tuple: its replies are its own"
+name: "a SYN to the backend's own address without the option, on a tuple a live direct server return flow recorded, is dropped; once that flow ends it takes the tuple, its replies its own"
+# The backend is here, so the two would be one 4-tuple at its socket:
+# while the flow the option brought holds the tuple, the newer SYN is
+# dropped and counted `clash`, as at the uplink for any address of the
+# node's (45_tuple_reuse); through 0.18 it took the tuple at once.
 source_fw: |
   table cluster {
     kind = cidr4
@@ -50,11 +54,27 @@ sequence:
     expected:
       bpf_action: allow
       dsr_stats: {accepted: 1}
-  - name: "the same client and port, straight to the pod"
+  - name: "the same client and port, straight to the pod, while that flow lives"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: drop
+      dsr_stats: {}
+      service_stats: {clash: 1}
+      service_flows:
+        fwd: []
+        rev:
+          - {flow: "10.244.1.20:8080 > 203.0.113.5:51000 tcp", frontend: "172.18.0.3:30080", dsr: true}
+  - name: "the client resets the flow sent directly"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, rst=true)
+    expected:
+      bpf_action: allow
+      dsr_stats: {}
+  - name: "now straight to the pod takes the tuple"
     builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, syn=true)
     expected:
       bpf_action: allow
       dsr_stats: {}
+      service_stats: {}
       service_flows:
         fwd: []
         rev: []

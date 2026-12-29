@@ -1,0 +1,94 @@
+name: "on the uplink, a LoadBalancer connection whose backend was kept from an ended flow, on a live direct connection's 4-tuple, is dropped"
+# A flow's `fwl_svc_fwd` entry outlives its reverse entry: once the
+# flow ended, a direct connection from its port took the tuple and its
+# reverse entry went. A new SYN of the flow then keeps the backend it
+# had and finds no reverse entry; conntrack holds the direct connection,
+# past its SYN, which keeps the tuple, and the SYN is dropped. (A flow's
+# own SYN sent again finds its own entry still opening, never this.)
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "172.18.0.0/16"]
+  services: ["172.18.255.200:443/tcp=7", "172.18.255.201:443/tcp=7"]
+  svc_backends: ["7/172.18.0.3:29000"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+sequence:
+  - name: "a connection to the LoadBalancer from port 51000"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.255.200", src_port=51000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "172.18.0.3"
+        dst_port: 29000
+      service_stats: {translated: 1, selected: 1}
+  - name: "seventy seconds on, unanswered, it has ended: a direct connection from port 51000 takes its tuple"
+    advance: 70
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=29000, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "172.18.0.3"
+        src_port: 51000
+      service_stats: {}
+  - name: "and goes on past its SYN"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=29000, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "172.18.0.3"
+      service_stats: {}
+  - name: "a new connection to the LoadBalancer from port 51000, its backend kept, is dropped"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.255.200", src_port=51000, dst_port=443, syn=true)
+    expected:
+      bpf_action: drop
+      service_stats: {clash: 1}
+  - name: "the direct connection goes on"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=29000, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "172.18.0.3"
+      service_stats: {}
