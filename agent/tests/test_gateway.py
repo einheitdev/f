@@ -148,6 +148,79 @@ def test_a_node_whose_listener_is_not_up_is_not_ready():
   assert slices and not any(s["endpoints"][0]["conditions"]["ready"]
                             for s in slices)
 
+class DownFd(FakeFd):
+  """An fd that may stop answering, and whose f-l7 may be away."""
+
+  def __init__(self):
+    super().__init__()
+    self.down = False
+    self.serving = True
+
+  def status(self):
+    if self.down:
+      raise OSError("fd does not answer")
+    st = super().status()
+    st["l7"]["handoff"]["gateway"]["serving"] = self.serving
+    return st
+
+def ready_slices(c, client):
+  """Every slice written so far, by name, its last body's readiness;
+  and the controller told what it wrote, as the watch would."""
+  last = {}
+  for m, _p, b in client.sent:
+    if m in ("POST", "PUT") and b and b.get("kind") == "EndpointSlice":
+      last[b["metadata"]["name"]] = b
+  c.objects[gateway.SLICES] = {gwapi.key_of(b): b for b in last.values()}
+  return {n: b["endpoints"][0]["conditions"]["ready"]
+          for n, b in last.items()}
+
+def test_an_fd_restarting_leaves_the_nodes_slices_ready():
+  svc = service_for(GW, {443: 29000})
+  fd = DownFd()
+  c, client, _fd = make(leader=False, fd=fd, objs={
+    gateway.CLASSES: [CLASS], gateway.GATEWAYS: [GW],
+    gateway.TLSROUTES: [ROUTE], gateway.SERVICES: [svc]})
+  c.step()
+  assert set(ready_slices(c, client).values()) == {True}
+  # fd stops answering: f-l7 holds the listeners, the slices are left.
+  fd.down = True
+  c.step()
+  c.monotonic.tick(gateway.FD_AWAY - 1)
+  c.step()
+  assert set(ready_slices(c, client).values()) == {True}
+  # fd answers again, its f-l7 not yet connected: still left.
+  fd.down, fd.serving, fd.digest = False, False, ""
+  c.monotonic.tick(0.5)
+  c.step()
+  assert set(ready_slices(c, client).values()) == {True}
+  fd.serving = True
+  c.monotonic.tick(1)
+  c.step()
+  assert set(ready_slices(c, client).values()) == {True}
+
+def test_an_fd_away_too_long_or_back_without_f_l7_is_not_ready():
+  svc = service_for(GW, {443: 29000})
+  fd = DownFd()
+  c, client, _fd = make(leader=False, fd=fd, objs={
+    gateway.CLASSES: [CLASS], gateway.GATEWAYS: [GW],
+    gateway.TLSROUTES: [ROUTE], gateway.SERVICES: [svc]})
+  c.step()
+  ready_slices(c, client)
+  fd.down = True
+  c.step()
+  c.monotonic.tick(gateway.FD_AWAY)
+  c.step()
+  assert set(ready_slices(c, client).values()) == {False}
+  # Back and ready, then f-l7 gone past FD_BACK: not ready.
+  fd.down = False
+  c.monotonic.tick(1)
+  c.step()
+  assert set(ready_slices(c, client).values()) == {True}
+  c.monotonic.tick(gateway.FD_BACK)
+  fd.serving = False
+  c.step()
+  assert set(ready_slices(c, client).values()) == {False}
+
 def test_a_node_without_layer_7_serves_nothing_and_drops_its_slices():
   svc = service_for(GW, {443: 29000})
   mine = gwapi.slice_body(svc, "n1", 4, "172.18.0.2", True)

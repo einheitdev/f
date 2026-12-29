@@ -25,6 +25,12 @@ backends' Services and EndpointSlices, the namespaces, the nodes).
     node ports, ready while fd says f-l7 is connected and every one of
     them listens. A node without Layer 7, or whose f-l7 is gone, is no
     ready endpoint, so the Services translation sends nothing there.
+    While fd does not answer (it restarts), the node's slices are left
+    as they are, for at most FD_AWAY: f-l7 holds the listeners for
+    the next fd, and a connection to them waits rather than fails.
+    For FD_BACK after fd answers again, until its f-l7 is connected
+    and has its listeners back, a ready slice is not made not ready
+    either.
 
 While no GatewayClass names f's controller it does nothing.
 """
@@ -53,6 +59,17 @@ LEASE_NAME = "gateway"
 DURATION = 15.0
 RENEW = 2.0
 TICK = 1.0
+# fd restarting: how long its slices are left as they were while it
+# does not answer (f-l7 holds the listeners as long, `f-l7
+# --gateway-hold-ms`), and after it answers again.
+FD_AWAY = 60.0
+FD_BACK = 5.0
+
+def _ready(endpoint_slice):
+  """Whether a node's EndpointSlice says the node is ready."""
+  eps = endpoint_slice.get("endpoints") or []
+  return bool(eps) and all((e.get("conditions") or {}).get("ready")
+                           for e in eps)
 
 def _now():
   return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -102,6 +119,9 @@ class Controller(threading.Thread):
     # What was last written, so a pass writes only what changed.
     self._sent_digest = None
     self.last_plan = None
+    # fd restarting: when it stopped answering, when it answered again.
+    self._fd_gone_at = None
+    self._fd_back_at = None
 
   # -- what the watches say -------------------------------------------------
 
@@ -207,7 +227,10 @@ class Controller(threading.Thread):
       self._write_services(p, objs, by_gateway, nodes)
       self._collect_slices(objs, nodes)
     status = self._serve(p, existing)
-    self._write_own_slices(objs, by_gateway, nodes, status)
+    held = self._fd_held(status)
+    if status is None:
+      status = {}
+    self._write_own_slices(objs, by_gateway, nodes, status, held=held)
     left = self.leases.next_expiry()
     return TICK if left is None else max(0.05, min(TICK, left + 0.01))
 
@@ -375,15 +398,37 @@ class Controller(threading.Thread):
 
   # -- every node -----------------------------------------------------------
 
+  def _fd_held(self, status):
+    """Whether this node's slices are held as they are: fd does not
+    answer (`status` None) and went less than FD_AWAY ago, or answers
+    again since less than FD_BACK ago."""
+    now = self.monotonic()
+    if status is None:
+      if self._fd_gone_at is None:
+        self._fd_gone_at = now
+        LOG.info("gateway: fd does not answer; this node's Gateway "
+                 "endpoints are left as they are for up to %.0f s",
+                 FD_AWAY)
+      self._fd_back_at = None
+      return now - self._fd_gone_at < FD_AWAY
+    if self._fd_gone_at is not None:
+      self._fd_gone_at = None
+      self._fd_back_at = now
+    if self._fd_back_at is not None:
+      if now - self._fd_back_at < FD_BACK:
+        return True
+      self._fd_back_at = None
+    return False
+
   def _push(self, document):
     """The document to fd, when it is not what fd holds; fd's gateway
-    status."""
+    status, None when fd does not answer."""
     try:
       st = (((self.fd.status() or {}).get("l7") or {}).get("handoff")
             or {}).get("gateway") or {}
     except Exception as exc:  # noqa: BLE001 - fd unreachable is a pass
       LOG.debug("gateway: fd: %s", exc)
-      return {}
+      return None
     want = gwapi.digest(document)
     if st.get("digest") == want:
       return st
@@ -414,8 +459,10 @@ class Controller(threading.Thread):
                         if li["port"] in keep]
     return self._push(doc)
 
-  def _write_own_slices(self, objs, by_gateway, nodes, status):
-    """This node's EndpointSlices for the Gateways' Services."""
+  def _write_own_slices(self, objs, by_gateway, nodes, status,
+                        held=False):
+    """This node's EndpointSlices for the Gateways' Services; `held`:
+    none that is ready is made not ready (fd restarting)."""
     me = nodes.get(self.node_name)
     listening = {li.get("port") for li in status.get("listeners") or []
                  if li.get("listening")}
@@ -436,6 +483,9 @@ class Controller(threading.Thread):
           want[gwapi.key_of(body)] = body
     for k, body in want.items():
       old = have.get(k)
+      if held and old is not None and _ready(old) and (
+          not _ready(body)):
+        continue
       if old is not None and all(old.get(f) == body[f] for f in (
           "endpoints", "ports", "addressType")):
         continue
