@@ -379,3 +379,78 @@ def test_l9_expects_the_tunnels_filtering_only_without_wireguard():
   assert kind_l7.vxlan_routing("tunnel", "wireguard") == "native"
   assert kind_l7.vxlan_routing("native", "wireguard") == "native"
   assert kind_l7.vxlan_routing("native", "none") == "native"
+
+# --- L25: NodePorts through WireGuard -----------------------------------------
+
+def test_l25s_client_is_python_and_its_service_serves_the_server_pod():
+  compile(kind_l7.NODEPORT_GET, "nodeport get", "exec")
+  spec = kind_l7.NODEPORT_SVC["spec"]
+  assert spec["type"] == "NodePort"
+  assert spec["selector"] == {"role": "server"}
+  assert spec["ipFamilyPolicy"] == "PreferDualStack"
+  # The server pod answers a request head on 80 with its hash.
+  assert "listen, args=(80,)" in kind_l7.SERVER
+
+def test_l25s_cases_ask_every_node_in_each_family(monkeypatch):
+  monkeypatch.setattr(kind_l7, "node_addresses", lambda run: {
+    "n1": {4: "172.18.0.2", 6: "fc00::2"}, "n2": {4: "172.18.0.3"}})
+  asked = []
+
+  def get(docker, container, addr, port):
+    asked.append((container, addr, port))
+    return ("OK" if addr != "fc00::2" or len(asked) < 3 else "TIMEOUT",
+            addr, 0.1)
+  monkeypatch.setattr(kind_l7, "nodeport_get", get)
+  cases = kind_l7.nodeport_cases(None, "docker", "web2", 30080, (4, 6),
+                                 "before", tries=2)
+  assert [c[0] for c in cases] == ["before n1 IPv4", "before n1 IPv6",
+                                   "before n2 IPv4"]
+  assert all(c[2] == "OK" for c in cases)
+  # One answer of the tries that is not OK is the case's.
+  assert cases[1][1][0] == "TIMEOUT"
+  assert {a for _c, a, _p in asked} == {"172.18.0.2", "fc00::2",
+                                        "172.18.0.3"}
+
+def test_l25_runs_in_the_encrypted_shapes_alone():
+  def n(**kw):
+    a = argparse.Namespace(names_only=False, refusal_only=False,
+                           node_only=False, encryption="none")
+    vars(a).update(kw)
+    return kind_l7.expected_results(a)
+  assert n() == 25 and n(encryption="wireguard") == 26
+  assert n(node_only=True) == 6
+  assert n(node_only=True, encryption="wireguard") == 7
+  assert n(names_only=True) == 1 and n(refusal_only=True) == 1
+
+# --- L26: f-l7 refusing what fd sends it --------------------------------------
+
+def test_l26s_policies_pass_the_agents_check():
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall  # noqa: PLC0415
+  small = kind_l7.bound_policy(kind_l7.BOUND[:2])
+  big = kind_l7.bound_policy(kind_l7.BOUND)
+  ruled = kind_l7.bound_policy(kind_l7.BOUND, rule=True)
+  back = kind_l7.bound_policy(kind_l7.BOUND[:2], rule=True)
+  for doc in (small, big, ruled, back):
+    c = firewall.check(firewall.FirewallPolicy.from_api(doc))
+    assert c.ok, firewall.format_check(c)
+  # Growing the table is a table write; the rule a compile; back
+  # within the bound a table write again.
+  assert small["spec"]["policy"] == big["spec"]["policy"]
+  assert ruled["spec"]["policy"] != big["spec"]["policy"]
+  assert back["spec"]["policy"] == ruled["spec"]["policy"]
+  # Two names stay within the margin, all of them do not.
+  assert 2 < kind_l7.BOUND_MARGIN < len(kind_l7.BOUND) - kind_l7.BOUND_MARGIN
+  assert kind_l7.BOUND_RULED not in kind_l7.BOUND
+
+def test_l26_reads_the_refusal_f_l7_put_in_status():
+  row = {"name": "l7-bound", "state": "refused",
+         "reason": "f-l7 refused the node's tables with it (x)"}
+  doc = {"firewall": {"enforced": [], "refused": [
+    {"name": "l7-bound", "reason": "fd refused to load it"}, row]}}
+  assert kind_l7.l7_refused_row(doc, "l7-bound") == row
+  assert kind_l7.l7_refused_row(doc, "other") is None
+  assert kind_l7.l7_refused_row({"firewall": {"refused": [
+    {"name": "l7-bound", "reason": "fd refused to load it"}]}},
+                                "l7-bound") is None

@@ -190,6 +190,16 @@ host network.
       back; else again, up to three times), both ends are reset within
       a second and the server read 0 bytes, whichever way the node
       reaches the other node's pods;
+  L25. with WireGuard only (`--encryption wireguard`, tunnel or not): a
+      NodePort Service for the server pod on the last node, asked from
+      a container outside the cluster (the second web server's) on
+      every node's address, IPv4 and IPv6, three times each: answered
+      before `host-tun` and with it in force, whose blocks are on the
+      WireGuard device's zone. Through the first node the request goes
+      on to the backend through WireGuard and its reply comes back
+      through f_wg, whose zone hands it to the uplink's reverse
+      translation before its rules (docs/kubernetes.md, "Encryption
+      between nodes");
 
 Then rules by name timed (`--names-only` runs this alone):
 
@@ -207,6 +217,29 @@ Then rules by name timed (`--names-only` runs this alone):
       the node said the version in force, which waits for fd to run
       the bundle and tables with it and for f-l7 to say it holds the
       table generation fd sent it with them.
+
+Then f-l7 refusing (`--refusal-only` runs this alone):
+
+  L26. f-l7's `--max-table-entries` set (the l7 container's args, every
+      f pod rolled) to 20 past the most entries any node's f-l7 holds
+      (`fctl l7`'s `f_l7.table_entries`), and a FirewallPolicy
+      `l7-bound` dropping the plain pods' names by SNI from a table:
+      with one name, in force; with 60 (a table write) refused on every
+      node by f-l7 (`f-l7 refused the node's tables with it`, naming
+      the bound; in force: its rules by name as f-l7 had them before:
+      the first name reset, the second answered), a problem of every
+      node, `kubectl f status` exiting 1 with `1 REFUSED`,
+      `f_agent_firewall_policies{state="refused"} 1`, and a
+      FirewallPolicyRefused Event from each node; with two, in force,
+      both reset, a FirewallPolicyEnforced Event from each; with 60 and
+      a rule added (a reload) refused again (`f-l7 refused the node's
+      ruleset and tables with it`): every node's problems say each
+      connection held for a name is reset, an allowed name is not
+      answered, and `kubectl f status` says f-l7 is not ready; with two
+      and the rule (a table write alone) in force: f-l7 tried the
+      handoff it refused again with the tables and took it, the rule
+      and both names reset and another name answered. Then the policy
+      deleted and f-l7's args put back.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -1865,6 +1898,9 @@ def node_scenario(run, results, docker, nodes, web, has6, image,
     for d in agent_status(run).values()), timeout=300, every=1)
   tunnel_scenario(run, results, docker, nodes, has6, encryption)
   failclosed_scenario(run, results, docker, nodes, has6, image, encryption)
+  if encryption == "wireguard":
+    nodeport_scenario(run, results, docker, nodes, has6,
+                      (names or web_names(run.cluster))["l7-web2"])
 
 def knock(run, pod, addr, port):
   """(word, address, seconds) of KNOCK in pod demo/<pod>."""
@@ -2400,6 +2436,116 @@ def failclosed_scenario(run, results, docker, nodes, has6, image,
     "; ".join(f"{n} {'ok' if ok else 'BAD'}" for n, ok in cases)
     + f"; {short}")
 
+# L25's client, in a container outside the cluster: a plain HTTP request
+# head to argv addr:port, which the server pod answers with its SHA-256.
+# Prints OK (the hash is the request's), BAD, RST, TIMEOUT or NOCONN,
+# the address and the seconds it took.
+NODEPORT_GET = r"""
+import hashlib, socket, sys, time
+addr, port = sys.argv[1], int(sys.argv[2])
+req = b"GET / HTTP/1.1\r\nHost: np\r\nUser-Agent: kind_l7\r\n\r\n"
+t0 = time.monotonic()
+s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET)
+s.settimeout(3)
+try:
+  s.connect((addr, port))
+  s.sendall(req)
+  got = s.recv(100).decode(errors="replace").strip()
+  word = "OK" if got == hashlib.sha256(req).hexdigest() else "BAD"
+except ConnectionResetError:
+  word = "RST"
+except socket.timeout:
+  word = "TIMEOUT"
+except OSError:
+  word = "NOCONN"
+print(word, addr, round(time.monotonic() - t0, 2))
+"""
+
+# L25's Service: srv's port 80 on every node's addresses.
+NODEPORT_SVC = {
+  "apiVersion": "v1", "kind": "Service",
+  "metadata": {"name": "np-srv", "namespace": "demo"},
+  "spec": {"type": "NodePort", "ipFamilyPolicy": "PreferDualStack",
+           "selector": {"role": "server"},
+           "ports": [{"port": 80, "targetPort": 80, "protocol": "TCP"}]}}
+
+def nodeport_get(docker, container, addr, port):
+  """(word, address, seconds) of NODEPORT_GET from `container`, on
+  kind's network outside the cluster."""
+  r = subprocess.run([docker, "exec", container, "python3", "-c",
+                      NODEPORT_GET, addr, str(port)], capture_output=True,
+                     text=True, check=False)
+  words = (r.stdout or "").split()
+  if r.returncode or not words:
+    return ("ERROR", addr, 0.0)
+  return (words[0], words[1] if len(words) > 2 else addr,
+          float(words[-1]) if len(words) > 1 else 0.0)
+
+def node_addresses(run):
+  """{node: {4: address, 6: address}}: each node's InternalIPs."""
+  out = {}
+  for n in run.kj("get", "nodes")["items"]:
+    have = {}
+    for a in n["status"].get("addresses") or ():
+      if a.get("type") == "InternalIP":
+        have[6 if ":" in a["address"] else 4] = a["address"]
+    out[n["metadata"]["name"]] = have
+  return out
+
+def nodeport_cases(run, docker, client, port, fams, label, tries=3):
+  """[(label, (word, address, seconds), "OK")]: `tries` requests from
+  `client` to the NodePort `port` on every node's address of each
+  family in `fams`, the last answer each (all must be OK)."""
+  cases = []
+  for node, have in sorted(node_addresses(run).items()):
+    for f in fams:
+      if f not in have:
+        continue
+      got = [nodeport_get(docker, client, have[f], port)
+             for _ in range(tries)]
+      bad = next((g for g in got if g[0] != "OK"), got[-1])
+      cases.append((f"{label} {node} IPv{f}", bad, "OK"))
+  return cases
+
+def nodeport_scenario(run, results, docker, nodes, has6, client):
+  """L25: a NodePort Service for the server pod (on the last node),
+  asked from a container outside the cluster on every node's address,
+  both families: through the first node, the backend is reached across
+  the nodes by WireGuard, and its replies come back through the first
+  node's f_wg, which the WireGuard zone's handoff sends to the uplink's
+  reverse translation; answered before `host-tun` (L23) and with it in
+  force, which writes blocks of its own on f_wg."""
+  run.k("apply", "-f", "-", stdin=json.dumps(NODEPORT_SVC))
+  svc = run.kj("get", "svc", "-n", "demo", "np-srv")
+  port = svc["spec"]["ports"][0]["nodePort"]
+  fams = [f for f in ((4, 6) if has6 else (4,))
+          if f"IPv{f}" in (svc["spec"].get("ipFamilies") or ["IPv4"])]
+  # Every node's tables with the Service, and its first answer.
+  base.wait("the NodePort answered on every node's address", lambda: all(
+    c[1][0] == "OK"
+    for c in nodeport_cases(run, docker, client, port, fams, "", 1)),
+    timeout=120, every=2)
+  cases = nodeport_cases(run, docker, client, port, fams, "before host-tun")
+  apply_and_wait(run, HOST_TUN, "host-tun")
+  states = {n: firewall_state(d, "host-tun")
+            for n, d in agent_status(run).items()}
+  cases += nodeport_cases(run, docker, client, port, fams,
+                          "with host-tun")
+  run.k("delete", "firewallpolicy", "host-tun")
+  base.wait("host-tun gone on every node", lambda: all(
+    firewall_state(d, "host-tun") == "absent"
+    for d in agent_status(run).values()), timeout=300, every=1)
+  run.k("delete", "svc", "-n", "demo", "np-srv", check=False)
+  name = ("L25. a NodePort through WireGuard: the server pod's Service "
+          "answers a client outside the cluster on every node's "
+          "address, both families, before host-tun and with its blocks "
+          "on f_wg")
+  judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and len(states) >= 2 and set(states.values()) == {"enforced"},
+    f"port {port}; host-tun {states}; " + detail)
+
 def explain_sni(run, f_pod, src, dst, sni):
   """(verdict, headline) of `f-agent explain --from pod <src> --to <dst>
   --sni <sni>` in f pod `f_pod`'s agent: what the node's own policy and
@@ -2585,6 +2731,291 @@ def seccomp_check(run, results):
     f"ready {ready}; rollout stalled {stalled}; problems {problems}; "
     f"causes {causes}; back {back}")
 
+# L26's names: the table of `l7-bound`, and the name its added rule
+# drops. None another check's policies name.
+BOUND = [f"bound-{i}.allowed.test" for i in range(60)]
+BOUND_RULED = "bound-rule.allowed.test"
+# What L26 adds to the most entries any node's f-l7 holds before it:
+# the bound it gives f-l7, which two of BOUND's names stay within and
+# all of them do not.
+BOUND_MARGIN = 20
+
+def bound_policy(names, rule=False):
+  """L26's FirewallPolicy: the plain pods' `names` dropped by SNI from
+  a table; `rule`, BOUND_RULED dropped too, by a rule of its own (the
+  text changes: a reload, and a handoff to f-l7)."""
+  return {
+    "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+    "metadata": {"name": "l7-bound"},
+    "spec": {
+      "namespaceSelector": {"matchLabels": {
+        "kubernetes.io/metadata.name": "demo"}},
+      "podSelector": {"matchLabels": {"role": "plain"}},
+      "tables": {"bound": list(names)},
+      "policy": (
+        "table bound {\n  kind = fqdn\n  max = 256\n"
+        "  source = \"/etc/f/bound.txt\"\n}\n"
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "allow if conntrack(pkt).state in [established, related] and "
+        "not l7\n"
+        "drop if pkt.dst_port == 443 and tls.sni in bound\n"
+        + (f"drop if pkt.dst_port == 443 and tls.sni == \"{BOUND_RULED}\"\n"
+           if rule else ""))}}
+
+def l7_args_path(run):
+  """The JSON pointer of the l7 container's args in the DaemonSet."""
+  ds = run.kj("get", "ds", "-n", "kube-system", "f")
+  names = [c["name"] for c in ds["spec"]["template"]["spec"]["containers"]]
+  return f"/spec/template/spec/containers/{names.index('l7')}/args"
+
+def set_l7_args(run, args):
+  """The l7 container's args `args`, every f pod rolled to them and its
+  l7 container Ready (or, for one f-l7 refuses nothing to yet, at
+  least running)."""
+  run.k("-n", "kube-system", "patch", "ds", "f", "--type=json", "-p",
+        json.dumps([{"op": "replace", "path": l7_args_path(run),
+                     "value": args}]))
+
+  def rolled():
+    pods = f_pods(run).values()
+    return all(
+      next(c for c in p["spec"]["containers"] if c["name"] == "l7")["args"]
+      == args and not p["metadata"].get("deletionTimestamp")
+      and all(c.get("ready") for c in
+              p["status"].get("containerStatuses") or [{}])
+      for p in pods) and len(pods) >= 2
+  base.wait("every f pod rolled to f-l7's args", rolled, timeout=600,
+            every=5)
+
+def agent_metric(run, pod, name, state):
+  """The value of `name{state="<state>"}` on an f pod's agent's
+  /metrics, or None."""
+  script = ("import sys, urllib.request\n"
+            "sys.path.insert(0, '/usr/lib/f/python')\n"
+            "from f_agent import status\n"
+            "u = status.status_url().replace('/status', '/metrics')\n"
+            "print(urllib.request.urlopen(u, timeout=5).read().decode())\n")
+  text = run.k("exec", "-n", "kube-system", pod, "-c", "agent", "--",
+               "python3", "-c", script, check=False, quiet=True)
+  want = f'{name}{{state="{state}"}} '
+  for line in text.splitlines():
+    if line.startswith(want):
+      return float(line[len(want):])
+  return None
+
+def policy_events(run, name):
+  """[(type, reason, message)] of the Events on FirewallPolicy `name`."""
+  items = run.kj("get", "events", "-n", "default", "--field-selector",
+                 f"involvedObject.kind=FirewallPolicy,"
+                 f"involvedObject.name={name}")["items"]
+  return [(e.get("type"), e.get("reason"), e.get("message") or "")
+          for e in items]
+
+def kubectl_f_status(run):
+  """`kubectl f status` from this tree: (exit status, output)."""
+  cmd = [sys.executable, "-m", "kubectl_f", "--kubectl", run.kubectl,
+         "--kubeconfig", str(run.kubeconfig), "status"]
+  env = dict(run.env(), PYTHONPATH=str(REPO / "kubectl-f"),
+             PYTHONDONTWRITEBYTECODE="1")
+  r = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                     check=False, timeout=300)
+  return r.returncode, r.stdout + r.stderr
+
+def l7_refused_row(doc, name):
+  """The refused row of FirewallPolicy `name` in an agent's /status
+  document that f-l7's refusal put there, or None."""
+  for r in (doc.get("firewall") or {}).get("refused") or ():
+    if r.get("name") == name and (r.get("reason") or "").startswith(
+        "f-l7 refused"):
+      return r
+  return None
+
+def await_bound(run, doc, want, words="", timeout=300):
+  """Apply `doc` (l7-bound); wait until every node's /status says its
+  version `enforced` (want), or says it refused by f-l7 with `words`
+  in the reason: {"took": seconds, "states": {node: state}}."""
+  version = stored_version(run, doc)
+  run.k("apply", "-f", "-", stdin=json.dumps(doc))
+  t0 = time.time()
+
+  def state(d):
+    if want == "enforced":
+      return fact_state(d, "firewall", "l7-bound", version)
+    row = l7_refused_row(d, "l7-bound")
+    return "refused" if row and words in row["reason"] else (
+      fact_state(d, "firewall", "l7-bound"))
+  base.wait(f"l7-bound {want} on every node", lambda: all(
+    state(d) == want for d in agent_status(run).values()),
+    timeout=timeout, every=1)
+  return {"took": round(time.time() - t0, 1),
+          "states": {n: state(d) for n, d in agent_status(run).items()}}
+
+def refusal_scenario(run, results, nodes, web):
+  """L26: f-l7 refusing what fd sends it, said, and taken after all.
+  f-l7's --max-table-entries set a little past what every node's f-l7
+  holds; a FirewallPolicy's table grown past it (a table write: f-l7
+  refuses the tables), back within it (taken), grown past it with a
+  rule changed (a reload: f-l7 refuses the handoff of the ruleset and
+  tables), and back within it by a table write alone (f-l7 tries the
+  refused ruleset again with the tables, and takes it)."""
+  w4 = web["l7-web"][0]
+  steps, checks = {}, []
+
+  def check(label, ok, detail=""):
+    checks.append((label, bool(ok), detail))
+
+  def plain(sni):
+    return [hello(run, f"plain-{i}", w4, 4, sni)[0]
+            for i in range(len(nodes))]
+  # In force with one name first: f-l7 says what it holds once it was
+  # handed a ruleset, and the bound is set past that.
+  first = bound_policy(BOUND[:1])
+  steps["in bounds"] = await_bound(run, first, "enforced")
+
+  def entries():
+    got = {n: (fd_l7(run, p["metadata"]["name"]).get("f_l7") or {})
+           .get("table_entries") for n, p in f_pods(run).items()}
+    return got if all(isinstance(v, int) and v > 0
+                      for v in got.values()) else None
+  before = base.wait("every node's f-l7 says its table entries", entries,
+                     timeout=60, every=2)
+  bound = max(before.values()) + BOUND_MARGIN
+  path = l7_args_path(run)
+  orig = run.kj("get", "ds", "-n", "kube-system", "f")
+  orig = orig["spec"]["template"]["spec"]["containers"][
+    int(path.split("/")[-2])]["args"]
+  set_l7_args(run, list(orig) + ["--max-table-entries", str(bound)])
+  try:
+    version = stored_version(run, first)
+    base.wait("l7-bound in force on every node with the bound", lambda: all(
+      fact_state(d, "firewall", "l7-bound", version) == "enforced"
+      for d in agent_status(run).values()), timeout=300, every=1)
+    said = {n: (fd_l7(run, p["metadata"]["name"]).get("f_l7") or {})
+            .get("max_table_entries") for n, p in f_pods(run).items()}
+    check("in bounds: every f-l7 says its bound", all(
+      v == bound for v in said.values()), said)
+    check("in bounds: the table's name reset", all(
+      w == "RST" for w in plain(BOUND[0])))
+    # The table past the bound: a table write f-l7 refuses.
+    steps["table past it"] = await_bound(
+      run, bound_policy(BOUND), "refused",
+      "f-l7 refused the node's tables with it")
+    docs = agent_status(run)
+    rows = {n: l7_refused_row(d, "l7-bound") for n, d in docs.items()}
+    check("tables refused: the reason names the bound", all(
+      r and f"--max-table-entries {bound}" in r["reason"]
+      and r["state"] == "refused" and r["in_force"]
+      == "all of it, its rules by name as f-l7 had them before"
+      for r in rows.values()), rows)
+    check("tables refused: the node's problems say so", all(
+      any(p.startswith("f-l7 refused the node's tables") for p in
+          d.get("problems") or ()) and not d.get("healthy")
+      for d in docs.values()))
+    # f-l7 decides by the tables before: the first name reset, the
+    # others not yet.
+    check("tables refused: the tables before decide", all(
+      w == "RST" for w in plain(BOUND[0])) and all(
+        w == "OK" for w in plain(BOUND[1])))
+    rc, text = kubectl_f_status(run)
+    check("tables refused: kubectl f status exits 1 and says REFUSED",
+          rc == 1 and "1 REFUSED" in text and "f-l7 refused" in text,
+          text[-600:])
+    metric = {n: agent_metric(run, p["metadata"]["name"],
+                              "f_agent_firewall_policies", "refused")
+              for n, p in f_pods(run).items()}
+    check("tables refused: f_agent_firewall_policies{state=refused} 1",
+          all(v == 1 for v in metric.values()), metric)
+    base.wait("a FirewallPolicyRefused Event from each node", lambda: sum(
+      1 for t, r, m in policy_events(run, "l7-bound")
+      if t == "Warning" and r == "FirewallPolicyRefused"
+      and "f-l7 refused the node's tables" in m) >= len(nodes),
+      timeout=60, every=2)
+    check("tables refused: a FirewallPolicyRefused Event from each node",
+          True)
+    # Back within it: taken.
+    steps["table back"] = await_bound(run, bound_policy(BOUND[:2]),
+                                      "enforced")
+    check("tables back: both names reset", all(
+      w == "RST" for w in plain(BOUND[1])))
+    base.wait("a FirewallPolicyEnforced Event from each node", lambda: sum(
+      1 for t, r, _m in policy_events(run, "l7-bound")
+      if t == "Normal" and r == "FirewallPolicyEnforced") >= len(nodes),
+      timeout=60, every=2)
+    check("tables back: a FirewallPolicyEnforced Event from each node",
+          True)
+    # Past it with a rule changed: the reload's handoff refused.
+    steps["handoff past it"] = await_bound(
+      run, bound_policy(BOUND, rule=True), "refused",
+      "f-l7 refused the node's ruleset and tables with it")
+    docs = agent_status(run)
+    check("handoff refused: the node's problems say every connection "
+          "held for a name is reset", all(
+            any(p.startswith("f-l7 refused the node's ruleset and tables")
+                for p in d.get("problems") or ()) for d in docs.values()))
+    # No ruleset for the programs in force: a held connection waits
+    # for one, then is reset (the client gives up first).
+    check("handoff refused: a name no rule drops is not answered", all(
+      w in ("RST", "TIMEOUT") for w in plain("www.allowed.test")))
+    # f-l7 has no ruleset to decide by: its readiness probe fails,
+    # three times 5 s apart before the kubelet says so.
+    base.wait("f-l7 not ready on every node", lambda: not any(
+      l7_ready(run).values()), timeout=120, every=2)
+    rc, text = kubectl_f_status(run)
+    # Every FirewallPolicy with rules by name is refused with it (a
+    # full run's `no-evil`, L13, too): the programs hold connections
+    # for a ruleset f-l7 does not hold.
+    check("handoff refused: kubectl f status exits 1, f-l7 not ready",
+          rc == 1 and re.search(r"\b\d+ REFUSED", text)
+          and "container l7 is not ready" in text, text[-600:])
+    # Back within it by a table write alone: f-l7 tries the refused
+    # handoff again with the tables, and takes it.
+    steps["handoff taken"] = await_bound(
+      run, bound_policy(BOUND[:2], rule=True), "enforced")
+    check("handoff taken: the rule, the names and the rest", all(
+      w == "RST" for w in plain(BOUND_RULED)) and all(
+        w == "RST" for w in plain(BOUND[1])) and all(
+          w == "OK" for w in plain("www.allowed.test")))
+    docs = agent_status(run)
+    check("handoff taken: no problem of f-l7's on any node", all(
+      not any(p.startswith("f-l7 refused") for p in d.get("problems") or ())
+      for d in docs.values()))
+    base.wait("f-l7 ready again", lambda: all(l7_ready(run).values()),
+              timeout=120, every=2)
+  except Exception as exc:  # noqa: BLE001 - said in the result
+    check("ran to the end", False, str(exc))
+    # What f-l7 and fd said, for the transcript.
+    for node, p in f_pods(run).items():
+      name = p["metadata"]["name"]
+      sends = ((fd_l7(run, name).get("handoff") or {}).get("table_sends"))
+      print(f"{node}: fd's table_sends {json.dumps(sends)}")
+      print(run.k("logs", "-n", "kube-system", name, "-c", "l7",
+                  "--tail", "25", check=False, quiet=True))
+  finally:
+    run.k("delete", "firewallpolicy", "l7-bound", check=False)
+    base.wait("l7-bound gone on every node", lambda: all(
+      firewall_state(d, "l7-bound") == "absent"
+      for d in agent_status(run).values()), timeout=300, every=1)
+    set_l7_args(run, list(orig))
+  results[f"L26. f-l7 refusing what fd sends it (--max-table-entries "
+          f"{bound}): a table write and a reload's handoff past it "
+          f"refused, said in /status, the problems, kubectl f status, "
+          f"the metric and Events; taken when back within it"] = (
+    all(ok for _l, ok, _d in checks) and len(steps) == 5,
+    f"before {before}; " + "; ".join(
+      f"{k} {v['took']} s" for k, v in steps.items()) + "; " + "; ".join(
+        f"{label} {'ok' if ok else 'BAD'}"
+        + (f" ({' / '.join(str(d).splitlines())})" if d and not ok else "")
+        for label, ok, d in checks))
+
+def expected_results(args):
+  """How many checks a run with `args` reports: L25 is WireGuard's
+  alone."""
+  if args.names_only or args.refusal_only:
+    return 1
+  wg = 1 if args.encryption == "wireguard" else 0
+  return (6 if args.node_only else 25) + wg
+
 def main():
   """Create or reuse the cluster, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -2612,6 +3043,9 @@ def main():
   ap.add_argument("--names-only", action="store_true",
                   help="run L22 alone (rules by name in force when "
                   "/status says so, timed), to look at it again")
+  ap.add_argument("--refusal-only", action="store_true",
+                  help="run L26 alone (f-l7 refusing what fd sends it, "
+                  "and taking it after all), to look at it again")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
@@ -2658,6 +3092,8 @@ def main():
     corefile(run, web, (srv.get("4"), srv.get("6")))
     if args.names_only:
       names_scenario(run, results, nodes, web)
+    elif args.refusal_only:
+      refusal_scenario(run, results, nodes, web)
     else:
       if not args.node_only:
         scenario(run, results, args.docker, web, nodes, has6,
@@ -2668,6 +3104,8 @@ def main():
       node_scenario(run, results, args.docker, nodes, web, has6,
                     args.compiler_image, web_names(args.name),
                     encryption=args.encryption)
+      if not args.node_only:
+        refusal_scenario(run, results, nodes, web)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -2678,8 +3116,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == (1 if args.names_only else 6 if args.node_only
-                        else 24)
+  ok = len(results) == expected_results(args)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
