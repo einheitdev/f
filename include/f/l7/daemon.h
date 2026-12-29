@@ -323,6 +323,11 @@ struct Counters {
   std::atomic<uint64_t> gw_no_backend{0};
   std::atomic<uint64_t> gw_refused{0};
   std::atomic<uint64_t> gw_deadline{0};
+  /// Gateway connections that waited for an fwd started again to route
+  /// them (f/l7/terminate.h's `SetGateway`), and those of them reset
+  /// because none came in time.
+  std::atomic<uint64_t> gw_held{0};
+  std::atomic<uint64_t> gw_hold_expired{0};
   std::atomic<int64_t> term_open{0};
 };
 

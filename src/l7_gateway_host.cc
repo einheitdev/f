@@ -11,8 +11,12 @@
 
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <format>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -26,6 +30,7 @@ namespace {
 
 constexpr int kBrokerPollMs = 200;
 constexpr int kBacklog = 1024;
+constexpr uint64_t kNsPerSec = 1'000'000'000;
 
 void CloseFd(int* fd) {
   if (*fd >= 0) {
@@ -170,6 +175,43 @@ auto MakeGatewayListener(uint16_t port) -> std::expected<int, int> {
   return six;
 }
 
+// A descriptor and a port: told apart by their types' names alone.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto IsGatewayListener(int fd, uint16_t port) -> bool {
+  auto opt = [fd](int name) -> int {
+    int v = -1;
+    socklen_t len = sizeof(v);
+    if (::getsockopt(fd, SOL_SOCKET, name, &v, &len) != 0) {
+      return -1;
+    }
+    return v;
+  };
+  if (fd < 0 || opt(SO_TYPE) != SOCK_STREAM ||
+      opt(SO_PROTOCOL) != IPPROTO_TCP || opt(SO_ACCEPTCONN) != 1) {
+    return false;
+  }
+  sockaddr_storage ss{};
+  socklen_t len = sizeof(ss);
+  // getsockname(2) takes the generic address.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) {
+    return false;
+  }
+  if (ss.ss_family == AF_INET6) {
+    sockaddr_in6 sin6{};
+    std::memcpy(&sin6, &ss, sizeof(sin6));
+    return ntohs(sin6.sin6_port) == port &&
+           std::memcmp(&sin6.sin6_addr, &in6addr_any, sizeof(in6_addr)) == 0;
+  }
+  if (ss.ss_family == AF_INET) {
+    sockaddr_in sin{};
+    std::memcpy(&sin, &ss, sizeof(sin));
+    return ntohs(sin.sin_port) == port &&
+           sin.sin_addr.s_addr == htonl(INADDR_ANY);
+  }
+  return false;
+}
+
 L7Gateway::L7Gateway()
     : L7Gateway(MakeGatewayListener, l7::SendHandoff, OpenProxy) {}
 
@@ -195,13 +237,14 @@ auto L7Gateway::Set(const nlohmann::json& request)
   digest_ = request.value("digest", std::string());
   config_ = std::make_shared<const l7::GatewayConfig>(std::move(*parsed));
   broker_.SetConfig(config_);
-  if (peer_ >= 0) {
+  if (peer_ >= 0 && !hello_pending_) {
     Sync();
   }
   return {};
 }
 
-void L7Gateway::Connected(int peer) {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+void L7Gateway::Connected(int peer, uint64_t now_ns) {
   Disconnected();
   if (peer < 0) {
     return;
@@ -214,16 +257,108 @@ void L7Gateway::Connected(int peer) {
     broker_.SetConfig(config_);
     broker_.Start(pair[0], open_);
   }
-  if (config_) {
+  // The listeners wait for f-l7's hello, which may hand back the ones
+  // it held while the fwd before was away: a new one bound first would
+  // be refused the port (EADDRINUSE).
+  hello_pending_ = true;
+  hello_due_ns_ = now_ns + kHelloWaitNs;
+}
+
+void L7Gateway::Hello(l7::Handoff hello, uint64_t now_ns) {
+  if (peer_ < 0) {
+    hello.CloseAll();
+    return;
+  }
+  size_t taken = 0;
+  for (auto& f : hello.fds) {
+    std::string_view name = f.name;
+    uint32_t port = 0;
+    bool named = name.starts_with(l7::kFdGateway);
+    if (named) {
+      name.remove_prefix(l7::kFdGateway.size());
+      auto [end, ec] =
+          std::from_chars(name.data(), name.data() + name.size(), port);
+      named = ec == std::errc() && end == name.data() + name.size() &&
+              port > 0 && port <= UINT16_MAX;
+    }
+    auto p = static_cast<uint16_t>(port);
+    if (!named || !IsGatewayListener(f.fd, p) || listeners_.contains(p) ||
+        adopted_.contains(p)) {
+      if (f.fd >= 0) {
+        ++kept_refused_;
+        spdlog::warn("gateway: f-l7's hello carried {}, which is no "
+                     "listener of a node port to take back; closed",
+                     f.name);
+        ::close(f.fd);
+      }
+      f.fd = -1;
+      continue;
+    }
+    adopted_[p] = f.fd;
+    f.fd = -1;
+    ++taken;
+  }
+  bool late = !hello_pending_;
+  hello_pending_ = false;
+  if (taken > 0) {
+    adopt_due_ns_ = now_ns + kAdoptHoldNs;
+    spdlog::info("gateway: f-l7 held {} listener(s) while fwd was away; "
+                 "taken back{}", taken,
+                 config_ ? "" : " until f-agent sends the routes again");
+  }
+  if (config_ && (!late || taken > 0)) {
     Sync();
+  }
+}
+
+void L7Gateway::Tick(uint64_t now_ns) {
+  if (hello_pending_ && now_ns >= hello_due_ns_) {
+    hello_pending_ = false;
+    spdlog::info("gateway: f-l7 sent no hello (an f-l7 from before "
+                 "them); the listeners are made new");
+    if (config_ && peer_ >= 0) {
+      Sync();
+    }
+  }
+  if (!adopted_.empty() && now_ns >= adopt_due_ns_) {
+    spdlog::warn("gateway: {} listener(s) taken back from f-l7 and named "
+                 "by no document within {} s; reset and closed",
+                 adopted_.size(), kAdoptHoldNs / kNsPerSec);
+    CloseAdopted();
   }
 }
 
 void L7Gateway::Disconnected() {
   peer_ = -1;
+  hello_pending_ = false;
   broker_.Stop();
   CloseFd(&peer_broker_);
   CloseAll();
+  CloseAdopted();
+}
+
+void L7Gateway::Release() {
+  peer_ = -1;
+  hello_pending_ = false;
+  broker_.Stop();
+  CloseFd(&peer_broker_);
+  for (auto* held : {&listeners_, &adopted_}) {
+    for (auto& [port, fd] : *held) {
+      (void)port;
+      ::close(fd);
+    }
+    held->clear();
+  }
+}
+
+void L7Gateway::CloseAdopted() {
+  for (auto& [port, fd] : adopted_) {
+    (void)port;
+    int one = fd;
+    drained_ += DrainListeners(std::span<const int>(&one, 1));
+    ::close(fd);
+  }
+  adopted_.clear();
 }
 
 void L7Gateway::CloseAll() {
@@ -245,6 +380,14 @@ void L7Gateway::Sync() {
       listeners_.erase(it);
       continue;
     }
+    // Held by f-l7 while the fwd before was away: the same socket, and
+    // what it queued meanwhile, served now.
+    if (auto it = adopted_.find(l.port); it != adopted_.end()) {
+      next[l.port] = it->second;
+      adopted_.erase(it);
+      ++kept_;
+      continue;
+    }
     auto fd = listen_(l.port);
     if (!fd) {
       errors_[l.port] = std::strerror(fd.error());
@@ -261,7 +404,9 @@ void L7Gateway::Sync() {
   if (peer_broker_ >= 0) {
     fds.push_back({std::string(l7::kFdGatewayBroker), peer_broker_});
   }
-  nlohmann::json doc = {{"update", l7::kUpdateGateway}, {"gateway", doc_}};
+  nlohmann::json doc = {{"update", l7::kUpdateGateway},
+                        {"gateway", doc_},
+                        {l7::kGatewayAdopt, l7::kGatewayAdoptVersion}};
   // Blocking for the send alone, as a handoff is sent.
   // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
   int flags = ::fcntl(peer_, F_GETFL);
@@ -278,6 +423,9 @@ void L7Gateway::Sync() {
   // them (its copies it closes on taking the update).
   CloseAll();
   listeners_ = std::move(next);
+  // Taken back for a port the document no longer names: the listener
+  // was taken out while fwd was away.
+  CloseAdopted();
   if (!sent) {
     last_error_ = sent.error();
     spdlog::warn("gateway: the update to f-l7 failed: {}", sent.error());
@@ -317,6 +465,10 @@ auto L7Gateway::Status() const -> nlohmann::json {
           {"drained", drained_},
           {"legs_opened", broker_.Served()},
           {"legs_refused", broker_.Refused()},
+          {"kept", kept_},
+          {"kept_refused", kept_refused_},
+          {"adopted", adopted_.size()},
+          {"awaiting_hello", hello_pending_},
           {"last_error", last_error_}};
 }
 

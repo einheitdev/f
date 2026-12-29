@@ -3,6 +3,7 @@
 
 #include "f/l7/handoff.h"
 
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -291,6 +292,34 @@ auto IsGatewayUpdate(const nlohmann::json& doc) -> bool {
   return doc.is_object() && doc.contains("update") &&
          doc["update"].is_string() &&
          doc["update"].get<std::string>() == kUpdateGateway;
+}
+
+auto IsHello(const nlohmann::json& doc) -> bool {
+  return doc.is_object() && doc.contains(kHello) &&
+         doc[kHello].is_number_integer();
+}
+
+auto HandoffWhole(int sock) -> bool {
+  Header h{};
+  ssize_t r = ::recv(sock, &h, sizeof(h), MSG_PEEK | MSG_DONTWAIT);
+  if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                 errno != EINTR)) {
+    // The end of the stream, or an error: the read says which.
+    return true;
+  }
+  if (r < static_cast<ssize_t>(sizeof(h))) {
+    return false;
+  }
+  if (h.magic != kHandoffMagic || h.length > kHandoffMax) {
+    // None: the read refuses it.
+    return true;
+  }
+  int queued = 0;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl(2).
+  if (::ioctl(sock, FIONREAD, &queued) != 0) {
+    return true;
+  }
+  return static_cast<size_t>(queued) >= sizeof(h) + h.length;
 }
 
 auto ApplyTableUpdate(const Policy& policy, const nlohmann::json& doc)

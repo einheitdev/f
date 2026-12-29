@@ -96,6 +96,11 @@ class Dialer {
   }
 };
 
+/// Whether a dialer's errno says the broker went (fwd's end of the
+/// pair closed, as when fwd stops), not that a leg was refused or its
+/// connect failed.
+auto BrokerGone(int error) -> bool;
+
 /// The kernel's, through fwd: f-l7 opens no connection itself
 /// (f/l7/broker.h), fwd opens and connects both legs, and destroys a
 /// TIME_WAIT socket in an onward leg's way, which is counted here.
@@ -141,6 +146,11 @@ struct TermLimits {
   /// Terminated connections one terminator holds at most; more are
   /// reset at once.
   size_t max_conns = 8192;
+  /// How long a Gateway connection whose name is read waits for a
+  /// broker to ask its backend's leg of, while fwd is away (it is
+  /// reset after): what an fwd started again, the kubelet's back-off
+  /// included, may take.
+  uint64_t gateway_hold_ns = 60'000'000'000;
 };
 
 class Terminator {
@@ -180,9 +190,20 @@ class Terminator {
   /// takes, a share with no endpoint, or a leg fwd refuses is reset.
   /// The connections held are kept. Only while nothing else calls this
   /// terminator.
+  ///
+  /// Routes and no `dialer` hold the gateway while fwd is away: the
+  /// listeners are kept and accepted on by none (the kernel queues what
+  /// comes), and a connection whose name is read, or whose leg the
+  /// broker could not be asked of (it went: `BrokerGone`), waits, its
+  /// bytes kept, for the next call with a dialer, which decides it by
+  /// the routes it gives (never by those before), or for
+  /// `gateway_hold_ns`, when it is reset. No routes and no dialer: no
+  /// gateway, and what waited is reset.
   void SetGateway(std::vector<GatewayListen> listeners,
                   std::shared_ptr<const GatewayConfig> config,
                   Dialer* dialer);
+  /// Gateway connections waiting for a dialer now.
+  [[nodiscard]] auto GatewayWaiting() const -> size_t;
   /// The draws a route's pick reads (tests); a random device otherwise.
   void SetDraw(Draw draw) { draw_ = std::move(draw); }
 
@@ -194,7 +215,8 @@ class Terminator {
   [[nodiscard]] auto Connections() const -> size_t { return conns_.size(); }
 
  private:
-  enum class Phase : uint8_t { kPeek, kConnecting, kRelay };
+  /// kAwait: a Gateway connection read and waiting for a dialer (above).
+  enum class Phase : uint8_t { kPeek, kConnecting, kRelay, kAwait };
 
   struct Conn {
     uint64_t id = 0;
@@ -232,6 +254,8 @@ class Terminator {
   void AdmitGateway(int fd, const Tuple& flow, uint16_t port, uint64_t now);
   /// A Gateway connection's route and backend, by its name (above).
   void DecideGateway(Conn& c, bool deadline, uint64_t now);
+  /// A Gateway connection to wait for a dialer (above).
+  void AwaitDialer(Conn& c, uint64_t now);
   void OnClient(Conn& c, uint32_t events, uint64_t now);
   void OnUp(Conn& c, uint32_t events, uint64_t now);
   void ReadHead(Conn& c, uint64_t now);

@@ -70,6 +70,10 @@ constexpr uint64_t kNsPerUs = 1'000;
 constexpr auto kHeartbeatPeriod =
     std::chrono::milliseconds(f::l7::kHeartbeatPeriodMs);
 constexpr auto kReconnect = std::chrono::milliseconds(500);
+// While Gateway listeners are held for the next fwd: the wait between
+// tries to connect, and the poll that checks the hold's bound.
+constexpr auto kReconnectHeld = std::chrono::milliseconds(100);
+constexpr int kPollHeldMs = 100;
 // The counters are written every this many heartbeats (once a second).
 constexpr uint64_t kStatsEvery = 10;
 
@@ -310,33 +314,128 @@ class Service : public f::l7::Intake::Host {
     }
     StopGateway();
     auto next = std::make_unique<GatewayHeld>();
+    next->adopt = h.doc.value(std::string(f::l7::kGatewayAdopt), 0) >=
+                  f::l7::kGatewayAdoptVersion;
     next->handoff = std::move(h);
     next->broker = std::make_unique<f::l7::FdBroker>(
         next->handoff.Fd(f::l7::kFdGatewayBroker));
     next->dialer = std::make_unique<f::l7::KernelDialer>(
         next->broker.get(), &shared_.counters);
+    next->listen = listen;
+    next->config =
+        std::make_shared<const f::l7::GatewayConfig>(std::move(*cfg));
     if (!gw_slot_) {
       gw_slot_ = std::make_unique<TermSlot>(&shared_, term_limits_);
     }
     size_t listeners = listen.size();
-    size_t total = cfg->listeners.size();
-    gw_slot_->term.SetGateway(
-        std::move(listen),
-        std::make_shared<const f::l7::GatewayConfig>(std::move(*cfg)),
-        next->dialer.get());
+    size_t total = next->config->listeners.size();
+    // The listeners held across fwd's restart come back as the same
+    // sockets: what they queued meanwhile is accepted now, and what
+    // waited for a broker decided by these routes.
+    gw_slot_->term.SetGateway(std::move(listen), next->config,
+                              next->dialer.get());
     auto old = std::move(gw_held_);
     gw_held_ = std::move(next);
     if (old) {
       old->handoff.CloseAll();
     }
+    uint64_t held_since = gw_hold_since_;
+    gw_hold_since_ = 0;
     StartGateway();
-    spdlog::info("gateway: serving {} of {} listener(s)", listeners, total);
+    if (held_since != 0) {
+      spdlog::info("gateway: serving {} of {} listener(s); fwd handed them "
+                   "back {} ms after it went",
+                   listeners, total, (NowNs() - held_since) / kNsPerMs);
+    } else {
+      spdlog::info("gateway: serving {} of {} listener(s)", listeners,
+                   total);
+    }
   }
 
-  /// fwd is gone: no Gateway listener is accepted on and no new
-  /// connection routed (they reset until fwd hands them again); the
-  /// connections relayed go on.
+  /// fwd is gone. With an fwd that takes the listeners back (the last
+  /// update's `adopt`), they are held, accepted on by none, until the
+  /// next fwd hands them again or `gateway_hold_ns` passes: the kernel
+  /// queues what comes meanwhile, and a connection read waits; nothing
+  /// is routed by the routes before. Otherwise, and after that,
+  /// `DropGateway`. The connections relayed go on either way.
+  void HoldGateway() {
+    if (!gw_slot_ || !gw_held_) {
+      return;
+    }
+    if (!gw_held_->adopt) {
+      DropGateway();
+      return;
+    }
+    StopGateway();
+    gw_slot_->term.SetGateway(gw_held_->listen, gw_held_->config, nullptr);
+    // The broker went with fwd.
+    gw_held_->dialer.reset();
+    gw_held_->broker.reset();
+    for (auto& f : gw_held_->handoff.fds) {
+      if (f.name == f::l7::kFdGatewayBroker && f.fd >= 0) {
+        ::close(f.fd);
+        f.fd = -1;
+      }
+    }
+    bool again = gw_hold_since_ != 0;
+    if (!again) {
+      gw_hold_since_ = NowNs();
+    }
+    StartGateway();
+    if (!again) {
+      spdlog::info("gateway: fwd is gone; its {} listener(s) held, "
+                   "accepted on by none, until the next fwd takes them "
+                   "back (at most {} s)",
+                   gw_held_->listen.size(),
+                   term_limits_.gateway_hold_ns / kNsPerSec);
+    }
+  }
+
+  /// Whether Gateway listeners are held for an fwd that went.
+  [[nodiscard]] auto HoldingGateway() const -> bool {
+    return gw_hold_since_ != 0;
+  }
+
+  /// No fwd took the held listeners back in time: dropped.
+  void CheckGatewayHold() {
+    if (gw_hold_since_ != 0 &&
+        NowNs() - gw_hold_since_ >= term_limits_.gateway_hold_ns) {
+      spdlog::warn("gateway: no fwd took the Gateway listeners back "
+                   "within {} s; they are closed, and a connection to "
+                   "them reset",
+                   term_limits_.gateway_hold_ns / kNsPerSec);
+      DropGateway();
+    }
+  }
+
+  /// What f-l7 sends first on connecting to fwd (f/l7/handoff.h's
+  /// `kHello`): the Gateway listeners it holds for an fwd that went.
+  void Hello(int sock) {
+    std::vector<f::l7::NamedFd> fds;
+    auto ports = nlohmann::json::array();
+    if (gw_hold_since_ != 0 && gw_held_) {
+      for (const auto& l : gw_held_->listen) {
+        fds.push_back({std::format("{}{}", f::l7::kFdGateway, l.port), l.fd});
+        ports.push_back(l.port);
+      }
+    }
+    nlohmann::json doc = {{std::string(f::l7::kHello), f::l7::kHelloVersion},
+                          {"gateway", ports}};
+    if (auto sent = f::l7::SendHandoff(sock, std::move(doc), fds); !sent) {
+      spdlog::warn("hello to fwd failed: {}", sent.error());
+      return;
+    }
+    if (!fds.empty()) {
+      spdlog::info("hello: {} Gateway listener(s) held handed to fwd",
+                   fds.size());
+    }
+  }
+
+  /// No Gateway listener is accepted on and no new connection routed
+  /// (they reset until fwd hands them again); the connections relayed
+  /// go on, those that waited for fwd are reset.
   void DropGateway() {
+    gw_hold_since_ = 0;
     if (!gw_slot_) {
       return;
     }
@@ -717,8 +816,15 @@ class Service : public f::l7::Intake::Host {
     f::l7::Handoff handoff;
     std::unique_ptr<f::l7::FdBroker> broker;
     std::unique_ptr<f::l7::KernelDialer> dialer;
+    /// The listeners it handed (borrowed from `handoff`) and its routes.
+    std::vector<f::l7::GatewayListen> listen;
+    std::shared_ptr<const f::l7::GatewayConfig> config;
+    /// Whether the fwd that sent it takes them back (`kGatewayAdopt`).
+    bool adopt = false;
   };
   std::unique_ptr<GatewayHeld> gw_held_;
+  /// When fwd went, while its Gateway listeners are held; 0 otherwise.
+  uint64_t gw_hold_since_ = 0;
   std::unique_ptr<TermSlot> gw_slot_;
   std::atomic<bool> gw_stopping_{false};
   std::string stats_path_;
@@ -806,6 +912,7 @@ auto main(int argc, char** argv) -> int {
   uint32_t authority_wait_ms = static_cast<uint32_t>(
       term_limits.authority_wait_ns / kNsPerMs);
   size_t max_relayed = term_limits.max_conns;
+  uint64_t gateway_hold_ms = term_limits.gateway_hold_ns / kNsPerMs;
   std::string stats_path;
   std::string health_path;
   std::string log_level = "info";
@@ -835,6 +942,11 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--max-relayed", max_relayed,
                  "proxy to: terminated connections one worker holds at "
                  "most");
+  app.add_option("--gateway-hold-ms", gateway_hold_ms,
+                 "Gateway API: how long the Gateway listeners are held "
+                 "for an fwd that went, accepted on by none, and a "
+                 "connection read waits for it, before they are closed "
+                 "and it reset");
   app.add_flag("--no-offers-ahead", no_offers_ahead,
                "do not take a reload's ruleset before its programs are "
                "attached (as an f-l7 from before that): their copies "
@@ -906,6 +1018,7 @@ auto main(int argc, char** argv) -> int {
   limits.keep_ns = std::max(limits.keep_ns, 3 * limits.hello_timeout_ns);
   term_limits.authority_wait_ns = uint64_t{authority_wait_ms} * kNsPerMs;
   term_limits.max_conns = max_relayed;
+  term_limits.gateway_hold_ns = gateway_hold_ms * kNsPerMs;
   Service service(limits, term_limits, workers, stats_path, health_path,
                   !no_offers_ahead, max_table_entries);
 
@@ -931,15 +1044,21 @@ auto main(int argc, char** argv) -> int {
                      std::strerror(errno));
         said_waiting = true;
       }
-      std::this_thread::sleep_for(kReconnect);
+      service.CheckGatewayHold();
+      // Sooner while Gateway connections queue for the next fwd.
+      std::this_thread::sleep_for(service.HoldingGateway() ? kReconnectHeld
+                                                           : kReconnect);
       continue;
     }
     said_waiting = false;
     service.SetConnected(true);
     spdlog::info("connected to fwd");
+    service.Hello(sock);
     while (!g_stop.load()) {
+      service.CheckGatewayHold();
       pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
-      if (::poll(&pfd, 1, kPollMs) <= 0) {
+      if (::poll(&pfd, 1, service.HoldingGateway() ? kPollHeldMs : kPollMs) <=
+          0) {
         continue;
       }
       auto h = f::l7::RecvHandoff(sock);
@@ -964,10 +1083,10 @@ auto main(int argc, char** argv) -> int {
       service.Take(std::move(*h));
     }
     service.SetConnected(false);
-    // The Gateways' listeners are fwd's to hand: with fwd gone, a new
-    // connection is reset, not routed by what fwd may since have taken
-    // away.
-    service.DropGateway();
+    // The Gateways' listeners are fwd's to hand: with fwd gone, nothing
+    // is routed by what fwd may since have taken away. They are held
+    // for the next fwd, which takes them back from the hello.
+    service.HoldGateway();
     ::close(sock);
   }
   heartbeat.join();

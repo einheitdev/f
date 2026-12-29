@@ -2324,6 +2324,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
       zmq::poll(items, 5, wait);
       e.l7.FlushTables(MonoNowNs());
+      e.l7.TickGateway(MonoNowNs());
       // The seal: a new one at start and every ten minutes, the one it
       // replaced cleared two seconds later (the loop turns at least
       // every 100 ms).
@@ -2516,6 +2517,9 @@ auto EngineRun(Engine& e, std::stop_token stop)
 auto EngineStop(Engine& e) -> void {
   WatcherStop(e.watcher);
   e.links.Close();
+  // A Gateway connection queued as fwd exits is f-l7's to serve once
+  // the next fwd takes the listeners back, not reset here.
+  e.l7.ReleaseGateway();
   e.l7.Stop();
   bool uninstall = false;
   if (!e.uninstall_marker_path.empty()) {

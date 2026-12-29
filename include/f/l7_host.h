@@ -191,8 +191,16 @@ class L7Host {
   /// The listening socket is readable: take the connection (it replaces
   /// an earlier one) and hand it the current offer.
   void OnListen();
-  /// The peer's socket is readable: f-l7 went away (it never writes).
+  /// The peer's socket is readable: f-l7's hello (f/l7/handoff.h), the
+  /// only thing it writes, or f-l7 went away.
   void OnPeer();
+  /// The Gateway listeners' waits (`L7Gateway::Tick`), at `now_ns`
+  /// (CLOCK_MONOTONIC); every turn of the engine's loop.
+  void TickGateway(uint64_t now_ns) { gateway_.Tick(now_ns); }
+  /// fwd exiting: the Gateway listeners let go of without resetting
+  /// what they queued, for the f-l7 that holds them and the next fwd
+  /// (`L7Gateway::Release`). Before `Stop`.
+  void ReleaseGateway() { gateway_.Release(); }
   /// Every datagram waiting (f/l7/report.h): drop events decoded into
   /// `out`, f-l7's report and the names of decided flows kept here.
   /// `now_ns` (CLOCK_MONOTONIC) is when a report counts as received.
@@ -321,6 +329,8 @@ class L7Host {
   L7Settings settings_;
   int listen_fd_ = -1;
   int peer_fd_ = -1;
+  /// When a message f-l7 began first waited for its rest; 0: none.
+  uint64_t partial_since_ns_ = 0;
   int drops_fd_ = -1;
   int peer_drops_fd_ = -1;
   int raw4_ = -1;

@@ -145,6 +145,30 @@ inline constexpr std::string_view kUpdateGateway = "gateway";
 /// Whether `doc` is a gateway update.
 auto IsGatewayUpdate(const nlohmann::json& doc) -> bool;
 
+/// A gateway update's `adopt`: the fwd that sent it takes the Gateway
+/// listeners back from an f-l7's hello (below), so f-l7 may hold them
+/// across that fwd's restart. An fwd from before it binds new ones,
+/// which a listener f-l7 still held would refuse.
+inline constexpr std::string_view kGatewayAdopt = "adopt";
+inline constexpr int kGatewayAdoptVersion = 1;
+
+/// What f-l7 sends first on every connection to fwd, the only thing it
+/// ever sends there: `{"hello": 1, "gateway": [<port>, ...]}` with the
+/// Gateway listeners it held across fwd's restart (`kFdGateway` and
+/// the port), none when it holds none. fwd takes them back as the
+/// listeners of those ports (f/l7_gateway_host.h), so a connection
+/// queued on one while fwd was away is served, not reset.
+inline constexpr std::string_view kHello = "hello";
+inline constexpr int kHelloVersion = 1;
+
+/// Whether `doc` is f-l7's hello.
+auto IsHello(const nlohmann::json& doc) -> bool;
+
+/// Whether a whole handoff, or something that is none, waits on stream
+/// socket `sock`: false while only part of one has come (read it once
+/// the rest has, never half of it from a socket that does not block).
+auto HandoffWhole(int sock) -> bool;
+
 /// `policy` with the tables a table update names read again from it:
 /// every table of the ruleset whose `source` the update carries,
 /// emptied and refilled. Tables it does not name keep their entries.

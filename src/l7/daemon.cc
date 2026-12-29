@@ -207,6 +207,8 @@ auto CounterValues(const Counters& c)
       {"gw_no_backend", v(c.gw_no_backend)},
       {"gw_refused", v(c.gw_refused)},
       {"gw_deadline", v(c.gw_deadline)},
+      {"gw_held", v(c.gw_held)},
+      {"gw_hold_expired", v(c.gw_hold_expired)},
   };
 }
 

@@ -139,6 +139,10 @@ auto TupleOfAccepted(const sockaddr_storage& peer,
   return false;
 }
 
+auto BrokerGone(int error) -> bool {
+  return error == ENOTCONN || error == EPIPE || error == ECONNRESET;
+}
+
 KernelDialer::KernelDialer(SocketBroker* broker, Counters* counters)
     : broker_(broker), counters_(counters) {}
 
@@ -242,10 +246,14 @@ void Terminator::SetGateway(std::vector<GatewayListen> listeners,
       ::epoll_ctl(epfd_, EPOLL_CTL_DEL, l.fd, nullptr);
     }
   }
+  // Held: routes and no dialer.
+  bool held = dialer == nullptr && config != nullptr;
   gw_listen_ = std::move(listeners);
   for (size_t i = 0; i < gw_listen_.size(); ++i) {
     int fd = gw_listen_[i].fd;
-    if (fd < 0) {
+    // Held, the listeners are accepted on by none, so the kernel queues
+    // what comes until a broker is there to serve it.
+    if (fd < 0 || held) {
       continue;
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
@@ -257,6 +265,47 @@ void Terminator::SetGateway(std::vector<GatewayListen> listeners,
   }
   gw_ = std::move(config);
   gw_dialer_ = dialer;
+  if (held) {
+    return;
+  }
+  // What waited for a dialer is decided now, by these routes; with no
+  // gateway at all, reset.
+  uint64_t now = Now();
+  std::vector<uint64_t> waiting;
+  for (const auto& [id, c] : conns_) {
+    if (c.phase == Phase::kAwait) {
+      waiting.push_back(id);
+    }
+  }
+  for (uint64_t id : waiting) {
+    Conn* c = Find(id);
+    if (c == nullptr) {
+      continue;
+    }
+    if (dialer == nullptr) {
+      Bump(shared_->counters.gw_hold_expired);
+      End(*c, true);
+      continue;
+    }
+    c->phase = Phase::kPeek;
+    DecideGateway(*c, false, now);
+  }
+}
+
+auto Terminator::GatewayWaiting() const -> size_t {
+  return static_cast<size_t>(
+      std::ranges::count_if(conns_, [](const auto& kv) {
+        return kv.second.phase == Phase::kAwait;
+      }));
+}
+
+void Terminator::AwaitDialer(Conn& c, uint64_t now) {
+  if (c.phase != Phase::kAwait) {
+    Bump(shared_->counters.gw_held);
+  }
+  c.phase = Phase::kAwait;
+  c.deadline_ns = now + limits_.gateway_hold_ns;
+  Update(c);
 }
 
 void Terminator::Turn(int timeout_ms) {
@@ -443,6 +492,12 @@ void Terminator::DecideGateway(Conn& c, bool deadline, uint64_t now) {
     r = FinalFacts(c.head);
   }
   Unpend(c);
+  if (gw_dialer_ == nullptr && gw_ != nullptr) {
+    // fwd is away: decided by the routes the next one hands, and its
+    // leg asked of that one's broker; never by the routes before.
+    AwaitDialer(c, now);
+    return;
+  }
   std::string_view name;
   if (r.facts.sni_status == FieldStatus::kValid) {
     name = r.facts.sni;
@@ -473,6 +528,11 @@ void Terminator::DecideGateway(Conn& c, bool deadline, uint64_t now) {
   ProxyAddr to{.family = ep->family, .addr = ep->addr, .port = ep->port};
   auto up = gw_dialer_ != nullptr ? gw_dialer_->ToBackend(c.flow, to)
                                   : std::unexpected(ENOTCONN);
+  if (!up && gw_dialer_ != nullptr && BrokerGone(up.error())) {
+    // fwd went as the leg was asked: as above.
+    AwaitDialer(c, now);
+    return;
+  }
   if (!up) {
     Bump(up.error() == kBackendRefused ? cnt.gw_refused
                                        : cnt.term_connect_failed);
@@ -509,6 +569,9 @@ void Terminator::OnClient(Conn& c, uint32_t events, uint64_t now) {
         return;
       }
       Update(c);
+      return;
+    case Phase::kAwait:
+      // Not read while it waits: its bytes are kept as they came.
       return;
   }
 }
@@ -897,6 +960,9 @@ void Terminator::Update(Conn& c) {
         up |= EPOLLOUT;
       }
       break;
+    case Phase::kAwait:
+      // Nothing watched while it waits for a dialer.
+      break;
   }
   Watch(c.client, c.id << 1, client, &c.client_events);
   Watch(c.up, (c.id << 1) | kSideUp, up, &c.up_events);
@@ -916,6 +982,10 @@ void Terminator::Sweep(uint64_t now) {
     }
     if (c->phase == Phase::kPeek) {
       Decide(*c, true, now);
+    } else if (c->phase == Phase::kAwait) {
+      // No fwd came back in time to route it.
+      Bump(shared_->counters.gw_hold_expired);
+      End(*c, true);
     } else {
       Bump(shared_->counters.term_connect_failed);
       End(*c, true);

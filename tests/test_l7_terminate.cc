@@ -867,6 +867,10 @@ class GatewayDialer : public Dialer {
     if (refuse) {
       return std::unexpected(kBackendRefused);
     }
+    if (gone) {
+      // fwd's end of the broker pair closed as the leg was asked.
+      return std::unexpected(ENOTCONN);
+    }
     LocalDialer d;
     return d.Start(to.port);
   }
@@ -875,6 +879,7 @@ class GatewayDialer : public Dialer {
     return asked;
   }
   bool refuse = false;
+  std::atomic<bool> gone{false};
   std::mutex mu;
   std::vector<uint16_t> asked;
   uint16_t from_port = 0;
@@ -927,20 +932,46 @@ class GatewayTerminatorTest : public ::testing::Test {
              {{"route", ""}, {"host", "*"}, {"backends", json::array()}}}}}}}};
   }
 
-  void Start(const json& routes, Limits limits = {}) {
+  void Start(const json& routes, Limits limits = {},
+             TermLimits term_limits = {}) {
     shared_ = std::make_unique<Shared>(limits);
-    auto cfg = ParseGatewayConfig(routes);
-    ASSERT_TRUE(cfg.has_value()) << cfg.error();
-    term_ = std::make_unique<Terminator>(shared_.get(), TermLimits{});
+    term_ = std::make_unique<Terminator>(shared_.get(), term_limits);
     term_->SetDraw([this] { return draws_.fetch_add(uint64_t{1} << 32); });
-    term_->SetGateway({{.fd = listener_, .port = port_}},
-                      std::make_shared<const GatewayConfig>(std::move(*cfg)),
+    term_->SetGateway({{.fd = listener_, .port = port_}}, Config(routes),
                       &dialer_);
+    Resume();
+  }
+
+  static auto Config(const json& routes)
+      -> std::shared_ptr<const GatewayConfig> {
+    auto cfg = ParseGatewayConfig(routes);
+    EXPECT_TRUE(cfg.has_value()) << cfg.error();
+    return cfg ? std::make_shared<const GatewayConfig>(std::move(*cfg))
+               : nullptr;
+  }
+
+  /// The terminator's thread stopped, so that it may be called.
+  void Pause() {
+    stop_.store(true);
+    thread_.join();
+    stop_.store(false);
+  }
+
+  void Resume() {
     thread_ = std::thread([this] {
       while (!stop_.load()) {
         term_->Turn(10);
       }
     });
+  }
+
+  /// The gateway as f-l7 holds it while fwd is away (`dialer` null) or
+  /// as the next fwd hands it.
+  void Regate(const json& routes, Dialer* dialer) {
+    Pause();
+    term_->SetGateway({{.fd = listener_, .port = port_}}, Config(routes),
+                      dialer);
+    Resume();
   }
 
   /// A client to the listener sending a ClientHello for `name`; the
@@ -1091,22 +1122,150 @@ TEST_F(GatewayTerminatorTest, NoHelloBeforeTheDeadlineIsAReset) {
 
 TEST_F(GatewayTerminatorTest, NoGatewayNoConnection) {
   Start(Routes());
-  stop_.store(true);
-  thread_.join();
-  // fwd gone: no listener, no routes; a connection already queued is
-  // reset when its hello comes.
+  Pause();
+  // No routes: a connection already queued is reset when its hello
+  // comes.
   term_->SetGateway({{.fd = listener_, .port = port_}}, nullptr, nullptr);
-  stop_.store(false);
-  thread_ = std::thread([this] {
-    while (!stop_.load()) {
-      term_->Turn(10);
-    }
-  });
+  Resume();
   int c = -1;
   Through("one.example.test", &c);
   ASSERT_GE(c, 0);
   EXPECT_EQ(EndOf(c), ECONNRESET);
   ::close(c);
+}
+
+// fwd started again: f-l7 holds the listeners, with the routes and no
+// dialer, until the next fwd hands them back.
+
+TEST_F(GatewayTerminatorTest, HeldListenersQueueUntilTheNextFwdServesThem) {
+  Start(Routes());
+  Regate(Routes(), nullptr);
+  int c = -1;
+  // The kernel completes the handshake and queues it: no reset.
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(Count(shared_->counters.gw_accepted), 0u)
+      << "nothing is accepted on a held listener";
+  EXPECT_TRUE(dialer_.Asked().empty());
+  Regate(Routes(), &dialer_);
+  int b = AcceptFrom(one_);
+  ASSERT_GE(b, 0) << "the queued connection was not served";
+  auto hello = testing::TypicalHello("one.example.test");
+  EXPECT_EQ(ReadN(b, hello.size()), hello);
+  SendAll(b, Text("late"));
+  EXPECT_EQ(ReadN(c, 4), Text("late"));
+  ::close(b);
+  ::close(c);
+}
+
+TEST_F(GatewayTerminatorTest, AHelloReadWhileHeldIsRoutedByTheNextRoutes) {
+  Start(Routes());
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.gw_accepted) == 1; }));
+  Regate(Routes(), nullptr);
+  SendAll(c, testing::TypicalHello("one.example.test"));
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.gw_held) == 1; }));
+  Pause();
+  EXPECT_EQ(term_->GatewayWaiting(), 1u);
+  Resume();
+  EXPECT_TRUE(dialer_.Asked().empty())
+      << "no route is decided by the routes of the fwd that went";
+  // The next fwd's routes send the name to the second server.
+  auto next = Routes();
+  next["listeners"][0]["routes"][0]["backends"][0]["endpoints"][0]["port"] =
+      two_port_;
+  Regate(next, &dialer_);
+  int b = AcceptFrom(two_);
+  ASSERT_GE(b, 0) << "not routed by the routes handed after";
+  auto hello = testing::TypicalHello("one.example.test");
+  EXPECT_EQ(ReadN(b, hello.size()), hello);
+  ::close(b);
+  ::close(c);
+  EXPECT_EQ(dialer_.Asked(), std::vector<uint16_t>{two_port_});
+  EXPECT_EQ(Count(shared_->counters.gw_hold_expired), 0u);
+}
+
+TEST_F(GatewayTerminatorTest, ALegAskedAsTheBrokerWentWaitsForTheNext) {
+  dialer_.gone.store(true);
+  Start(Routes());
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.gw_held) == 1; }));
+  EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0u);
+  dialer_.gone.store(false);
+  Regate(Routes(), &dialer_);
+  int b = AcceptFrom(one_);
+  ASSERT_GE(b, 0);
+  auto hello = testing::TypicalHello("one.example.test");
+  EXPECT_EQ(ReadN(b, hello.size()), hello);
+  ::close(b);
+  ::close(c);
+}
+
+TEST_F(GatewayTerminatorTest, NoFwdBackInTimeIsAReset) {
+  TermLimits tl;
+  tl.gateway_hold_ns = 200'000'000;
+  dialer_.gone.store(true);
+  Start(Routes(), {}, tl);
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.gw_hold_expired) == 1; }));
+}
+
+TEST_F(GatewayTerminatorTest, TheGatewayDroppedResetsWhatWaited) {
+  dialer_.gone.store(true);
+  Start(Routes());
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.gw_held) == 1; }));
+  Pause();
+  term_->SetGateway({}, nullptr, nullptr);
+  Resume();
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+}
+
+TEST_F(GatewayTerminatorTest, ARelayedConnectionGoesOnWhileHeld) {
+  Start(Routes());
+  int c = -1;
+  Through("one.example.test", &c);
+  ASSERT_GE(c, 0);
+  int b = AcceptFrom(one_);
+  ASSERT_GE(b, 0);
+  auto hello = testing::TypicalHello("one.example.test");
+  EXPECT_EQ(ReadN(b, hello.size()), hello);
+  Regate(Routes(), nullptr);
+  SendAll(b, Text("while away"));
+  EXPECT_EQ(ReadN(c, 10), Text("while away"));
+  SendAll(c, Text("still here"));
+  EXPECT_EQ(ReadN(b, 10), Text("still here"));
+  Regate(Routes(), &dialer_);
+  SendAll(b, Text("back"));
+  EXPECT_EQ(ReadN(c, 4), Text("back"));
+  ::close(b);
+  ::close(c);
+}
+
+TEST(L7Terminate, OnlyAPairThatWentIsTheBrokerGone) {
+  EXPECT_TRUE(BrokerGone(ENOTCONN));
+  EXPECT_TRUE(BrokerGone(EPIPE));
+  EXPECT_TRUE(BrokerGone(ECONNRESET));
+  EXPECT_FALSE(BrokerGone(kBackendRefused));
+  EXPECT_FALSE(BrokerGone(ETIMEDOUT));
+  EXPECT_FALSE(BrokerGone(ECONNREFUSED));
+  EXPECT_FALSE(BrokerGone(ENETUNREACH));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

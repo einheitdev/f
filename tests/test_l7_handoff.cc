@@ -190,6 +190,58 @@ TEST(L7HandoffTest, AGatewayUpdateIsToldApart) {
   EXPECT_FALSE(IsGatewayUpdate(nlohmann::json::array()));
 }
 
+TEST(L7HandoffTest, FL7sHelloIsToldApartAndCarriesItsListeners) {
+  nlohmann::json hello = {{"hello", kHelloVersion},
+                          {"gateway", {29001}}};
+  EXPECT_TRUE(IsHello(hello));
+  EXPECT_FALSE(IsGatewayUpdate(hello));
+  EXPECT_FALSE(IsHello({{"hello", "yes"}}));
+  EXPECT_FALSE(IsHello({{"update", "gateway"}}));
+  Pair p;
+  std::array<int, 2> held{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, held.data()), 0);
+  std::array<NamedFd, 1> fds{{{"gw.29001", held[0]}}};
+  ASSERT_TRUE(SendHandoff(p.A(), hello, fds));
+  ASSERT_TRUE(HandoffWhole(p.B()));
+  auto h = RecvHandoff(p.B());
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_TRUE(IsHello(h->doc));
+  EXPECT_EQ(Inode(h->Fd("gw.29001")), Inode(held[0]));
+  h->CloseAll();
+  ::close(held[0]);
+  ::close(held[1]);
+}
+
+TEST(L7HandoffTest, AHandoffIsWholeOnlyOnceAllOfItCame) {
+  Pair p;
+  EXPECT_FALSE(HandoffWhole(p.B())) << "nothing yet";
+  std::string body = R"({"hello": 1, "fds": []})";
+  std::array<uint32_t, 3> header = {
+      kHandoffMagic, kHandoffVersion, static_cast<uint32_t>(body.size())};
+  ASSERT_EQ(::send(p.A(), header.data(), 6, 0), 6);
+  EXPECT_FALSE(HandoffWhole(p.B())) << "half a header";
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  const char* rest = reinterpret_cast<const char*>(header.data()) + 6;
+  ASSERT_EQ(::send(p.A(), rest, sizeof(header) - 6, 0),
+            static_cast<ssize_t>(sizeof(header) - 6));
+  ASSERT_EQ(::send(p.A(), body.data(), 5, 0), 5);
+  EXPECT_FALSE(HandoffWhole(p.B())) << "part of the document";
+  ASSERT_EQ(::send(p.A(), body.data() + 5, body.size() - 5, 0),
+            static_cast<ssize_t>(body.size() - 5));
+  EXPECT_TRUE(HandoffWhole(p.B()));
+  auto h = RecvHandoff(p.B());
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_TRUE(IsHello(h->doc));
+  // What is no handoff is "whole": the read refuses it at once.
+  std::array<uint32_t, 3> bad = {0xDEADBEEF, 1, 2};
+  ASSERT_EQ(::send(p.A(), bad.data(), sizeof(bad), 0),
+            static_cast<ssize_t>(sizeof(bad)));
+  EXPECT_TRUE(HandoffWhole(p.B()));
+  EXPECT_FALSE(RecvHandoff(p.B()).has_value());
+  p.CloseA();
+  EXPECT_TRUE(HandoffWhole(p.B())) << "the end of the stream";
+}
+
 // A ruleset offered ahead of a reload: told apart from a handoff and a
 // table update, and read as a handoff's ruleset and tables are.
 TEST(L7HandoffTest, ARulesetOfferedAheadReadsAsAHandoffsPolicy) {

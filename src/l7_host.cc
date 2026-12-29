@@ -40,6 +40,8 @@ constexpr mode_t kBindUmask = 0177;
 constexpr mode_t kSocketMode = 0660;
 constexpr int kBacklog = 4;
 constexpr size_t kPeerProbe = 64;
+// How long the rest of a message f-l7 began is waited for.
+constexpr uint64_t kPartialHelloNs = 1'000'000'000;
 
 auto ReadWhole(const std::string& path) -> std::optional<std::string> {
   std::ifstream in(path, std::ios::binary);
@@ -845,11 +847,51 @@ void L7Host::OnListen() {
   }
   spdlog::info("f-l7 connected (pid {}, uid {})", cred.pid, cred.uid);
   SendOffer();
-  // The Gateways it serves, whether or not the policy holds flows.
-  gateway_.Connected(peer_fd_);
+  // The Gateways it serves, whether or not the policy holds flows,
+  // once its hello says which listeners it held across a restart of
+  // fwd.
+  partial_since_ns_ = 0;
+  gateway_.Connected(peer_fd_, MonoNs());
 }
 
 void L7Host::OnPeer() {
+  // f-l7's hello: a handoff's header and document, the listeners it
+  // held attached. Read whole or not at all, from a socket that does
+  // not block.
+  uint32_t magic = 0;
+  ssize_t peeked =
+      ::recv(peer_fd_, &magic, sizeof(magic), MSG_PEEK | MSG_DONTWAIT);
+  if (peeked > 0 && (static_cast<size_t>(peeked) < sizeof(magic) ||
+                     magic == l7::kHandoffMagic)) {
+    if (static_cast<size_t>(peeked) < sizeof(magic) ||
+        !l7::HandoffWhole(peer_fd_)) {
+      // The rest is on its way; an f-l7 that never sends it is dropped
+      // rather than polled for ever.
+      uint64_t now = MonoNs();
+      if (partial_since_ns_ == 0) {
+        partial_since_ns_ = now;
+      } else if (now - partial_since_ns_ > kPartialHelloNs) {
+        spdlog::warn("f-l7 sent part of a message and not the rest; "
+                     "dropping the connection");
+        DropPeer();
+      }
+      return;
+    }
+    partial_since_ns_ = 0;
+    auto h = l7::RecvHandoff(peer_fd_);
+    if (!h) {
+      spdlog::warn("f-l7's message did not read ({}); dropping the "
+                   "connection", h.error());
+      DropPeer();
+      return;
+    }
+    if (l7::IsHello(h->doc)) {
+      gateway_.Hello(std::move(*h), MonoNs());
+      return;
+    }
+    h->CloseAll();
+    return;
+  }
   std::array<char, kPeerProbe> buf{};
   ssize_t r = ::recv(peer_fd_, buf.data(), buf.size(), MSG_DONTWAIT);
   if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
