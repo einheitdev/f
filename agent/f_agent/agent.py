@@ -79,6 +79,10 @@ LOG = logging.getLogger("f-agent")
 # exists once this container's agent has brought fd to the cluster.
 READY_FILE = "/tmp/f-agent-ready"
 
+# The seconds between the loop's questions to fd, while versions with
+# rules by name wait, whether it started again (Agent.fd_started_again).
+L7_WATCH = 0.5
+
 # The pods' MTU when nothing says otherwise and the uplink is not known.
 DEFAULT_MTU = 1500
 
@@ -430,6 +434,9 @@ class Agent:
     # The epoch of fd's table generations l7_waits are numbered in
     # (status.l7_stale), None before fd said one.
     self.l7_epoch = None
+    # When the loop next asks fd whether it started again while
+    # versions wait (fd_started_again), monotonic.
+    self.next_l7_watch = 0.0
     # {(kind, name)}: the policies in force with rules by name, as the
     # last pass found them, which a handoff f-l7 refused leaves without
     # them; and {(kind, name): uid}, for the Events of l7_refusals.
@@ -1072,8 +1079,9 @@ class Agent:
     gen = node_status.l7_target(got)
     if gen is None:
       if again and self.l7_waits:
-        # fd started again and f-l7 is not connected to it yet: the
-        # next pass, a full one at the next --resync, waits again.
+        # fd started again and f-l7 has not said anything to it yet:
+        # the next pass, a full one, waits again, run once f-l7 has
+        # (fd_started_again) or at the next --resync.
         self.pending = True
       return
     if again:
@@ -1087,6 +1095,33 @@ class Agent:
     self.l7_epoch = epoch
     for key, dg in fresh.items():
       self.l7_waits[key] = (dg, gen)
+
+  def fd_started_again(self):
+    """Whether fd started again since the versions with rules by name
+    were last waited for, and f-l7 has since said what it holds of
+    what the new fd handed it (status.l7_target): fd asked at most
+    every L7_WATCH seconds while any version waits. The loop then runs
+    a full pass at once, which waits again in the new fd's numbering
+    (note_by_name), rather than at the next --resync. While fd answers
+    in another epoch /status says those versions pending; at rest the
+    loop asks fd nothing between passes, so it may not have seen fd go
+    at all, and a pass before f-l7 said anything to the new fd had
+    nothing to wait for. False while nothing waits, or fd does not say
+    its epoch or does not answer."""
+    call = getattr(self.fd, "call", None)
+    now = self.monotonic()
+    if not self.l7_waits or call is None or self.l7_epoch is None or (
+        now < self.next_l7_watch):
+      return False
+    self.next_l7_watch = now + L7_WATCH
+    try:
+      got = call("l7", timeout=1.0)
+    except (fdctl.FdUnreachable, fdctl.FdProtocolError):
+      return False
+    epoch = (node_status.l7_facts(got) or {}).get("epoch")
+    if epoch is None or epoch == self.l7_epoch:
+      return False
+    return node_status.l7_target(got) is not None
 
   def say_l7_refusals(self):
     """After a pass: each version with rules by name that f-l7 refused
@@ -1581,6 +1616,11 @@ class Agent:
       now = self.monotonic()
       due = (self.store.changed.is_set() or sig != last_sig
              or now >= next_resync)
+      if not due and self.fd_started_again():
+        # A full pass now, which waits again for what f-l7 holds.
+        LOG.info("l7: fd started again and f-l7 said what it holds of "
+                 "it: a full pass now")
+        self.settled, self.pending, due = None, True, True
       if not due:
         continue
       # Debounce a burst of events into one pass.

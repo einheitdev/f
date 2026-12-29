@@ -8,6 +8,9 @@ docs/observability.md.
 """
 
 import os
+import threading
+import time
+import types
 
 from f_agent import agent as agent_mod
 from f_agent import firewall
@@ -716,6 +719,117 @@ def test_the_agent_waits_again_once_fd_started_again(tmp_path):
   assert doc["firewall"]["enforced"] == []
   assert doc["firewall"]["refused"][0]["reason"].startswith(
     status.L7_REFUSED["handoff"])
+
+def waiting_agent(tmp_path):
+  """An agent whose FirewallPolicy by name waits for generation 2 of
+  fd's epoch OLD, on a clock of its own: (agent, fd, cluster, clock)."""
+  fd = L7Fd(generation=2, held=1)
+  fd.l7["handoff"]["table_sends"].update(epoch=OLD, told=True)
+  rec = make_reconciler(tmp_path, fd)
+  rec.config = translate.Config(node_name="n1", l7=True,
+                                table_dir=rec.config.table_dir)
+  args = agent_mod.build_parser().parse_args([
+    "--node-name", "n1", "--record-dir", str(tmp_path / "cni"),
+    "--state-dir", str(tmp_path / "agent")])
+  args.routes = False
+  args.cni_conf_dir = ""
+  args.ready_file = ""
+  clock = [100.0]
+  a = agent_mod.Agent(args, fd, None, rec, ids.Allocator(),
+                      monotonic=lambda: clock[0])
+  c = fw_cluster(tiktok())
+  a.once(c)
+  assert a.state.facts()["firewall"]["l7_epoch"] == OLD
+  return a, fd, c, clock
+
+# The loop asks fd, every L7_WATCH seconds while a version waits,
+# whether it started again, and says so once f-l7 has said what it
+# holds of the new one: the pass that waits again runs then, not at
+# the next --resync.
+def test_the_loop_sees_fd_started_again_once_f_l7_speaks(tmp_path):
+  a, fd, c, clock = waiting_agent(tmp_path)
+  asked = fd.asked
+  assert not a.fd_started_again()
+  assert fd.asked == asked + 1
+  # Asked again only L7_WATCH seconds later.
+  assert not a.fd_started_again()
+  assert fd.asked == asked + 1
+  # fd started again; f-l7 connected and said nothing yet.
+  fd.l7["handoff"]["table_sends"].update(generation=1, held=None,
+                                         epoch=NEW, told=False)
+  clock[0] += agent_mod.L7_WATCH
+  assert not a.fd_started_again()
+  # f-l7 said it holds generation 1.
+  fd.l7["handoff"]["table_sends"].update(held=1, told=True)
+  clock[0] += agent_mod.L7_WATCH / 2
+  assert not a.fd_started_again()
+  clock[0] += agent_mod.L7_WATCH / 2
+  assert a.fd_started_again()
+  # The pass waits again in the new numbering: nothing more to see.
+  a.once(c)
+  assert a.state.facts()["firewall"]["l7_epoch"] == NEW
+  clock[0] += agent_mod.L7_WATCH
+  assert not a.fd_started_again()
+
+def test_the_loop_sees_a_refused_handoff_of_a_new_fd_too(tmp_path):
+  a, fd, _c, clock = waiting_agent(tmp_path)
+  fd.l7["handoff"]["table_sends"].update(
+    generation=1, held=0, epoch=NEW, told=True,
+    refused=refusal("handoff", 1, 0))
+  clock[0] += agent_mod.L7_WATCH
+  assert a.fd_started_again()
+
+def test_the_loop_asks_fd_nothing_while_nothing_waits(tmp_path):
+  a, fd, _c, clock = waiting_agent(tmp_path)
+  a.l7_waits = {}
+  asked = fd.asked
+  clock[0] += agent_mod.L7_WATCH
+  assert not a.fd_started_again()
+  assert fd.asked == asked
+
+def test_the_loop_sees_nothing_of_an_fd_that_does_not_answer(tmp_path):
+  a, fd, _c, clock = waiting_agent(tmp_path)
+
+  def gone(_op, timeout=None):
+    raise agent_mod.fdctl.FdUnreachable("no socket")
+  fd.call = gone
+  clock[0] += agent_mod.L7_WATCH
+  assert not a.fd_started_again()
+  # An fd that says no epoch: none to compare.
+  a2, fd2, _c2, clock2 = waiting_agent(tmp_path / "2")
+  del fd2.l7["handoff"]["table_sends"]["epoch"]
+  clock2[0] += agent_mod.L7_WATCH
+  assert not a2.fd_started_again()
+
+def test_run_makes_a_full_pass_once_f_l7_speaks_to_a_new_fd(tmp_path):
+  """run() itself: at rest, with --resync an hour off, fd started
+  again and f-l7 said what it holds: a full pass at once."""
+  a, fd, _c, _clock = waiting_agent(tmp_path)
+  a.monotonic = time.monotonic
+  a.store = types.SimpleNamespace(changed=threading.Event(), generation=0)
+  a.args.debounce = 0.0
+  a.args.tick = 0.01
+  a.args.resync = 3600.0
+  seen = []
+
+  def step(_inputs):
+    seen.append((a.pending, a.settled))
+    if len(seen) == 1:
+      # At rest after the first pass; then fd starts again.
+      fd.l7["handoff"]["table_sends"].update(generation=1, held=1,
+                                             epoch=NEW, told=True)
+    else:
+      a.stop.set()
+    return "check"
+  a.step = step
+  a.settled = ("x",)
+  # Never waiting out the hour, should the pass not come.
+  guard = threading.Timer(5.0, a.stop.set)
+  guard.start()
+  a.run()
+  guard.cancel()
+  assert len(seen) == 2
+  assert seen[1] == (True, None)
 
 # fd not answering (stopped, or started again and not up yet): what
 # f-l7 holds is fd's to say, so a version with rules by name is
