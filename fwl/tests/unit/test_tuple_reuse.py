@@ -766,7 +766,7 @@ class TestTheUplinkKeepsATupleHeldHere:
     text = emitter.emit(_hook(analyzer.analyze(parser.parse(source)),
                               "tc_ingress"))
     assert "bpf_map_lookup_elem(&fwl_ep_addr4, &f->daddr) &&" in text
-    assert "bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip)) {" in text
+    assert "hep = bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip);" in text
     assert text.count("struct fwl_ep_key6 hk6") == 2
     moving = emitter.emit(_hook(_program(), "tc_ingress"))
     assert "hk6" not in moving
@@ -842,7 +842,192 @@ class TestTheUplinkKeepsATupleHeldHere:
       self, monkeypatch):
     TestTheCorpusIsNotVacuous._plant(
       monkeypatch, "_SVC_HOLD_SERVICE",
-      "               : fwl_svc_ct_held(&t) &&\n"
-      "                 (fresh || fwl_svc_ct_opened(&t))) {{\n",
-      "               : fresh && fwl_svc_ct_held(&t)) {{\n")
+      "               : (fwl_svc_ct_held(&t) &&\n"
+      "                  (fresh || fwl_svc_ct_opened(&t))) ||\n",
+      "               : (fresh && fwl_svc_ct_held(&t)) ||\n")
     TestTheCorpusIsNotVacuous._red_on_bpf(_UPLINK_KEPT[0])
+
+
+# The uplink asks the node's own sockets (`node_sockets:`), with no
+# conntrack: the Service flow's cases here, direct server return's in
+# 50_dsr.
+_SK_DROPPED = _cases("seq_uplink_sk_an_lb", "seq_uplink6_sk_an_lb")
+_SK_KEPT = _cases("seq_uplink_sk_a_kept", "seq_uplink6_sk_a_kept")
+_SK_LISTENER = _cases("pass_uplink_sk_a_listener", "pass_uplink6_sk_a_listener")
+_SK_UDP = _cases("pass_uplink_sk_a_tcp_socket", "pass_uplink6_sk_a_tcp_socket")
+_SK_POD = _cases("pass_uplink_sk_a_socket_at_a_pods_address")
+_DSR_DIR = _DIR.parent / "50_dsr"
+_DSR_SOCKET = _DSR_DIR / ("seq_a_dsr_syn_on_a_direct_connections_socket_is_"
+                          "dropped.pkt")
+_DSR_OTHER = _DSR_DIR / ("pass_a_dsr_syn_on_another_frontends_live_entry_is_"
+                         "dropped.pkt")
+_DSR_CT = _DSR_DIR / ("seq_a_dsr_syn_on_a_direct_connection_conntrack_holds_"
+                      "is_dropped.pkt")
+
+
+class TestTheUplinkAsksTheNodesSockets:
+  """A `snat_remote` zone that reads no conntrack drops a Service flow's
+  or a direct server return flow's SYN whose 4-tuple at the node's own
+  address a TCP socket of the node's owns (`bpf_skc_lookup_tcp`), and
+  only there: not for a listener, a UDP flow, or a pod's address."""
+
+  def test_the_cases_are_there(self):
+    assert len(_SK_DROPPED) == 2
+    assert len(_SK_KEPT) == 2
+    assert len(_SK_LISTENER) == 2
+    assert len(_SK_UDP) == 2
+    assert len(_SK_POD) == 1
+    for path in _SK_DROPPED + _SK_KEPT + [_DSR_SOCKET]:
+      case = pkt.load(path)
+      assert case.node_sockets and "conntrack" not in case.source_fw
+    for path in (_DSR_SOCKET, _DSR_OTHER, _DSR_CT):
+      assert path.exists(), path
+
+  def test_only_a_snat_remote_zone_looks_a_socket_up(self):
+    source = _SOURCE.replace(
+      "endpoints pods { services = services services6 = services6 }",
+      "endpoints pods { services = services services6 = services6 "
+      "source_check = off snat_remote = on }")
+    text = emitter.emit(_hook(analyzer.analyze(parser.parse(source)),
+                              "tc_ingress"))
+    assert text.count("bpf_skc_lookup_tcp(") == 2
+    assert "fwl_svc_sk_held(ctx, &t, fresh)" in text
+    assert "fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port," in text
+    assert text.count("#ifndef FWL_SVC_SK_HELD") == 2
+    moving = emitter.emit(_hook(_program(), "tc_ingress"))
+    assert "bpf_skc_lookup_tcp" not in moving
+
+  # The interpreter.
+
+  @pytest.mark.parametrize("path", _SK_DROPPED + _SK_KEPT + [_DSR_SOCKET],
+                           ids=lambda p: p.stem)
+  def test_an_interpreter_that_asks_no_socket_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_sk_held", lambda *a: False)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _SK_POD, ids=lambda p: p.stem)
+  def test_an_interpreter_asking_for_every_address_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_node", lambda *a, **k: True)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _SK_LISTENER, ids=lambda p: p.stem)
+  def test_an_interpreter_holding_a_listener_goes_red(
+      self, monkeypatch, path):
+    from fwl import node_sockets
+    monkeypatch.setattr(
+      node_sockets, "held",
+      lambda socks, c, cp, a, p: any(
+        s.local == node_sockets.ipaddress.ip_address(a)
+        and s.local_port == p for s in socks))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _SK_UDP, ids=lambda p: p.stem)
+  def test_an_interpreter_asking_for_a_udp_flow_goes_red(
+      self, monkeypatch, path):
+    from fwl import node_sockets
+    monkeypatch.setattr(
+      interpreter, "_svc_sk_held",
+      lambda state, t: node_sockets.held(state.sockets, t[0], t[2], t[1],
+                                         t[3]))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_where_dsr_takes_another_frontends_tuple_goes_red(
+      self, monkeypatch):
+    real = interpreter.service_lb.rev_held
+    calls = []
+    # Held nowhere in `dsr_in` (which names the entry's frontend), as
+    # the old program overwrote it.
+
+    def rev_held(proto, ent):
+      calls.append(ent)
+      return False if ent.dsr else real(proto, ent)
+    monkeypatch.setattr(interpreter.service_lb, "rev_held", rev_held)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_DSR_OTHER)))
+    assert statuses["interpreter"] == "fail", statuses
+    assert calls
+
+  def test_an_interpreter_where_dsr_reads_no_conntrack_goes_red(
+      self, monkeypatch):
+    monkeypatch.setattr(interpreter, "_svc_ct_held", lambda *a: False)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_DSR_CT)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  # The emitted program, under BPF_PROG_TEST_RUN.
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("which,cut,paths", [
+    ("_SVC_HOLD_SERVICE", "fwl_svc_sk_held(ctx, &t, fresh)",
+     [p for p in _SK_DROPPED + _SK_KEPT if "uplink6" not in p.stem]),
+    ("_SVC6_HOLD_SERVICE",
+     "fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port,\n"
+     "                                    fresh)",
+     [p for p in _SK_DROPPED + _SK_KEPT if "uplink6" in p.stem]),
+    ("_DSR_IN_TEMPLATE", "fwl_svc_sk_held(ctx, &t, 1)", [_DSR_SOCKET]),
+  ])
+  def test_a_program_that_asks_no_socket_fails_on_bpf(
+      self, monkeypatch, which, cut, paths):
+    TestTheCorpusIsNotVacuous._plant(monkeypatch, which, cut, "0")
+    for path in paths:
+      TestTheCorpusIsNotVacuous._red_on_bpf(path)
+
+  @_SKIP_NO_BPF
+  def test_a_program_asking_for_every_local_address_fails_on_bpf(
+      self, monkeypatch):
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, "_SVC_HOLD_SERVICE",
+      "hep->zone == 0x{zone_id:08X}u &&", "")
+    TestTheCorpusIsNotVacuous._red_on_bpf(_SK_POD[0])
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("which", ["_SVC_SK_HELD", "_SVC6_SK_HELD"])
+  def test_a_program_holding_a_listener_fails_on_bpf(
+      self, monkeypatch, which):
+    # The states' macros are defined once, by the first family's helper:
+    # each helper's own answer is planted.
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, which, "return fwl_svc_sk_state(state, fresh);",
+      "return fwl_svc_sk_state(state, fresh) || state == BPF_TCP_LISTEN;")
+    six = which == "_SVC6_SK_HELD"
+    path = next(p for p in _SK_LISTENER if ("uplink6" in p.stem) == six)
+    TestTheCorpusIsNotVacuous._red_on_bpf(path)
+
+  @_SKIP_NO_BPF
+  def test_a_program_asking_for_a_udp_flow_fails_on_bpf(self, monkeypatch):
+    # A TCP lookup made for a UDP flow finds the TCP socket on its
+    # addresses and ports.
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, "_SVC_HOLD_SERVICE",
+      "(proto == IPPROTO_TCP && hep->zone", "(hep->zone")
+    TestTheCorpusIsNotVacuous._red_on_bpf(
+      next(p for p in _SK_UDP if "uplink6" not in p.stem))
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("cut,paste,path", [
+    ("    if (have ? !ours && fwl_svc_held(proto, hl, now)\n"
+     "             : fwl_svc_ct_held(&t) ||",
+     "    if (have ? 0\n             : fwl_svc_ct_held(&t) ||", _DSR_OTHER),
+    ("             : fwl_svc_ct_held(&t) ||\n",
+     "             : 0 ||\n", _DSR_CT),
+  ], ids=["another_frontend", "conntrack"])
+  def test_a_dsr_program_that_takes_a_held_tuple_fails_on_bpf(
+      self, monkeypatch, cut, paste, path):
+    TestTheCorpusIsNotVacuous._plant(monkeypatch, "_DSR_IN_TEMPLATE", cut,
+                                     paste)
+    TestTheCorpusIsNotVacuous._red_on_bpf(path)
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _SK_DROPPED + [_DSR_SOCKET],
+                           ids=lambda p: p.stem)
+  def test_an_oracle_that_makes_no_socket_goes_red(self, monkeypatch,
+                                                   path):
+    # The seeding itself: without the sockets in the run's namespace the
+    # program finds none, and the BPF oracle disagrees.
+    from fwl import node_sockets
+    monkeypatch.setattr(node_sockets, "seed", lambda socks, run=None: [])
+    TestTheCorpusIsNotVacuous._red_on_bpf(path)

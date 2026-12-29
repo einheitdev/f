@@ -1,0 +1,95 @@
+name: "direct server return: a SYN another node sent to a backend at this node's own address, on a direct connection's socket, is dropped"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# A hostNetwork backend at the node's own address 172.18.0.4 port 29000
+# holds a direct connection from 203.0.113.5 port 51000 (the node's
+# socket of it, `node_sockets`); the uplink reads no conntrack. Another
+# node then sends a flow from that client port here with the client's
+# address and the option naming its frontend: `fwl_dsr_in` asks the
+# kernel for the socket before it records the flow's reverse entry,
+# finds it, and drops the SYN, counted `clash`, every time, so the
+# direct connection keeps its 4-tuple. From port 51001 it is accepted.
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table dsr_peers {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/dsr_peers.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on dsr = dsr_peers }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.1.20"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.4"
+    mac: "02:42:ac:12:00:04"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+node_sockets:
+  - {local: "172.18.0.4:29000", remote: "203.0.113.5:51000"}
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  services: ["172.18.0.3:30080/tcp=7", "172.18.0.3:30081/tcp=10"]
+  svc_backends: ["7/172.18.0.4:29000", "10/172.18.0.4:29000"]
+  dsr_peers: ["10.244.0.0/24", "172.18.0.3/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.4"
+
+sequence:
+  - name: "the flow's SYN from port 51000 is dropped"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.4", src_port=51000, dst_port=29000, syn=true, dsr="172.18.0.3:30080")
+    expected:
+      bpf_action: drop
+      service_stats: {clash: 1}
+      dsr_stats: {}
+  - name: "sent again, it is dropped again"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.4", src_port=51000, dst_port=29000, syn=true, dsr="172.18.0.3:30080")
+    expected:
+      bpf_action: drop
+      service_stats: {clash: 1}
+      dsr_stats: {}
+  - name: "from port 51001 it is accepted"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.4", src_port=51001, dst_port=29000, syn=true, dsr="172.18.0.3:30080")
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        dst_ip: "172.18.0.4"
+        src_port: 51001
+        ihl: 5
+        dsr: null
+      service_stats: {}
+      dsr_stats: {accepted: 1}

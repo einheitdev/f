@@ -323,6 +323,28 @@ table_data:
 socket_cgroups: [100, 200, 300]
 ```
 
+## `node_sockets` (since 0.19)
+
+A top-level key of a `hook: tc_ingress` case: the TCP sockets of the node's own network namespace as the case starts. A `snat_remote` zone (the uplink) asks the kernel whether one of them owns a 4-tuple before it gives a Service flow or a direct server return flow a backend at the node's own address (docs/FWL_V04_SPEC.md § Services, "A 4-tuple two flows would share"), so what it finds is the namespace's, not a map's, and the case says what is there. Without the key there are none. Each entry is a mapping:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `local` | `"<IPv4>:<port>"` or `"[<IPv6>]:<port>"` | (required) | The socket's own address and port: the node's side. |
+| `remote` | the same form, the same family | (required for `established`) | The peer's address and port. A listener has none. |
+| `state` | `established` or `listen` | `established` | An established socket owns its 4-tuple; a listener owns none (the kernel's lookup finds it for every client of its address and port). |
+| `proto` | `tcp` | `tcp` | Only TCP sockets are seeded, and only TCP is looked up. |
+
+```yaml
+hook: tc_ingress
+node_sockets:
+  - {local: "172.18.0.3:29000", remote: "203.0.113.5:51000"}
+  - {local: "[fc00:f853:ccd:e793::3]:29000", state: listen}
+```
+
+The sockets do not change during a case, a sequence included: no oracle delivers a packet to the stack, so no step opens or closes one. The interpreter reads the list (`fwl/fwl/node_sockets.py`, `held`). The BPF oracles make each socket in a network namespace of the run's own, the one `BPF_PROG_TEST_RUN` (and the XDP NodePort oracle's chains) run in, where the program's `bpf_skc_lookup_tcp` looks: an established socket in TCP repair mode, which sets it ESTABLISHED with the 4-tuple given and sends nothing, bound with `IP_TRANSPARENT` to an address no interface of the namespace has; a listener bound the same way. A socket's `connect` needs a route to its remote, so a dummy device carries one per remote while the sockets are made and is deleted before the run. An object that looks a socket up runs in a namespace of its own whether the case seeds any or not, so the answer never depends on the sockets of the process running the oracles. Making them needs CAP_NET_ADMIN, which every BPF oracle's root has. The plain run and the XDP NodePort oracle make them; a single-packet case the topology, endpoint, tunnel or L3 device oracle runs fails if it names them.
+
+Validation errors: `node_sockets` on a case of another hook; an entry that is not a mapping, has another key, names another protocol or state, a listener with a `remote`, an established socket without one, an address that does not parse (an IPv6 one not in brackets, an IPv4 one in them), a port outside 1 to 65535, `local` and `remote` of two families, or one socket twice.
+
 ## Schema (delta from v0.1)
 
 The JSON-schema sketch from v0.1 grows two additions inside the

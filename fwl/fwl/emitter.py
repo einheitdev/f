@@ -4643,14 +4643,19 @@ _SVC_HOLD_NEW = """\
 
 # A Service flow to a backend here that opens on a tuple another live
 # flow holds: another frontend's recorded one, or, with no entry, a
-# direct one the node's conntrack has -- any that has not closed for a
-# backend just chosen; for a backend the flow kept (its `fwl_svc_fwd`
-# entry outlived its reverse entry, which a direct flow took once the
-# flow ended), one established past its SYN, as the flow's own SYN sent
-# again never is.
+# direct one -- one the node's conntrack has, where the object reads
+# it, or, for a backend at the node's own address (an address `fd`
+# recorded for this zone: the node's, a hostNetwork pod's), a TCP socket
+# of the node's that owns the tuple (`fwl_svc_sk_held`), which needs no
+# conntrack. Held is any that has not closed for a backend just chosen;
+# for a backend the flow kept (its `fwl_svc_fwd` entry outlived its
+# reverse entry, which a direct flow took once the flow ended), one
+# established past its SYN, as the flow's own SYN sent again never is.
 _SVC_HOLD_SERVICE = """\
-    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp)) &&
-        bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip)) {{
+    struct fwl_ep_addr *hep = 0;
+    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp)))
+      hep = bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip);
+    if (hep) {{
       struct fwl_svc_flow t = {{}};
       t.saddr = f.saddr;
       t.daddr = be.ip;
@@ -4658,8 +4663,10 @@ _SVC_HOLD_SERVICE = """\
       t.dport = be.port;
       t.proto = proto;
       if (have ? !ours && fwl_svc_held(proto, hl, now)
-               : fwl_svc_ct_held(&t) &&
-                 (fresh || fwl_svc_ct_opened(&t))) {{
+               : (fwl_svc_ct_held(&t) &&
+                  (fresh || fwl_svc_ct_opened(&t))) ||
+                 (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
+                  fwl_svc_sk_held(ctx, &t, fresh))) {{
         fwl_svc_stat(FWL_SVC_STAT_CLASH);
         return XDP_DROP;
       }}
@@ -4683,15 +4690,89 @@ _SVC6_HOLD_SERVICE = """\
     if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
       struct fwl_ep_key6 hk6 = {{}};
       __builtin_memcpy(hk6.addr, be.ip, 16);
-      if (bpf_map_lookup_elem(&fwl_ep_addr6, &hk6) &&
+      struct fwl_ep_addr *hep = bpf_map_lookup_elem(&fwl_ep_addr6, &hk6);
+      if (hep &&
           (have ? !ours && fwl_svc_held(proto, hl, now)
-                : fwl_svc6_ct_held(f->saddr, be.ip, out, be.port, proto) &&
-                  (fresh || fwl_svc6_ct_opened(f->saddr, be.ip, out,
-                                               be.port, proto)))) {{
+                : (fwl_svc6_ct_held(f->saddr, be.ip, out, be.port, proto) &&
+                   (fresh || fwl_svc6_ct_opened(f->saddr, be.ip, out,
+                                                be.port, proto))) ||
+                  (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
+                   fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port,
+                                    fresh)))) {{
         fwl_svc_stat(FWL_SVC_STAT_CLASH);
         return XDP_DROP;
       }}
     }}
+"""
+
+# Whether a TCP socket of the node's own network namespace owns 4-tuple
+# `t` (the client to the backend, as it would arrive): a direct
+# connection to the node's own address, which a `snat_remote` zone knows
+# of without conntrack. `bpf_skc_lookup_tcp` finds an established socket,
+# a request socket (a connection the node is still answering) or a
+# TIME_WAIT one, and with none of them, a listener at the address and
+# port (Linux 5.2, tc and XDP alike). A listener owns no 4-tuple, a
+# TIME_WAIT socket takes a new SYN itself, and one past both FINs is
+# over; every other state holds the tuple while its connection lives
+# (`fresh`, a backend just chosen), or, for a backend the flow kept, the
+# states past the opening (as `fwl_svc_ct_opened`).
+_SVC_SK_STATES = """\
+#ifndef FWL_SVC_SK_HELD
+#define FWL_SVC_SK_OPENED                                          \\
+  ((1u << BPF_TCP_ESTABLISHED) | (1u << BPF_TCP_FIN_WAIT1) |       \\
+   (1u << BPF_TCP_FIN_WAIT2) | (1u << BPF_TCP_CLOSE_WAIT))
+#define FWL_SVC_SK_HELD                                            \\
+  (FWL_SVC_SK_OPENED | (1u << BPF_TCP_SYN_SENT) |                  \\
+   (1u << BPF_TCP_SYN_RECV) | (1u << BPF_TCP_NEW_SYN_RECV))
+
+// Whether a socket in TCP state `state` holds its 4-tuple against a new
+// flow's SYN: `fresh`, any state of a live connection; else past its SYN.
+static __always_inline int fwl_svc_sk_state(__u32 state, int fresh) {{
+  return state < 32 &&
+         (((fresh ? FWL_SVC_SK_HELD : FWL_SVC_SK_OPENED) >> state) & 1);
+}}
+#endif
+"""
+
+_SVC_SK_HELD = _SVC_SK_STATES + """\
+// Whether a TCP socket of the node's owns `t`, the client to the
+// backend as it would arrive (see FWL_SVC_SK_HELD).
+static __always_inline int fwl_svc_sk_held(struct __sk_buff *ctx,
+                                           const struct fwl_svc_flow *t,
+                                           int fresh) {{
+  struct bpf_sock_tuple st = {{}};
+  st.ipv4.saddr = t->saddr;
+  st.ipv4.daddr = t->daddr;
+  st.ipv4.sport = t->sport;
+  st.ipv4.dport = t->dport;
+  struct bpf_sock *sk = bpf_skc_lookup_tcp(ctx, &st, sizeof(st.ipv4),
+                                           BPF_F_CURRENT_NETNS, 0);
+  if (!sk) return 0;
+  __u32 state = sk->state;
+  bpf_sk_release(sk);
+  return fwl_svc_sk_state(state, fresh);
+}}
+"""
+
+_SVC6_SK_HELD = _SVC_SK_STATES + """\
+// fwl_svc_sk_held for IPv6: client `c` port `cp` to backend `b` port
+// `bp`.
+static __always_inline int fwl_svc6_sk_held(struct __sk_buff *ctx,
+                                            const __be32 *c,
+                                            const __be32 *b, __be16 cp,
+                                            __be16 bp, int fresh) {{
+  struct bpf_sock_tuple st = {{}};
+  __builtin_memcpy(st.ipv6.saddr, c, 16);
+  __builtin_memcpy(st.ipv6.daddr, b, 16);
+  st.ipv6.sport = cp;
+  st.ipv6.dport = bp;
+  struct bpf_sock *sk = bpf_skc_lookup_tcp(ctx, &st, sizeof(st.ipv6),
+                                           BPF_F_CURRENT_NETNS, 0);
+  if (!sk) return 0;
+  __u32 state = sk->state;
+  bpf_sk_release(sk);
+  return fwl_svc_sk_state(state, fresh);
+}}
 """
 
 _SVC6_CT_NONE = """\
@@ -4719,6 +4800,7 @@ def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
     "port_map": SVC6_PORT_MAP if v6 else SVC_PORT_MAP,
     "rev_map": SVC6_REV_MAP if v6 else SVC_REV_MAP,
     "life_map": SVC6_LIFE_MAP if v6 else SVC_LIFE_MAP,
+    "zone_id": log_abi.zone_id(e.name),
   }
   fins = CT_FIN_FORWARD | CT_FIN_REVERSE
   if v6:
@@ -4734,6 +4816,7 @@ def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
   if e.snat_remote:
     hold_new, hold_service = ((_SVC6_HOLD_NEW, _SVC6_HOLD_SERVICE) if v6
                               else (_SVC_HOLD_NEW, _SVC_HOLD_SERVICE))
+    held += (_SVC6_SK_HELD if v6 else _SVC_SK_HELD).format()
     return {"ct_held": held, "move_kept": "",
             "move_new": hold_new.format(**names),
             "move_service": hold_service.format(**names)}
@@ -4767,6 +4850,9 @@ def _svc_format(e: ast.EndpointsDecl,
     "remote_mark": (SVC_REMOTE_MARK + (SVC_DSR_MARK if e.dsr else "")
                     if e.snat_remote else ""),
     "dsr_direct": SVC_DSR_DIRECT if e.dsr is not None else "",
+    # The zone's own addresses are the node's: `fwl_dsr_in` looks a
+    # socket up there only.
+    "zone_id": log_abi.zone_id(e.name),
     # A pod is refused with ICMP, handed back into it. The uplink (a
     # NodePort, `snat_remote`) still drops: there is no peer to hand a
     # frame to, and sending one out would meet the uplink's egress.
@@ -6601,7 +6687,8 @@ static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
   }}
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
 {origin_check}
-  if (!bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{
+  struct fwl_ep_addr *dep = bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr);
+  if (!dep) {{
     fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
     return XDP_DROP;
   }}
@@ -6628,6 +6715,29 @@ static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
       !(live && proto == IPPROTO_TCP)) {{
     fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
     return XDP_DROP;
+  }}
+  // A flow that opens (a SYN, a datagram) on a 4-tuple another live
+  // flow holds here is dropped, counted `clash`, and the older keeps it,
+  // as at the frontend's own uplink: another frontend's live entry, or
+  // with no entry, a direct connection -- conntrack's, where the object
+  // reads it, or a TCP socket of the node's at its own address.
+  if (!live && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
+    int ours = have && have->addr == want.addr &&
+               have->port == want.port && have->flags == want.flags;
+    struct fwl_svc_flow t = {{}};
+    t.saddr = f.saddr;
+    t.daddr = f.daddr;
+    t.sport = f.sport;
+    t.dport = f.dport;
+    t.proto = proto;
+    if (have ? !ours && fwl_svc_held(proto, hl, now)
+             : fwl_svc_ct_held(&t) ||
+               (proto == IPPROTO_TCP && dep &&
+                dep->zone == 0x{zone_id:08X}u &&
+                fwl_svc_sk_held(ctx, &t, 1))) {{
+      fwl_svc_stat(FWL_SVC_STAT_CLASH);
+      return XDP_DROP;
+    }}
   }}
   if (live) {{
     fwl_svc_touch(&{life_map}, &rk, hl, shows, now);

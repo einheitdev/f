@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 
 from . import ast
+from . import node_sockets
 from . import service_lb
 from . import table_entries
 from . import endpoint_addrs as ep_addrs
@@ -173,6 +174,11 @@ class PktCase:
   # with no socket. Also in each packet's fields as `cgroups`, which the
   # interpreter reads.
   socket_cgroups: tuple | None = None
+  # `node_sockets` (PKT_V02_SPEC.md § node_sockets): the TCP sockets of
+  # the node's own network namespace as the case starts, which a
+  # `snat_remote` zone looks up (`node_sockets.NodeSocket`). The BPF
+  # oracles make them in the namespace the run is in.
+  node_sockets: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -1813,6 +1819,8 @@ _TOP_LEVEL_KEYS = frozenset({
   # The cgroups of the socket that sent the case's packets, which
   # `pkt.cgroup` reads.
   "socket_cgroups",
+  # The node's own TCP sockets, which the uplink looks a 4-tuple up in.
+  "node_sockets",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -2554,6 +2562,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     affinity_seed=_parse_affinity_seed(doc),
     ports_seed=_parse_ports_seed(doc),
     socket_cgroups=_with_cgroups(doc, [st.packet for st in steps]),
+    node_sockets=_parse_node_sockets(doc),
   )
 
 
@@ -3046,7 +3055,18 @@ def load(path: Path, source_fw: str | None = None) -> PktCase:
     tunnel_key=tunnel_key,
     carried_ident=carried,
     socket_cgroups=_with_cgroups(doc, [packet]),
+    node_sockets=_parse_node_sockets(doc),
   )
+
+
+def _parse_node_sockets(doc: dict) -> tuple:
+  """`node_sockets`: the node's own TCP sockets as the case starts, for
+  a `hook: tc_ingress` case (the uplink's translation reads them)."""
+  raw = doc.get("node_sockets")
+  if raw is not None and _parse_hook(doc) != "tc_ingress":
+    raise ValueError("node_sockets are what a zone's @tc_ingress "
+                     "translation looks up: a hook: tc_ingress case")
+  return node_sockets.parse(raw)
 
 
 def _parse_socket_cgroups(doc: dict) -> tuple | None:

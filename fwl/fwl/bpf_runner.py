@@ -29,6 +29,7 @@ from pathlib import Path
 from . import drop_abi
 from . import flow_abi
 from . import log_abi
+from . import node_sockets
 from . import verdict_abi
 from .interpreter import DropEvent, FlowRecord, XdpAction
 
@@ -372,6 +373,7 @@ def run_full(
   has_log: bool = False,
   netns_setup: list[list[str]] | None = None,
   mark: int | None = None,
+  sockets: tuple = (),
 ) -> RunResult:
   """Compile, load, and run `c_source` against `packet`.
 
@@ -388,6 +390,11 @@ def run_full(
   `mark`, for a tc object, is the skb mark the run starts with (the
   stamp a tunnel's decapsulation leaves, § Encapsulation); the mark
   the program left is `RunResult.mark_out`.
+
+  An object that looks a socket up (`looks_sockets_up`) runs in a
+  network namespace of its own too, holding only `sockets`, the case's
+  `node_sockets` (`node_sockets.seed`): in the caller's, it would find
+  whatever sockets this process has open.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -399,8 +406,10 @@ def run_full(
   with compile_c(c_source) as result:
     args = (result.obj_path, packet, map_init or {}, counter_slots,
             has_log, mark)
-    if netns_setup is not None or asks_the_fib(c_source):
-      return in_private_netns(_load_and_run, args, netns_setup or [])
+    if (netns_setup is not None or asks_the_fib(c_source)
+        or looks_sockets_up(c_source) or sockets):
+      return in_private_netns(_load_and_run, args, netns_setup or [],
+                              sockets)
     return _load_and_run(*args)
 
 
@@ -410,11 +419,20 @@ def asks_the_fib(c_source: str) -> bool:
   return 'SEC("tc")' in c_source and "bpf_fib_lookup(" in c_source
 
 
-def in_private_netns(fn, args: tuple, setup: list[list[str]]):
+def looks_sockets_up(c_source: str) -> bool:
+  """Whether an object asks the kernel for a socket (`fwl_svc_sk_held`),
+  whose answer is the namespace the run is in."""
+  return "bpf_skc_lookup_tcp(" in c_source
+
+
+def in_private_netns(fn, args: tuple, setup: list[list[str]],
+                     sockets: tuple = ()):
   """Run `fn(*args)` in a child process in a new network namespace.
 
-  The child runs each `setup` command first. Its result (or exception)
-  comes back pickled over a pipe; the caller's namespace is untouched.
+  The child runs each `setup` command first, then makes `sockets`
+  (`node_sockets.seed`), which stay open until `fn` returns. Its result
+  (or exception) comes back pickled over a pipe; the caller's namespace
+  is untouched.
   """
   import pickle
   r, w = os.pipe()
@@ -425,7 +443,10 @@ def in_private_netns(fn, args: tuple, setup: list[list[str]]):
       os.unshare(os.CLONE_NEWNET)
       for cmd in setup:
         subprocess.run(cmd, check=True, capture_output=True)
+      held = node_sockets.seed(sockets)
       out = ("ok", fn(*args))
+      for sk in held:
+        sk.close()
     except BaseException as exc:  # pylint: disable=broad-except
       out = ("err", RuntimeError(f"in a private netns: {exc!r}"))
     try:
@@ -457,6 +478,7 @@ def run_sequence(
   shared: frozenset[str] = frozenset(),
   step_cpus: list[int] | None = None,
   l3_hooks: list[str] | None = None,
+  sockets: tuple = (),
 ) -> list[RunResult]:
   """Compile + load `c_source` once and run each packet in order.
 
@@ -494,6 +516,8 @@ def run_sequence(
   namespace (`l3_oracle.Device`) and each packet, its IP datagram, runs
   through the kernel there instead of BPF_PROG_TEST_RUN, which shows a
   tc program nothing but Ethernet frames.
+
+  `sockets`, and an object that looks sockets up, as in `run_full`.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -513,8 +537,9 @@ def run_sequence(
             step_map_ops, None, step_objects, shared, real_cpus, l3_hooks)
     # As `run_full`: a FIB lookup reads the namespace the run is in; and
     # an L3 device is made in one of the run's own.
-    if l3_hooks or any(asks_the_fib(src) for src in sources):
-      return in_private_netns(_load_and_run_seq, args, [])
+    if l3_hooks or sockets or any(
+        asks_the_fib(src) or looks_sockets_up(src) for src in sources):
+      return in_private_netns(_load_and_run_seq, args, [], sockets)
     return _load_and_run_seq(*args)
 
 

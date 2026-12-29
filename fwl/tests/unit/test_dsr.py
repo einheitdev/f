@@ -377,7 +377,7 @@ class TestTheCorpusIsNotVacuous:
     # A backend on any node accepted.
     ("pass_an_option_for_a_backend_on_another_node_is_refused",
      "_DSR_IN_TEMPLATE",
-     "if (!bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{", "if (0) {{"),
+     "if (!dep) {{", "if (0) {{"),
     # Any address and port accepted as a frontend.
     ("pass_an_option_naming_no_frontend_is_refused",
      "_DSR_IN_TEMPLATE",

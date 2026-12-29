@@ -1,0 +1,67 @@
+name: "on the uplink, a TCP socket holds no UDP flow: a LoadBalancer query to a backend at the node's own address is translated"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# Only TCP sockets are looked up: a UDP server's socket is most often
+# not connected, so it owns no 4-tuple a lookup could find, and a TCP
+# socket on the same addresses and ports is another protocol's.
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+node_sockets:
+  - {local: "172.18.0.3:5353", remote: "203.0.113.5:51000"}
+table_data:
+  cluster: ["10.244.0.0/16", "172.18.0.0/16"]
+  services: ["172.18.255.200:53/udp=7"]
+  svc_backends: ["7/172.18.0.3:5353"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+test_packet:
+  builder: udp(src_ip="203.0.113.5", dst_ip="172.18.255.200", src_port=51000, dst_port=53)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "172.18.0.3"
+    dst_port: 5353
+    src_port: 51000
+  service_stats: {translated: 1, selected: 1}

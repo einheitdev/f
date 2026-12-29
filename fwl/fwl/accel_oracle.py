@@ -298,11 +298,13 @@ def run(ingress_src: str, egress_src: str, accel_src: str,
         packets: list[bytes], map_init: dict,
         step_map_ops: list | None = None,
         egress_steps: frozenset = frozenset(),
+        sockets: tuple = (),
         ) -> tuple[list[Step], list[Step]]:
   """Compile the zone's three objects and run `packets` through the tc
   chain and the XDP chain in the routed namespace; both chains' steps.
   The steps numbered (from 0) in `egress_steps` leave by the uplink and
-  run its @tc_egress object alone, in both chains.
+  run its @tc_egress object alone, in both chains. `sockets` are the
+  case's `node_sockets`, made in the namespace.
 
   Raises BpfUnavailable without the privilege to load BPF."""
   if not bpf_runner._can_load_bpf() or not bpf_runner.can_build_netns():
@@ -314,7 +316,7 @@ def run(ingress_src: str, egress_src: str, accel_src: str,
              for s in sources]
     return bpf_runner.in_private_netns(
       _both, (paths, sources, packets, map_init, step_map_ops,
-              frozenset(egress_steps)), SETUP)
+              frozenset(egress_steps)), SETUP, sockets)
 
 
 def compare(tc: list[Step], xdp: list[Step], decode) -> str | None:

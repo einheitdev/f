@@ -194,7 +194,8 @@ def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
   fwd, rev = case.service_seed
   aff = {k: dataclasses.replace(v) for k, v in case.affinity_seed.items()}
   return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev), aff=aff,
-                                  ports=dict(case.ports_seed))
+                                  ports=dict(case.ports_seed),
+                                  sockets=case.node_sockets)
 
 
 # The affinity maps, by family: an IPv4 client's entries go to the
@@ -1190,6 +1191,13 @@ def _bpf_oracle(
   if masq is not None or (tun is not None
                           and case.hook == ast.HOOK_TC_EGRESS):
     map_init.update(_endpoint_addr_map_init(c_source, endpoints))
+  if case.node_sockets and (l3 is not None or tun is not None
+                            or (endpoints and masq is None)
+                            or case.topology is not None):
+    # Only the plain run makes them (`bpf_runner.run_full`).
+    return OracleResult("bpf", "fail",
+                        "node_sockets are made for the plain test run of "
+                        "a translating zone, not this oracle's")
   try:
     if l3 is not None:
       # An L3 device's packet exists only on a real one (`l3_oracle`).
@@ -1233,7 +1241,8 @@ def _bpf_oracle(
         # A mark of 0 read back is "no stamp", the same as the input.
         mark = 0
       result = bpf_runner.run_full(
-        c_source, case.packet.raw, map_init, n_slots, has_log, mark=mark
+        c_source, case.packet.raw, map_init, n_slots, has_log, mark=mark,
+        sockets=case.node_sockets,
       )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -2038,7 +2047,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       step_map_ops=step_ops, others=others, step_objects=step_objects,
       shared=_shared_maps(c_source, others),
       step_cpus=[step.cpu for step in case.sequence],
-      l3_hooks=l3_hooks,
+      l3_hooks=l3_hooks, sockets=case.node_sockets,
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -2579,7 +2588,8 @@ def xdp_nodeport_oracle(case: pkt.PktCase) -> OracleResult | None:
     wants = [case.expected.get("xdp")]
   try:
     tc, xdp = accel_oracle.run(ingress_src, egress_src, accel_src,
-                               packets, map_init, step_ops, egress_steps)
+                               packets, map_init, step_ops, egress_steps,
+                               case.node_sockets)
   except bpf_runner.BpfUnavailable as exc:
     try:
       bpf_runner.check_compiles(accel_src)
