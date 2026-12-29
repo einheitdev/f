@@ -3,6 +3,7 @@
 import argparse
 import pathlib
 import sys
+import time
 
 import pytest
 import yaml
@@ -417,10 +418,11 @@ def test_l25_runs_in_the_encrypted_shapes_alone():
                            node_only=False, encryption="none")
     vars(a).update(kw)
     return kind_l7.expected_results(a)
-  assert n() == 25 and n(encryption="wireguard") == 26
+  assert n() == 26 and n(encryption="wireguard") == 27
   assert n(node_only=True) == 6
   assert n(node_only=True, encryption="wireguard") == 7
-  assert n(names_only=True) == 1 and n(refusal_only=True) == 1
+  # L26 and L27 together.
+  assert n(names_only=True) == 1 and n(refusal_only=True) == 2
 
 # --- L26: f-l7 refusing what fd sends it --------------------------------------
 
@@ -454,3 +456,45 @@ def test_l26_reads_the_refusal_f_l7_put_in_status():
   assert kind_l7.l7_refused_row({"firewall": {"refused": [
     {"name": "l7-bound", "reason": "fd refused to load it"}]}},
                                 "l7-bound") is None
+
+# --- L27: f-l7 and fd started again while f-l7 refuses -----------------------
+
+def l27_doc(state, up=True, connected=True, epoch="e1"):
+  """An agent's /status document with l7-bound `state` (enforced or
+  refused by f-l7) and fd's f-l7 facts."""
+  fw = {"enforced": [], "pending": [], "refused": [], "digests": {}}
+  if state == "enforced":
+    fw["enforced"], fw["digests"] = ["l7-bound"], {"l7-bound": "d"}
+  elif state == "refused":
+    fw["refused"] = [{"name": "l7-bound", "state": "refused",
+                      "reason": "f-l7 refused the node's tables with it"}]
+  return {"firewall": fw, "fd": {"up": up, "l7": {
+    "connected": connected, "state": "up", "epoch": epoch, "told": True,
+    "generation": 3, "held": 2, "refused": {"what": "tables"}}}}
+
+def test_l27_samples_say_the_state_and_what_fd_said():
+  x = kind_l7.bound_sample("n1", l27_doc("refused"), time.time())
+  assert x["state"] == "refused" and x["fd_up"] and x["connected"]
+  assert x["epoch"] == "e1" and x["refused"] == "tables"
+  assert kind_l7.bound_sample("n1", {}, time.time())["state"] == "unread"
+  assert kind_l7.bound_state(l27_doc("enforced")) == "enforced"
+  assert kind_l7.bound_state(l27_doc("none")) == "absent"
+
+def test_l27_judges_only_what_fd_and_f_l7_said():
+  t = time.time()
+  samples = [kind_l7.bound_sample(n, d, t) for n, d in (
+    ("a", l27_doc("refused")),
+    # f-l7 gone, or fd: the fail mode, or nothing known; not judged.
+    ("a", l27_doc("enforced", connected=False)),
+    ("a", l27_doc("enforced", up=False)),
+    ("a", l27_doc("refused", epoch="e2")),
+    ("b", l27_doc("refused")))]
+  bad, seen = kind_l7.judge_restart(samples, "enforced")
+  assert bad == []
+  assert seen == {"a": ["refused", "enforced", "refused"],
+                  "b": ["refused"]}
+  assert kind_l7.restart_epochs(samples) == {"a": ["e1", "e2"],
+                                             "b": ["e1"]}
+  samples.append(kind_l7.bound_sample("b", l27_doc("enforced"), t))
+  bad, _seen = kind_l7.judge_restart(samples, "enforced")
+  assert [x["node"] for x in bad] == ["b"]

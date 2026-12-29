@@ -257,6 +257,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -2851,6 +2852,121 @@ def await_bound(run, doc, want, words="", timeout=300):
   return {"took": round(time.time() - t0, 1),
           "states": {n: state(d) for n, d in agent_status(run).items()}}
 
+def bound_state(doc):
+  """L27: l7-bound's state in an agent's /status document: `refused`
+  when f-l7's refusal put it there, else as fact_state says it."""
+  if l7_refused_row(doc, "l7-bound"):
+    return "refused"
+  return fact_state(doc, "firewall", "l7-bound")
+
+def bound_sample(node, doc, t0):
+  """One node's sample of L27: when, l7-bound's state, and what the
+  agent's /status said of fd and f-l7 (fd answering, f-l7 connected,
+  fd's epoch, whether f-l7 said anything since it connected, what it
+  refused)."""
+  fd = doc.get("fd") or {}
+  l7 = fd.get("l7") or {}
+  return {"t": round(time.time() - t0, 1), "node": node,
+          "state": bound_state(doc) if doc else "unread",
+          "fd_up": fd.get("up"), "connected": l7.get("connected"),
+          "state_l7": l7.get("state"), "epoch": l7.get("epoch"),
+          "told": l7.get("told"), "generation": l7.get("generation"),
+          "held": l7.get("held"),
+          "refused": (l7.get("refused") or {}).get("what")}
+
+class BoundWatch:
+  """Every node's /status sampled in a thread, as fast as kubectl
+  answers (about a round a second), while L27 restarts fd or f-l7."""
+
+  def __init__(self, run):
+    self.run, self.samples, self.t0 = run, [], time.time()
+    self._stop = threading.Event()
+    self._thread = threading.Thread(target=self._loop, daemon=True)
+
+  def _loop(self):
+    while not self._stop.is_set():
+      try:
+        docs = agent_status(self.run)
+      except Exception:  # noqa: BLE001 - a round lost, the next one read
+        continue
+      self.samples += [bound_sample(n, d, self.t0) for n, d in docs.items()]
+
+  def __enter__(self):
+    self._thread.start()
+    return self
+
+  def __exit__(self, *exc):
+    self._stop.set()
+    self._thread.join(timeout=60)
+
+def restart_l7(run):
+  """f-l7 killed (SIGTERM to its container's PID 1) in every f pod, and
+  its container running again: not Ready, as one that refuses the
+  handoff it is given holds no ruleset."""
+  before = {}
+  for p in f_pods(run).values():
+    name = p["metadata"]["name"]
+    st = {c["name"]: c for c in p["status"]["containerStatuses"]}
+    before[name] = st["l7"]["restartCount"]
+    run.k("exec", "-n", "kube-system", name, "-c", "l7", "--", "sh", "-c",
+          "kill -TERM 1", check=False)
+
+  def back():
+    for p in f_pods(run).values():
+      st = {c["name"]: c for c in p["status"]["containerStatuses"]}["l7"]
+      if st["restartCount"] <= before.get(p["metadata"]["name"], 0) or (
+          "running" not in (st.get("state") or {})):
+        return False
+    return True
+  base.wait("f-l7 restarted on every node", back, timeout=180, every=1)
+
+def watched_restart(run, container, want, settle=180):
+  """L27: `container` (fd or l7) restarted on every node while every
+  node's /status is sampled, until each has said l7-bound `want` three
+  rounds running: (samples, seconds to settle, or None)."""
+  with BoundWatch(run) as w:
+    time.sleep(2)
+    t = time.time()
+    if container == "fd":
+      base.restart(run, "fd")
+    else:
+      restart_l7(run)
+
+    def settled():
+      nodes = {x["node"] for x in w.samples}
+      return nodes and all(
+        [x["state"] for x in w.samples if x["node"] == n][-3:]
+        == [want] * 3 for n in nodes)
+    try:
+      base.wait(f"l7-bound {want} on every node again", settled,
+                timeout=settle, every=1)
+      took = round(time.time() - t, 1)
+    except RuntimeError:
+      took = None
+  return w.samples, took
+
+def judge_restart(samples, never):
+  """L27: the samples where l7-bound was `never` while fd answered and
+  said f-l7 connected (what f-l7 said stood: not the fail mode of an
+  f-l7 gone, nor fd gone); and the states seen, by node, in order."""
+  bad = [x for x in samples if x["state"] == never and x["fd_up"]
+         and x["connected"]]
+  seen = {}
+  for x in samples:
+    run_ = seen.setdefault(x["node"], [])
+    if not run_ or run_[-1] != x["state"]:
+      run_.append(x["state"])
+  return bad, seen
+
+def restart_epochs(samples):
+  """node -> the epochs fd said, in order, None-less."""
+  out = {}
+  for x in samples:
+    e = x["epoch"]
+    if e and (not out.get(x["node"]) or out[x["node"]][-1] != e):
+      out.setdefault(x["node"], []).append(e)
+  return out
+
 def refusal_scenario(run, results, nodes, web):
   """L26: f-l7 refusing what fd sends it, said, and taken after all.
   f-l7's --max-table-entries set a little past what every node's f-l7
@@ -2860,10 +2976,27 @@ def refusal_scenario(run, results, nodes, web):
   tables), and back within it by a table write alone (f-l7 tries the
   refused ruleset again with the tables, and takes it)."""
   w4 = web["l7-web"][0]
-  steps, checks = {}, []
+  steps, checks, restarts = {}, [], []
 
   def check(label, ok, detail=""):
     checks.append((label, bool(ok), detail))
+
+  def restarted(container, want, never):
+    """L27: `container` restarted on every node while l7-bound is
+    `want`: never `never` while fd and f-l7 said otherwise, and `want`
+    again on every node."""
+    samples, took = watched_restart(run, container, want)
+    bad, seen = judge_restart(samples, never)
+    detail = {"took": took, "seen": seen, "bad": bad[:3]}
+    ok = not bad and took is not None
+    if container == "fd":
+      epochs = restart_epochs(samples)
+      detail["epochs"] = {n: len(e) for n, e in epochs.items()}
+      # An fd that says its epoch says another once started again.
+      ok &= all(len(e) >= 2 for e in epochs.values())
+    restarts.append((f"{'fd' if container == 'fd' else 'f-l7'} "
+                     f"restarted while {want}", ok, detail))
+    return samples
 
   def plain(sni):
     return [hello(run, f"plain-{i}", w4, 4, sni)[0]
@@ -2933,6 +3066,17 @@ def refusal_scenario(run, results, nodes, web):
       timeout=60, every=2)
     check("tables refused: a FirewallPolicyRefused Event from each node",
           True)
+    # L27: f-l7 started again while it refuses (the new one is handed
+    # the tables past the bound whole, and refuses the handoff, holding
+    # nothing), then fd (whose table sends count from 1 again, its
+    # handoff of the tables it kept refused the same): refused all the
+    # while, never in force by what fd or f-l7 said.
+    restarted("l7", "refused", "enforced")
+    restarted("fd", "refused", "enforced")
+    rows = {n: l7_refused_row(d, "l7-bound")
+            for n, d in agent_status(run).items()}
+    restarts[-1][2]["reasons"] = {
+      n: (r or {}).get("reason", "")[:70] for n, r in rows.items()}
     # Back within it: taken.
     steps["table back"] = await_bound(run, bound_policy(BOUND[:2]),
                                       "enforced")
@@ -2944,6 +3088,14 @@ def refusal_scenario(run, results, nodes, web):
       timeout=60, every=2)
     check("tables back: a FirewallPolicyEnforced Event from each node",
           True)
+    # L27: fd, then f-l7, started again while it is in force: never
+    # refused, in force again, both names reset.
+    restarted("fd", "enforced", "refused")
+    restarted("l7", "enforced", "refused")
+    base.wait("f-l7 ready again after its restart", lambda: all(
+      l7_ready(run).values()), timeout=120, every=2)
+    check("restarted in force: both names reset", all(
+      w == "RST" for w in plain(BOUND[0]) + plain(BOUND[1])))
     # Past it with a rule changed: the reload's handoff refused.
     steps["handoff past it"] = await_bound(
       run, bound_policy(BOUND, rule=True), "refused",
@@ -3007,14 +3159,22 @@ def refusal_scenario(run, results, nodes, web):
         f"{label} {'ok' if ok else 'BAD'}"
         + (f" ({' / '.join(str(d).splitlines())})" if d and not ok else "")
         for label, ok, d in checks))
+  results["L27. f-l7 and fd started again while f-l7 refuses, and while "
+          "the version is in force: /status never says it in force, or "
+          "refused, by what another f-l7 or fd said"] = (
+    len(restarts) == 4 and all(ok for _l, ok, _d in restarts),
+    "; ".join(f"{label} {'ok' if ok else 'BAD'} {json.dumps(d)}"
+              for label, ok, d in restarts))
 
 def expected_results(args):
   """How many checks a run with `args` reports: L25 is WireGuard's
   alone."""
-  if args.names_only or args.refusal_only:
+  if args.names_only:
     return 1
+  if args.refusal_only:
+    return 2
   wg = 1 if args.encryption == "wireguard" else 0
-  return (6 if args.node_only else 25) + wg
+  return (6 if args.node_only else 26) + wg
 
 def main():
   """Create or reuse the cluster, deploy, check, report."""
