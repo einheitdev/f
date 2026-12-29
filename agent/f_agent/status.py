@@ -156,9 +156,11 @@ def fd_facts_of(st):
 def l7_facts(l7):
   """What /status needs of fd's f-l7 section (fd's `status` reply's
   `l7`, or its `l7` op's answer): whether f-l7 is up and connected,
-  and the table generation fd sent it, whether more is due, and the
-  one f-l7 says it holds (`held`, None from an f-l7 or fd that does
-  not say it after every update). None when fd says no such section."""
+  and the table generation fd sent it, whether more is due, the one
+  f-l7 says it holds (`held`, None from an f-l7 or fd that does not
+  say it after every update), and what it says it refused while that
+  stands (`refused`, l7_refused_of). None when fd says no such
+  section."""
   if not isinstance(l7, dict):
     return None
   sends = ((l7.get("handoff") or {}).get("table_sends")) or {}
@@ -168,7 +170,22 @@ def l7_facts(l7):
           "state": l7.get("state"),
           "generation": int(sends.get("generation") or 0),
           "pending": bool(sends.get("pending")),
-          "held": int(held) if isinstance(held, int) else None}
+          "held": int(held) if isinstance(held, int) else None,
+          "refused": l7_refused_of(sends.get("refused"))}
+
+def l7_refused_of(r):
+  """f-l7's refusal as fd says it (`l7.handoff.table_sends.refused`,
+  include/f/l7/refusal.h): {"what": "handoff" (the node's ruleset and
+  tables) or "tables" (a table update), "generation": the table
+  generation that carried it, "held": the one f-l7 held then, "reason"},
+  or None (nothing stands, or an fd or f-l7 that does not say)."""
+  if not isinstance(r, dict) or r.get("what") not in ("handoff", "tables"):
+    return None
+  gen, held = r.get("generation"), r.get("held")
+  if not isinstance(gen, int) or not isinstance(held, int):
+    return None
+  return {"what": r["what"], "generation": gen, "held": held,
+          "reason": str(r.get("reason") or "")}
 
 def l7_target(l7):
   """The table generation that holds every table write fd answered so
@@ -182,46 +199,105 @@ def l7_target(l7):
     return None
   return got["generation"] + (1 if got["pending"] else 0)
 
+def l7_deciding(l7):
+  """Whether f-l7 decides connections at all by what fd says
+  (l7_facts): on, connected, and its heartbeat fresh."""
+  return bool(l7) and bool(l7.get("enabled")) and bool(
+    l7.get("connected")) and l7.get("state") == "up"
+
 def l7_holds(l7, generation):
   """Whether f-l7 decides by the ruleset and tables of table generation
   `generation` (l7_target) by what fd says (l7_facts): it says it holds
   it, or every one fd sent with nothing more due (fd started again, or
-  f-l7 connected again and was handed the tables whole). True too when
-  f-l7 is not deciding at all -- off, not connected, its heartbeat
-  stale -- as each zone's fail mode then decides every connection it
-  holds (closed, the default: reset, the refused names with the rest),
-  which the node's problems say; and when either does not say."""
-  if l7 is None or not l7.get("enabled") or not l7.get("connected") or (
-      l7.get("state") != "up") or l7.get("held") is None:
+  f-l7 connected again and was handed the tables whole), and refused
+  nothing that stands in the way: no handoff since (it decides by no
+  ruleset of the node's policy), no table update past what it held.
+  True too when f-l7 is not deciding at all -- off, not connected, its
+  heartbeat stale -- as each zone's fail mode then decides every
+  connection it holds (closed, the default: reset, the refused names
+  with the rest), which the node's problems say; and when either does
+  not say."""
+  if not l7_deciding(l7) or l7.get("held") is None:
     return True
+  refused = l7.get("refused")
+  if refused and (refused["what"] == "handoff"
+                  or generation > refused["held"]):
+    return False
   return l7["held"] >= generation or (
     l7["held"] >= l7.get("generation", 0) and not l7.get("pending"))
+
+def l7_refusal(l7, generation):
+  """f-l7's refusal (l7_facts' `refused`) that a version with rules by
+  name came with, or None: a version waiting for table generation
+  `generation` (None: one put in force before this agent waited for
+  any), against a refusal f-l7 said since it was sent. A refused
+  handoff is every such version's: the node's programs hold
+  connections for a ruleset f-l7 does not hold, and it resets each. A
+  refused table update is the versions whose writes it carried, past
+  what f-l7 held. One sent after the refusal is not answered yet
+  (l7_holds: pending)."""
+  refused = (l7 or {}).get("refused")
+  if not refused or not l7_deciding(l7):
+    return None
+  if generation is not None and generation > refused["generation"]:
+    return None
+  if refused["what"] == "handoff":
+    return refused
+  if generation is not None and generation > refused["held"]:
+    return refused
+  return None
 
 # What /status says of a version with rules by name that f-l7 does not
 # hold yet (`by_name_against_fd`).
 L7_TAKING = ("f-l7 is taking the node's ruleset and tables with this "
              "version")
 L7_IN_FORCE = "all of it, its rules by name as f-l7 had them before"
+# ... of one whose rules by name f-l7 refused (`l7_refusal`), by what it
+# refused: the node's ruleset and tables, or a table update.
+L7_REFUSED = {
+  "handoff": "f-l7 refused the node's ruleset and tables with it",
+  "tables": "f-l7 refused the node's tables with it"}
+L7_REFUSED_IN_FORCE = {
+  "handoff": ("all of it but its rules by name: f-l7 holds no ruleset "
+              "of the node's policy, and resets every connection held "
+              "for a name"),
+  "tables": L7_IN_FORCE}
 
 def by_name_against_fd(fact, l7):
   """The `firewall` or `fqdn` fact as f-l7 makes it (`l7`, fd_facts'
-  `l7`): a version listed enforced that has rules by name and a table
-  generation f-l7 is to hold first (`l7_waits`, Agent.note_by_name) is
-  pending until f-l7 holds it (l7_holds)."""
+  `l7`): a version listed enforced that has rules by name (`l7_names`,
+  and those with a table generation f-l7 is to hold first, `l7_waits`,
+  Agent.note_by_name) is refused when f-l7 refused what it came with
+  (l7_refusal), saying why, and else pending until f-l7 holds it
+  (l7_holds)."""
   waits = (fact or {}).get("l7_waits") or {}
-  if not waits:
+  named = set((fact or {}).get("l7_names") or ()) | set(waits)
+  if not named:
     return fact
-  late = [n for n in fact.get("enforced") or ()
-          if n in waits and not l7_holds(l7, waits[n])]
-  if not late:
+  refused, late = {}, []
+  for n in fact.get("enforced") or ():
+    if n not in named:
+      continue
+    r = l7_refusal(l7, waits.get(n))
+    if r is not None:
+      refused[n] = r
+    elif n in waits and not l7_holds(l7, waits[n]):
+      late.append(n)
+  if not refused and not late:
     return fact
+  gone = set(refused) | set(late)
   out = dict(fact)
-  out["enforced"] = [n for n in fact["enforced"] if n not in late]
+  out["enforced"] = [n for n in fact["enforced"] if n not in gone]
   out["digests"] = {n: d for n, d in (fact.get("digests") or {}).items()
-                    if n not in late}
+                    if n not in gone}
   out["pending"] = list(fact.get("pending") or ()) + [
     {"name": n, "reason": L7_TAKING, "in_force": L7_IN_FORCE,
      "state": "pending"} for n in late]
+  out["refused"] = list(fact.get("refused") or ()) + [
+    {"name": n,
+     "reason": f"{L7_REFUSED[r['what']]} ({r['reason']})",
+     "in_force": L7_REFUSED_IN_FORCE[r["what"]], "state": "refused"}
+    for n, r in refused.items()]
   return out
 
 def firewall_against_fd(fact, running):
@@ -380,6 +456,19 @@ def problems(doc):
       f"in the datapath this release emits are not in force on this "
       f"node ({again.get('detail') or 'see the agent log'}); the agent "
       f"tries again when its pod restarts")
+  l7 = (doc.get("fd") or {}).get("l7") or {}
+  said = l7.get("refused") if l7_deciding(l7) else None
+  if said and said["what"] == "handoff":
+    out.append(
+      f"f-l7 refused the node's ruleset and tables ({said['reason']}): "
+      f"it holds none of the node's policy, and resets every connection "
+      f"held for a name until it takes one (`einheit-f show l7` in the "
+      f"fd container, and f-l7's log, say more)")
+  elif said:
+    out.append(
+      f"f-l7 refused the node's tables at generation {said['generation']} "
+      f"({said['reason']}): its rules by name decide by the tables of "
+      f"generation {said['held']} until it takes them")
   refused = (doc.get("firewall") or {}).get("refused") or []
   if refused:
     out.append(

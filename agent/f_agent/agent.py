@@ -56,6 +56,7 @@ from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import incremental
 from f_agent import kube
+from f_agent import l7refusal
 from f_agent import lb as lbctl
 from f_agent import leftovers
 from f_agent import metrics
@@ -340,7 +341,8 @@ class Agent:
                health=None, taints=None, pod_cidrs=None, events=None,
                monotonic=time.monotonic, policy_health=None, wg=None,
                wg_publisher=None, state=None, firewall_registry=None,
-               firewall_health=None, dsr_publisher=None, sysctl=None):
+               firewall_health=None, dsr_publisher=None, sysctl=None,
+               l7_refusals=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -425,6 +427,15 @@ class Agent:
     # with them, which f-l7 is to hold before /status says them in
     # force (status.by_name_against_fd).
     self.l7_waits = {}
+    # {(kind, name)}: the policies in force with rules by name, as the
+    # last pass found them, which a handoff f-l7 refused leaves without
+    # them; and {(kind, name): uid}, for the Events of l7_refusals.
+    self.l7_named = set()
+    self.l7_uids = {}
+    # Saying so when f-l7 refuses a version's rules by name (an ERROR
+    # line and an Event on the policy, l7refusal.py).
+    self.l7_refusals = l7_refusals if l7_refusals is not None else (
+      l7refusal.Refusals(getattr(args, "node_name", "")))
     # The node's WireGuard device (wireguard.Device): kept with
     # `encryption: wireguard`, removed once without it when an earlier
     # run left one. And what puts the node's key on its Node object.
@@ -1000,6 +1011,10 @@ class Agent:
              if k == kind and digests.get(name) == dg}
     if waits:
       fact["l7_waits"] = waits
+    named = sorted(n for k, n in self.l7_named
+                   if k == kind and n in digests)
+    if named:
+      fact["l7_names"] = named
     return fact
 
   def note_by_name(self, fw, cluster, had):
@@ -1023,6 +1038,13 @@ class Agent:
     for p in (getattr(cluster, "fqdn_policies", None) or {}).values():
       if fqdn.by_name(p):
         named.add(("fqdn", p.key))
+    self.l7_named = named
+    fws = getattr(cluster, "firewall_policies", None) or {}
+    fqs = {p.key: p for p in
+           (getattr(cluster, "fqdn_policies", None) or {}).values()}
+    self.l7_uids = {
+      (k, n): getattr((fws if k == "firewall" else fqs).get(n), "uid", "")
+      or "" for k, n in named}
     fresh = {(k, n): now[k][n] for k, n in named
              if n in now.get(k, {}) and had.get(k, {}).get(n) != now[k][n]}
     call = getattr(self.fd, "call", None)
@@ -1038,6 +1060,31 @@ class Agent:
       return
     for key, dg in fresh.items():
       self.l7_waits[key] = (dg, gen)
+
+  def say_l7_refusals(self):
+    """After a pass: each version with rules by name that f-l7 refused
+    said once (l7refusal.Refusals), by what fd says of f-l7 now. fd is
+    asked only while a policy in force has rules by name; never fails
+    a pass."""
+    facts = self.state.facts()
+    if not any((facts.get(k) or {}).get("l7_waits")
+               or (facts.get(k) or {}).get("l7_names")
+               for k in node_status.VERSIONED):
+      self.l7_refusals.observe({})
+      return
+    call = getattr(self.fd, "call", None)
+    if call is None:
+      return
+    try:
+      l7 = node_status.l7_facts(call("l7", timeout=3.0))
+    except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
+      LOG.debug("l7: cannot ask fd what f-l7 refused: %s", exc)
+      return
+    try:
+      facts.update(node_status.against_fd(facts, {"l7": l7}))
+      self.l7_refusals.observe(facts, self.l7_uids)
+    except Exception as exc:  # noqa: BLE001 - saying so never fails a pass
+      LOG.warning("l7: cannot say what f-l7 refused: %s", exc)
 
   def note_policy(self, cluster, in_force, reason, affected):
     """The pass's NetworkPolicy outcome, for /status."""
@@ -1516,6 +1563,7 @@ class Agent:
         kind = self.step((self.store.generation, sig))
         LOG.debug("pass: %s, store generation %s", kind,
                   self.store.generation)
+        self.say_l7_refusals()
         fd_since, self._fd_held = None, False
         self.stats.sync_ok()
         self.mark_ready()
@@ -2450,6 +2498,8 @@ def main(argv=None):
                   rec.stats, args.node_name, post=stale.poster(client)),
                 firewall_health=firewall.Health(
                   rec.stats, args.node_name, post=stale.poster(client)),
+                l7_refusals=l7refusal.Refusals(
+                  args.node_name, post=stale.poster(client)),
                 wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))

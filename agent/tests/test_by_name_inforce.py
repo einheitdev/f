@@ -256,10 +256,17 @@ def test_a_firewallpolicy_by_name_waits_for_f_l7_too(tmp_path):
 # --- status: f-l7's table generation -----------------------------------------
 
 def l7(generation, held, pending=False, connected=True, state="up",
-       enabled=True):
+       enabled=True, refused=None):
+  sends = {"generation": generation, "held": held, "pending": pending}
+  if refused is not None:
+    sends["refused"] = refused
   return {"enabled": enabled, "connected": connected, "state": state,
-          "handoff": {"table_sends": {"generation": generation,
-                                      "held": held, "pending": pending}}}
+          "handoff": {"table_sends": sends}}
+
+def refusal(what, generation, held, reason="its tables hold 9 entries, "
+            "more than f-l7's --max-table-entries 4"):
+  return {"what": what, "generation": generation, "held": held,
+          "reason": reason}
 
 def test_the_target_is_the_send_that_carries_the_last_write():
   assert status.l7_target(l7(5, 5)) == 5
@@ -302,7 +309,8 @@ def test_by_name_against_fd_moves_what_f_l7_lacks_to_pending():
 def test_fd_facts_say_f_l7s_generations():
   got = status.fd_facts_of({"fd_version": "x", "l7": l7(3, 2, True)})
   assert got["l7"] == {"enabled": True, "connected": True, "state": "up",
-                       "generation": 3, "pending": True, "held": 2}
+                       "generation": 3, "pending": True, "held": 2,
+                       "refused": None}
   # An fd before the generations: none said.
   old = {"enabled": True, "connected": True, "state": "up",
          "handoff": {"table_sends": {"generation": 3}}}
@@ -375,3 +383,160 @@ def test_the_reconciler_records_both_kinds(tmp_path):
   text = open(path, encoding="utf-8").read()
   assert '"fqdn"' in text and '"firewall"' in text
   assert reconcile.VERSIONED == ("firewall", "fqdn")
+
+# --- f-l7 refusing what fd sent it -------------------------------------------
+
+def test_fd_says_what_f_l7_refused_while_it_stands():
+  doc = l7(4, 3, refused=refusal("handoff", 4, 3))
+  got = status.l7_facts(doc)["refused"]
+  assert got == refusal("handoff", 4, 3)
+  # Anything else of it is not one.
+  for bad in ({"what": "else", "generation": 4, "held": 3},
+              {"what": "tables", "generation": "4", "held": 3},
+              {"what": "tables", "held": 3}, "handoff", None):
+    assert status.l7_facts(l7(4, 3, refused=bad))["refused"] is None
+
+def test_a_refused_handoff_refuses_every_version_with_rules_by_name():
+  r = refusal("handoff", 6, 5)
+  facts = status.l7_facts(l7(8, 8, refused=r))
+  # Whatever f-l7 says it holds since (tables taken with the ruleset
+  # before), none of the node's policy's rules by name is in force.
+  for gen in (None, 3, 6):
+    assert status.l7_refusal(facts, gen) == r
+    if gen is not None:
+      assert not status.l7_holds(facts, gen)
+  # One sent after it (a fixed version on its way): not answered yet.
+  assert status.l7_refusal(status.l7_facts(l7(7, 5, refused=r)), 7) is None
+  assert not status.l7_holds(status.l7_facts(l7(7, 5, refused=r)), 7)
+  # f-l7 not deciding at all: the zones' fail mode, as before.
+  assert status.l7_refusal(
+    status.l7_facts(l7(6, 5, state="stale", refused=r)), 6) is None
+
+def test_a_refused_table_update_refuses_the_versions_it_carried():
+  r = refusal("tables", 6, 4)
+  facts = status.l7_facts(l7(6, 4, refused=r))
+  # Its writes: after what f-l7 held, up to the one refused.
+  assert status.l7_refusal(facts, 5) == r
+  assert status.l7_refusal(facts, 6) == r
+  assert not status.l7_holds(facts, 6)
+  # Before it, or with no generation waited for: in force as they were.
+  assert status.l7_refusal(facts, 4) is None
+  assert status.l7_holds(facts, 4)
+  assert status.l7_refusal(facts, None) is None
+  # After it: pending.
+  assert status.l7_refusal(facts, 7) is None
+  assert not status.l7_holds(facts, 7)
+
+def test_by_name_against_fd_says_the_refusal_and_its_reason():
+  fact = {"enforced": ["a", "b", "c"],
+          "digests": {"a": "1", "b": "2", "c": "3"},
+          "pending": [], "refused": [], "l7_waits": {"a": 6},
+          "l7_names": ["a", "b"]}
+  r = refusal("handoff", 6, 5)
+  out = status.by_name_against_fd(fact,
+                                  status.l7_facts(l7(6, 5, refused=r)))
+  # c has no rules by name: f-l7 refusing takes nothing of it.
+  assert out["enforced"] == ["c"] and out["digests"] == {"c": "3"}
+  assert out["pending"] == []
+  assert out["refused"] == [
+    {"name": n, "reason": "f-l7 refused the node's ruleset and tables "
+     "with it (its tables hold 9 entries, more than f-l7's "
+     "--max-table-entries 4)",
+     "in_force": status.L7_REFUSED_IN_FORCE["handoff"], "state": "refused"}
+    for n in ("a", "b")]
+  # A table update refused: the version that came with it alone.
+  out = status.by_name_against_fd(fact, status.l7_facts(
+    l7(6, 5, refused=refusal("tables", 6, 5, "x"))))
+  assert out["enforced"] == ["b", "c"]
+  assert out["refused"] == [{
+    "name": "a", "reason": "f-l7 refused the node's tables with it (x)",
+    "in_force": status.L7_IN_FORCE, "state": "refused"}]
+  # Taken since: in force.
+  assert status.by_name_against_fd(
+    fact, status.l7_facts(l7(7, 7))) is fact
+
+def test_the_problems_and_the_metric_say_f_l7s_refusal(tmp_path):
+  fd = L7Fd(generation=2, held=1)
+  rec = make_reconciler(tmp_path, fd)
+  rec.config = translate.Config(node_name="n1", l7=True,
+                                table_dir=rec.config.table_dir)
+  args = agent_mod.build_parser().parse_args([
+    "--node-name", "n1", "--record-dir", str(tmp_path / "cni"),
+    "--state-dir", str(tmp_path / "agent")])
+  args.routes = False
+  args.cni_conf_dir = ""
+  posted = []
+  from f_agent import l7refusal  # noqa: PLC0415 - the module under test
+  said = l7refusal.Refusals("n1", post=lambda ns, ev: posted.append(
+    (ns, ev)), now=lambda: "2026-12-29T00:00:00Z")
+  a = agent_mod.Agent(args, fd, None, rec, ids.Allocator(),
+                      l7_refusals=said)
+  a.once(fw_cluster(tiktok()))
+  fact = a.state.facts()["firewall"]
+  assert fact["l7_names"] == ["no-tiktok"]
+  sends = fd.l7["handoff"]["table_sends"]
+  sends["refused"] = refusal("handoff", 2, 1)
+  doc = status.document(a.state, None, fd)
+  assert doc["firewall"]["enforced"] == []
+  (row,) = doc["firewall"]["refused"]
+  assert row["name"] == "no-tiktok" and row["state"] == "refused"
+  assert row["reason"].startswith("f-l7 refused the node's ruleset")
+  assert any(p.startswith("f-l7 refused the node's ruleset and tables "
+                          "(its tables hold 9 entries")
+             for p in doc["problems"])
+  assert any(p.startswith("1 FirewallPolicy is not in force as written: "
+                          "no-tiktok (f-l7 refused")
+             for p in doc["problems"])
+  assert not doc["healthy"]
+  got = {(s.name, s.labels["state"]): s.value
+         for s in status.policy_samples(a.state, fd.call("status"))}
+  assert got[("f_agent_firewall_policies", "refused")] == 1
+  assert got[("f_agent_firewall_policies", "enforced")] == 0
+  # Said once, with an Event on the policy; not again while it stands.
+  a.say_l7_refusals()
+  a.say_l7_refusals()
+  assert len(posted) == 1
+  ns, ev = posted[0]
+  assert ns == "default" and ev["reason"] == "FirewallPolicyRefused"
+  assert ev["type"] == "Warning"
+  assert ev["involvedObject"]["kind"] == "FirewallPolicy"
+  assert ev["involvedObject"]["name"] == "no-tiktok"
+  assert "f-l7 refused the node's ruleset" in ev["message"]
+  # The next generation on its way: pending, nothing said yet.
+  del sends["refused"]
+  sends.update(generation=3, held=1)
+  assert status.document(a.state, None, fd)["firewall"]["pending"]
+  a.say_l7_refusals()
+  assert len(posted) == 1
+  # Taken: in force, said once more.
+  sends.update(generation=3, held=3)
+  doc = status.document(a.state, None, fd)
+  assert doc["firewall"]["enforced"] == ["no-tiktok"]
+  assert doc["healthy"] or all("f-l7" not in p for p in doc["problems"])
+  a.say_l7_refusals()
+  assert [e["reason"] for _ns, e in posted] == [
+    "FirewallPolicyRefused", "FirewallPolicyEnforced"]
+  a.say_l7_refusals()
+  assert len(posted) == 2
+
+def test_an_fqdnpolicys_refusal_is_said_on_it():
+  posted = []
+  from f_agent import l7refusal  # noqa: PLC0415 - the module under test
+  said = l7refusal.Refusals("n1", post=lambda ns, ev: posted.append(
+    (ns, ev)), now=lambda: "t")
+  facts = {"fqdn": {"enforced": [], "refused": [
+    {"name": "shop/f0", "reason": "f-l7 refused the node's tables with it "
+     "(x)", "in_force": status.L7_IN_FORCE, "state": "refused"},
+    # Another refusal: the pass's own, said by the pass.
+    {"name": "shop/f1", "reason": "fd refused the node's tables with it "
+     "(y)", "in_force": "none", "state": "refused"}]}}
+  assert said.observe(facts, {("fqdn", "shop/f0"): "u1"}) == [
+    ("fqdn", "shop/f0")]
+  ((ns, ev),) = posted
+  assert ns == "shop" and ev["reason"] == "FQDNPolicyNotEnforced"
+  assert ev["involvedObject"] == {
+    "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+    "name": "f0", "namespace": "shop", "uid": "u1"}
+  # Gone with the policy: nothing more said.
+  assert said.observe({"fqdn": {"enforced": [], "refused": []}}) == []
+  assert len(posted) == 1
