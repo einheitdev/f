@@ -359,6 +359,53 @@ TEST(L7TableSenderTest, WhatFl7RefusedIsSaidWhileItStands) {
   EXPECT_TRUE(s.Status()["refused"].is_null());
 }
 
+// The generations count from 1 in each fwd: the status says the epoch
+// they are numbered in, the same for one sender whatever f-l7 does,
+// another for a sender made again (fwd started again).
+TEST(L7TableSenderTest, TheEpochSaysWhichFwdNumberedTheGenerations) {
+  L7TableSender s;
+  auto epoch = s.Status()["epoch"];
+  ASSERT_TRUE(epoch.is_string());
+  EXPECT_EQ(epoch.get<std::string>().size(), 16U);
+  EXPECT_EQ(epoch.get<std::string>().find_first_not_of("0123456789abcdef"),
+            std::string::npos);
+  s.Offered(Ruleset());
+  EXPECT_EQ(s.Handoff(0), 1U);
+  s.Disconnected();
+  EXPECT_EQ(s.Handoff(kMs), 2U);
+  EXPECT_EQ(s.Status()["epoch"], epoch);
+  L7TableSender again;
+  EXPECT_NE(again.Status()["epoch"], epoch);
+  EXPECT_EQ(again.Handoff(0), 1U);
+}
+
+// Until f-l7 says anything on its connection, what it holds of the
+// handoff it was sent is not known: `told` false, after a connection
+// as at the start.
+TEST(L7TableSenderTest, ToldSaysWhetherFl7SaidAnythingSinceItConnected) {
+  L7TableSender s;
+  s.Offered(Ruleset());
+  EXPECT_EQ(s.Status()["told"], false);
+  s.Handoff(0);
+  EXPECT_FALSE(s.ToldSince());
+  s.Told({{"v", 1}, {"delta", 1}, {"generation", 1}, {"resync", false},
+          {"acks", l7::kTablesAckVersion}});
+  EXPECT_TRUE(s.ToldSince());
+  EXPECT_EQ(s.Status()["told"], true);
+  // A reload's handoff on the same connection: still said.
+  s.Handoff(kMs);
+  EXPECT_TRUE(s.ToldSince());
+  // f-l7 gone and back: not until it says again.
+  s.Disconnected();
+  s.Handoff(2 * kMs);
+  EXPECT_EQ(s.Status()["told"], false);
+  EXPECT_TRUE(s.Status()["held"].is_null());
+  // An f-l7 that says no `acks` has said: held stays unknown.
+  s.Told({{"v", 1}, {"delta", 1}, {"generation", 3}, {"resync", false}});
+  EXPECT_EQ(s.Status()["told"], true);
+  EXPECT_TRUE(s.Status()["held"].is_null());
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

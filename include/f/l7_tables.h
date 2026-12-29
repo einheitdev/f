@@ -18,6 +18,12 @@
 /// when a delta would hold more than a quarter of a table's entries.
 /// A handoff (f-l7's connection, a policy load) is a whole state too,
 /// and drops whatever was pending: the files already hold it.
+///
+/// The generations count from 1 in each fwd process: one started again
+/// numbers from the start. So the sender has an epoch, drawn when it is
+/// made, that its status says beside them: a generation means nothing
+/// against one of another epoch (f-agent waits for a version's by the
+/// epoch it was sent in, f_agent.status.by_name_against_fd).
 
 #ifndef INCLUDE_F_L7_TABLES_H_
 #define INCLUDE_F_L7_TABLES_H_
@@ -64,6 +70,10 @@ class L7TableSender {
   L7TableSender() = default;
   explicit L7TableSender(Settings s) : settings_(s) {}
 
+  /// What the generations are numbered in: this sender's, drawn when
+  /// it was made, as 16 hex digits.
+  [[nodiscard]] auto Epoch() const -> const std::string& { return epoch_; }
+
   /// The ruleset offered (`l7.json`, parsed): the tables it reads, by
   /// name, and their files. Whatever was pending is dropped.
   void Offered(const nlohmann::json& ruleset);
@@ -77,6 +87,9 @@ class L7TableSender {
   /// f-l7's "FL7T" (f/l7/report.h): the delta format it reads,
   /// whether it asks for the tables whole, and the generation it holds.
   void Told(const nlohmann::json& doc);
+  /// Whether f-l7 said an "FL7T" since it connected: until it does,
+  /// what it holds of the handoff it was sent is not known.
+  [[nodiscard]] auto ToldSince() const -> bool { return told_; }
 
   /// Table `name`'s changes, `size` the entries it now holds.
   void Note(const std::string& name, size_t size,
@@ -107,7 +120,9 @@ class L7TableSender {
   }
   /// For status: the generation sent, whether more is due (`pending`)
   /// and the one f-l7 holds (`held`, null: not said), what it refused
-  /// (`refused`, null: nothing stands), deltas and whole
+  /// (`refused`, null: nothing stands), the epoch the generations are
+  /// numbered in (`epoch`), whether f-l7 said anything since it
+  /// connected (`told`), deltas and whole
   /// updates sent, notes merged into a pending send, whole sends a
   /// delta's size called for, and f-l7's requests for the tables whole.
   /// The agent waits for `held` to reach the generation its writes
@@ -125,6 +140,8 @@ class L7TableSender {
     return connected_ && (resync_ || !pending_.empty());
   }
   [[nodiscard]] auto TooBig() const -> bool;
+  /// 64 random bits as 16 hex digits.
+  static auto NewEpoch() -> std::string;
 
   Settings settings_;
   /// Table name -> its file, as the ruleset names it.
@@ -139,7 +156,9 @@ class L7TableSender {
   /// update (`acks`).
   uint64_t held_ = 0;
   bool acks_ = false;
+  bool told_ = false;
   nlohmann::json refused_;
+  std::string epoch_ = NewEpoch();
   uint64_t last_send_ns_ = 0;
   uint64_t deltas_ = 0;
   uint64_t wholes_ = 0;

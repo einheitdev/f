@@ -4,6 +4,8 @@
 #include "f/l7_tables.h"
 
 #include <algorithm>
+#include <format>
+#include <random>
 #include <utility>
 
 #include "f/l7/handoff.h"
@@ -63,6 +65,7 @@ void L7TableSender::Disconnected() {
   delta_ok_ = false;
   connected_ = false;
   acks_ = false;
+  told_ = false;
   refused_ = nullptr;
 }
 
@@ -70,6 +73,7 @@ void L7TableSender::Told(const nlohmann::json& doc) {
   if (!doc.is_object()) {
     return;
   }
+  told_ = true;
   delta_ok_ = doc.value("delta", 0) == l7::kTableDeltaVersion;
   if (doc.value("resync", false)) {
     resync_ = true;
@@ -180,12 +184,21 @@ auto L7TableSender::Next(uint64_t now_ns, const Whole& whole)
   return msg;
 }
 
+auto L7TableSender::NewEpoch() -> std::string {
+  std::random_device rd;
+  std::uniform_int_distribution<uint64_t> any;
+  uint64_t bits = any(rd);
+  return std::format("{:016x}", bits);
+}
+
 auto L7TableSender::Status() const -> nlohmann::json {
   auto held = Held();
   return {{"generation", generation_},
           {"pending", HasPending()},
           {"held", held ? nlohmann::json(*held) : nlohmann::json(nullptr)},
           {"refused", refused_},
+          {"epoch", epoch_},
+          {"told", told_},
           {"delta", delta_ok_},
           {"deltas", deltas_},
           {"whole", wholes_},
