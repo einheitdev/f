@@ -56,6 +56,15 @@ a name, and check:
       spec.addresses overrides), it is programmed with those two
       addresses alone, and from outside one.example.test reaches one
       through each.
+  G11. fd restarted on every node under steady load from outside
+      (tests/system/l7/gw_load.py: one connection after another to
+      each node's own address at the listener's node port, both
+      families, and one held open to each, a byte echoed every quarter
+      second): not one connection refused or reset, each held one
+      carries bytes throughout. How long fd was away and the longest a
+      connection waited are said.
+  G12. the same run, to the Gateway's addresses: the same, through the
+      Services translation, whose endpoints are the nodes' slices.
 
 Never touches the machine's own network: the cluster and the client are
 containers on kind's network. `--delete` removes them.
@@ -68,6 +77,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -83,11 +93,18 @@ GATEWAY_API = "1.7.0"
 CONTROLLER = "f.einheit.dev/gateway"
 GW_NS = "gw"
 FAR_NS = "far"
-CHECKS = 10
+CHECKS = 12
+# G11: the load generator (also the gateway suite's), and how long it
+# runs: past fd's restart on every node and the routes sent again.
+LOAD = REPO / "tests" / "system" / "l7" / "gw_load.py"
+RESTART_LOAD_S = 60
+RESTART_AFTER_S = 5
 LB_ADDRESS = "f.einheit.dev/lb-address"
 
 # The backend: TLS on 8443, both families; for each connection its own
 # name, the SNI it was asked for, and the peer's address, then close.
+# A connection that says `hold` first has every later read echoed
+# until it says `end` (G11's held connections).
 SERVER = r"""
 import os, socket, ssl, threading
 NAME = os.environ["NAME"]
@@ -107,6 +124,14 @@ def one(c, peer):
     t = ctx.wrap_socket(c, server_side=True)
     t.settimeout(5)
     data = t.recv(64)
+    if data == b"hold":
+      t.settimeout(30)
+      while True:
+        d = t.recv(64)
+        if not d or d.endswith(b"end"):
+          break
+        t.sendall(d)
+      data = b"held"
     name = asked.pop(id(t), None) or asked.pop(id(c), None)
     host = peer[0].removeprefix("::ffff:")
     t.sendall(f"{NAME} {name} {host} {data.decode(errors='replace')}\n"
@@ -543,6 +568,65 @@ def static(run, results, w, addrs, ends):
     f"status {got_addrs} ({types}), the Service asks {asked}, "
     f"from outside {got}")
 
+def target(addr, port):
+  """`addr`:`port` as gw_load.py names it."""
+  return f"[{addr}]:{port}" if ":" in addr else f"{addr}:{port}"
+
+def restart_targets(addrs, node_ips, node_port):
+  """G11's and G12's targets: each node's own address at the node
+  port, the Gateway's addresses at 443."""
+  return ([target(a, node_port) for a in sorted(node_ips)],
+          [target(a, 443) for a in addrs])
+
+def judge_restart(summary, away_s, only=None):
+  """G11 or G12 from gw_load.py's summary, its targets in `only` (all
+  when None): (passed, detail)."""
+  rows = {t: r for t, r in ((summary or {}).get("targets") or {}).items()
+          if only is None or t in only}
+  failed = {t: r["counts"] for t, r in rows.items() if r.get("failed")}
+  held = {t: [h.get("end") for h in r.get("held") or []]
+          for t, r in rows.items()}
+  served = all(r.get("counts", {}).get("ok", 0) > 0 for r in rows.values())
+  waited = max((r.get("max_ok_s") or 0 for r in rows.values()), default=0)
+  ok = (bool(rows) and served and not failed
+        and all(v == ["ok"] for v in held.values()))
+  first = {t: (r.get("fails") or [])[:3] for t, r in rows.items()
+           if r.get("failed")}
+  return ok, (f"fd away until Ready on every node {away_s:.1f} s, the "
+              f"longest a connection waited {waited} s; failed "
+              f"{failed or 'none'} {first or ''}; held {held}"
+              + ("" if rows else f"; {summary}"))
+
+def restart_under_load(run, results, args, w, addrs):
+  """G11: fd restarted on every node while gw_load.py runs outside."""
+  node_ips = set()
+  for n in run.kj("get", "nodes")["items"]:
+    node_ips |= {a["address"] for a in n["status"]["addresses"]
+                 if a["type"] == "InternalIP"}
+  svc = next(s for s in w.gateway_services("gw"))
+  node_port = svc["spec"]["ports"][0]["targetPort"]
+  ports, gateway = restart_targets(addrs, node_ips, node_port)
+  targets = ports + gateway
+  load = subprocess.Popen(
+    [args.docker, "exec", w.outside, "python3", "-c", LOAD.read_text(),
+     str(RESTART_LOAD_S), "one.example.test", *targets, "--threads", "1",
+     "--held", "1", "--protocol", "echo"],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+  time.sleep(RESTART_AFTER_S)
+  t0 = time.time()
+  base.restart(run, "fd")
+  away = time.time() - t0
+  out, err = load.communicate(timeout=RESTART_LOAD_S + 300)
+  try:
+    summary = json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    summary = {"error": (out + err)[-500:]}
+  results["G11. fd restarted on every node under load: no connection to "
+          "a node port refused or reset, held ones carry bytes"] = (
+    judge_restart(summary, away, set(ports)))
+  results["G12. the same through the Gateway's addresses"] = (
+    judge_restart(summary, away, set(gateway)))
+
 def main():
   """Create the cluster and the outside, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -620,7 +704,9 @@ def main():
            "--entrypoint", "sleep", compiler, "infinity")
     w = World(run, args, outside)
     scenario(run, results, args, w, nodes)
-    static(run, results, w, programmed(w) or [], ends)
+    addrs = programmed(w) or []
+    static(run, results, w, addrs, ends)
+    restart_under_load(run, results, args, w, addrs)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:

@@ -96,3 +96,28 @@ def test_only_conditions_of_the_gateway_s_generation_are_read():
   assert kg.latest(gw, "Accepted") == {}
   gw["status"]["conditions"][0]["observedGeneration"] = 2
   assert kg.latest(gw, "Accepted")["status"] == "True"
+
+def test_g11_targets_the_gateways_addresses_and_each_nodes_node_port():
+  ports, gateway = kg.restart_targets(
+    ["172.18.255.200", "fc00::100"], {"172.18.0.3", "fc00:f853::3"}, 29000)
+  assert ports == ["172.18.0.3:29000", "[fc00:f853::3]:29000"]
+  assert gateway == ["172.18.255.200:443", "[fc00::100]:443"]
+
+def test_g11_fails_on_any_connection_lost_or_held_one_cut():
+  row = {"counts": {"ok": 40}, "failed": 0, "max_ok_s": 3.2,
+         "fails": [], "held": [{"end": "ok", "at": None}]}
+  ok, detail = kg.judge_restart({"targets": {"a:443": row}}, 4.0)
+  assert ok and "3.2 s" in detail and "4.0 s" in detail
+  refused = dict(row, counts={"ok": 30, "refused": 12}, failed=12,
+                 fails=[[1.0, "refused"]])
+  both = {"targets": {"a:443": row, "b:443": refused}}
+  assert not kg.judge_restart(both, 4.0)[0]
+  assert kg.judge_restart(both, 4.0, only={"a:443"})[0]
+  assert not kg.judge_restart(both, 4.0, only={"c:443"})[0]
+  cut = dict(row, held=[{"end": "reset", "at": 2.0}])
+  assert not kg.judge_restart({"targets": {"a:443": cut}}, 4.0)[0]
+  assert not kg.judge_restart({"error": "no output"}, 4.0)[0]
+
+def test_the_backend_echoes_a_held_connection():
+  assert 'if data == b"hold":' in kg.SERVER
+  assert kg.LOAD.exists()
