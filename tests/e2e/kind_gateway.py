@@ -190,7 +190,21 @@ def manifest(args, api_host=""):
     config["routing"] = args.routing
   settings = render.Settings(config=config, image=args.image,
                              compiler_image=args.compiler_image, l7=True)
-  return render.to_yaml(render.render(settings))
+  return render.to_yaml(with_images(render.render(settings), {
+    "fd": getattr(args, "fd_image", ""),
+    "l7": getattr(args, "l7_image", "")}))
+
+def with_images(objects, images):
+  """`objects` with the containers named in `images` given that image
+  (an empty one left as it is): an fd and an f-l7 of other builds,
+  for a mix of versions in one pod."""
+  for o in objects:
+    if o.get("kind") != "DaemonSet":
+      continue
+    for c in o["spec"]["template"]["spec"].get("containers") or []:
+      if images.get(c.get("name")):
+        c["image"] = images[c["name"]]
+  return objects
 
 def crds(work):
   """The Gateway API's standard CRDs, fetched once into `work`."""
@@ -721,6 +735,11 @@ def main():
   ap.add_argument("--docker", default="docker")
   ap.add_argument("--restart-only", action="store_true",
                   help="G11 and G12 alone, once the Gateway is programmed")
+  ap.add_argument("--fd-image", default="",
+                  help="the fd container's image, where not --image: "
+                  "an fd of another build beside this f-l7")
+  ap.add_argument("--l7-image", default="",
+                  help="the l7 container's image, where not --image")
   ap.add_argument("--no-restart", action="store_true",
                   help="G11 and G12's load with fd left alone: the "
                   "control")
@@ -744,7 +763,9 @@ def main():
              "--config", work / "kind.yaml", "--kubeconfig",
              work / "kubeconfig")
       run.sh(args.kind, "load", "docker-image", "--name", args.name,
-             args.image.split("/")[-1], compiler)
+             args.image.split("/")[-1], compiler,
+             *{i.split("/")[-1] for i in (args.fd_image, args.l7_image)
+               if i})
       api = ""
       if no_proxy:
         cp = next(n for n in run.kj("get", "nodes")["items"]

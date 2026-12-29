@@ -128,3 +128,14 @@ def test_g12_says_when_a_nodes_slice_was_not_ready():
              (12.5, {("n1", "IPv4"): True, ("n2", "IPv4"): False})]
   assert kg.not_ready_spans(samples, 10.0) == {
     "n1/IPv4": [(1.0, 2.5)], "n2/IPv4": [(2.5, None)]}
+
+def test_a_mix_gives_fd_and_f_l7_images_of_their_own():
+  objs = [{"kind": "ConfigMap"},
+          {"kind": "DaemonSet", "spec": {"template": {"spec": {
+            "containers": [{"name": "fd", "image": "f:new"},
+                           {"name": "l7", "image": "f:new"},
+                           {"name": "agent", "image": "c:new"}]}}}}]
+  out = kg.with_images(objs, {"fd": "", "l7": "f:old"})
+  images = {c["name"]: c["image"]
+            for c in out[1]["spec"]["template"]["spec"]["containers"]}
+  assert images == {"fd": "f:new", "l7": "f:old", "agent": "c:new"}
