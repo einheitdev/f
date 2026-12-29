@@ -65,6 +65,20 @@ a name, and check:
       connection waited are said.
   G12. the same run, to the Gateway's addresses: the same, through the
       Services translation, whose endpoints are the nodes' slices.
+  G13. one 4-tuple twice at a node, on purpose, both families: a
+      connection held open to the Gateway's address from one source
+      port, then from that port straight to each node's own address at
+      the node port, again from another port until one of those met
+      the held one's 4-tuple at its node (up to six times): the held
+      connection carries bytes throughout, and the newer one that would
+      share its 4-tuple does not connect (its SYN dropped, counted
+      `clash`); before, it took the tuple and the held one stalled,
+      which a flood of new connections walking the client's ports met
+      by chance (G11 and G12 unpaced). The other order (held to a
+      node's address, then the Gateway's from its port) is said, not
+      judged: the agent's uplink reads no conntrack, so it does not
+      know that direct connection, and the newer one still takes the
+      tuple.
 
 Never touches the machine's own network: the cluster and the client are
 containers on kind's network. `--delete` removes them.
@@ -74,6 +88,7 @@ import argparse
 import ipaddress
 import json
 import pathlib
+import random
 import subprocess
 import sys
 import tempfile
@@ -94,7 +109,7 @@ GATEWAY_API = "1.7.0"
 CONTROLLER = "f.einheit.dev/gateway"
 GW_NS = "gw"
 FAR_NS = "far"
-CHECKS = 12
+CHECKS = 13
 # G11: the load generator (also the gateway suite's), and how long it
 # runs: past fd's restart on every node and the routes sent again.
 LOAD = REPO / "tests" / "system" / "l7" / "gw_load.py"
@@ -179,6 +194,130 @@ except socket.timeout:
 except Exception as exc:
   print("ERR", type(exc).__name__, round(time.monotonic() - t0, 3))
 """
+
+# G13: a connection held from one source port (`hold`, then a byte
+# echoed), then connections from that port to other targets (a TLS
+# handshake, 3 s to connect), the held one's echo after each. argv:
+# the held target, the port, the name, the other targets. Prints JSON:
+# the held connection's echoes, each other connection's outcome.
+CLASH = r"""
+import json, socket, ssl, sys, time
+held, port, name, others = sys.argv[1], int(sys.argv[2]), sys.argv[3], \
+    sys.argv[4:]
+def split(t):
+  h, _, p = t.rpartition(":")
+  if h.startswith("["):
+    return socket.AF_INET6, h[1:-1], int(p)
+  return socket.AF_INET, h, int(p)
+def dial(t, timeout):
+  fam, a, p = split(t)
+  s = socket.socket(fam, socket.SOCK_STREAM)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.settimeout(timeout)
+  s.bind(("::" if fam == socket.AF_INET6 else "0.0.0.0", port))
+  s.connect((a, p))
+  c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+  c.check_hostname = False
+  c.verify_mode = ssl.CERT_NONE
+  return c.wrap_socket(s, server_hostname=name)
+def echo(t):
+  try:
+    t.sendall(b"x")
+    return "ok" if t.recv(1) == b"x" else "answer"
+  except Exception as e:
+    return type(e).__name__
+out = {"echo": [], "others": []}
+try:
+  h = dial(held, 5)
+  h.sendall(b"hold")
+  out["echo"].append(echo(h))
+except Exception as e:
+  out["echo"].append("open:" + type(e).__name__)
+  print(json.dumps(out))
+  sys.exit(0)
+for t in others:
+  try:
+    o = dial(t, 3)
+    o.sendall(b"ping")
+    o.recv(200)
+    o.close()
+    out["others"].append([t, "ok"])
+  except Exception as e:
+    out["others"].append([t, type(e).__name__])
+  time.sleep(0.3)
+  out["echo"].append(echo(h))
+print(json.dumps(out))
+"""
+
+def met_clash(row):
+  """Whether a CLASH run met the clash: a newer connection that did not
+  connect (its SYN dropped, or before, the tuple taken)."""
+  return any(word != "ok" for _t, word in row.get("others") or [])
+
+def judge_clash(rows):
+  """G13 from CLASH's runs by family, each a list of runs: (passed,
+  detail). Passed when every held connection opened and echoed every
+  time, and each family met the clash in some run."""
+  bad = {k: [r.get("echo") for r in runs] for k, runs in rows.items()
+         if not runs or any(not r.get("echo") or
+                            any(e != "ok" for e in r["echo"])
+                            for r in runs)}
+  unmet = [k for k, runs in rows.items()
+           if not any(met_clash(r) for r in runs)]
+  last = {k: runs[-1] if runs else None for k, runs in rows.items()}
+  return (bool(rows) and not bad and not unmet,
+          f"held that failed {bad or 'none'}; the clash not met in "
+          f"{unmet or 'none'}; the last run of each {last}")
+
+def clash_runs(args, w, held, others, port, tries):
+  """CLASH from `port` on, until a run meets the clash or `tries` runs:
+  the runs."""
+  runs = []
+  for i in range(tries):
+    r = subprocess.run([args.docker, "exec", w.outside, "python3", "-c",
+                        CLASH, held, str(port + i), "one.example.test",
+                        *others], capture_output=True, text=True,
+                       check=False)
+    try:
+      runs.append(json.loads(r.stdout.strip().splitlines()[-1]))
+    except (ValueError, IndexError):
+      runs.append({"error": (r.stdout + r.stderr)[-300:]})
+    if met_clash(runs[-1]) or "error" in runs[-1]:
+      break
+  return runs
+
+def tuple_clash(run, results, args, w, addrs):
+  """G13: a connection held through the Gateway's address, then from
+  its port to each node's own address at the node port, both families,
+  until one met the clash. The other order, a connection held to a
+  node's address and then the Gateway's from its port, is run and said,
+  not judged: an uplink that reads no conntrack (the agent's, by
+  default) does not know that direct connection."""
+  node_ips = set()
+  for n in run.kj("get", "nodes")["items"]:
+    node_ips |= {a["address"] for a in n["status"]["addresses"]
+                 if a["type"] == "InternalIP"}
+  svc = next(s for s in w.gateway_services("gw"))
+  node_port = svc["spec"]["ports"][0]["targetPort"]
+  rows, other = {}, {}
+  # A port the run's earlier connections did not use: a Service flow's
+  # backend is kept by its client port while its entry lives, and every
+  # try must be a fresh choice.
+  port = random.randrange(40000, 60000, 100)
+  for vip in addrs:
+    six = ":" in vip
+    nodes = sorted(target(a, node_port) for a in node_ips
+                   if (":" in a) == six)
+    fam = "IPv6" if six else "IPv4"
+    rows[fam] = clash_runs(args, w, target(vip, 443), nodes, port, 6)
+    port += 10
+    other[fam] = clash_runs(args, w, nodes[0], [target(vip, 443)] * 4,
+                            port, 1)
+    port += 10
+  print(f"G13 the other order (not judged): {other}", flush=True)
+  results["G13. one 4-tuple twice at a node: a connection held through "
+          "the Gateway's address keeps it, both families"] = (
+    judge_clash(rows))
 
 def manifest(args, api_host=""):
   """f as `kubectl f install --l7` renders it, NodePorts and
@@ -670,6 +809,107 @@ def judge_restart(summary, away_s, only=None, t0=0.0, spans=None):
               + (f"; slices not ready {spans}" if spans is not None else "")
               + ("" if rows else f"; {summary}"))
 
+def l7_counters(doc):
+  """f-l7's stats.json (its counters under `counters`, or at the top
+  in an f-l7 from before): the Gateway's and the terminator's."""
+  c = doc.get("counters", doc) if isinstance(doc, dict) else {}
+  if not isinstance(c, dict):
+    return {}
+  return {k: v for k, v in sorted(c.items())
+          if k.startswith(("gw_", "term_")) and v}
+
+def conntrack_of(doc):
+  """The conntrack component's state in `fctl status`'s JSON (the
+  object with `pressure_scale`, wherever it is): entries, how full,
+  evicted; {} when there is none."""
+  if isinstance(doc, dict):
+    if "pressure_scale" in doc:
+      return {k: doc.get(k) for k in ("entries", "entries6", "capacity",
+                                      "pressure_scale", "total_evicted")}
+    items = doc.values()
+  elif isinstance(doc, list):
+    items = doc
+  else:
+    return {}
+  for v in items:
+    got = conntrack_of(v)
+    if got:
+      return got
+  return {}
+
+def queued(ss_lines, ports):
+  """`ss -Htn state established` lines: how many have a local or peer
+  port in `ports`, and those of them with bytes queued either way
+  (receive queue, send queue, local, peer)."""
+  n = 0
+  stuck = []
+  for line in ss_lines:
+    f = line.split()
+    if len(f) < 4:
+      continue
+    local, peer = f[2], f[3]
+    lport = local.rpartition(":")[2]
+    pport = peer.rpartition(":")[2]
+    if lport not in ports and pport not in ports:
+      continue
+    n += 1
+    if f[0] != "0" or f[1] != "0":
+      stuck.append((int(f[0]), int(f[1]), local, peer))
+  return {"established": n, "queued": sorted(stuck, reverse=True)[:6]}
+
+def node_readout(run, args, ports):
+  """Per node: f-l7's counters, fd's conntrack, and the node's
+  established connections on `ports` with bytes queued."""
+  out = {}
+  for pod, (_ip, node) in base.pods(run, "kube-system",
+                                    "app.kubernetes.io/name=f").items():
+    row = {}
+    stats = run.k("exec", "-n", "kube-system", pod, "-c", "l7", "--", "cat",
+                  "/run/f-l7/stats.json", quiet=True, check=False)
+    try:
+      row["l7"] = l7_counters(json.loads(stats))
+    except ValueError:
+      row["l7"] = stats[-200:]
+    status = run.k("exec", "-n", "kube-system", pod, "-c", "fd", "--",
+                   "fctl", "status", quiet=True, check=False)
+    try:
+      row["ct"] = conntrack_of(json.loads(status))
+    except ValueError:
+      row["ct"] = status[-200:]
+    ss = subprocess.run([args.docker, "exec", node, "ss", "-Htn", "state",
+                         "established"], capture_output=True, text=True,
+                        check=False)
+    row["ss"] = queued(ss.stdout.splitlines(), ports)
+    out[node] = row
+  return out
+
+class NodeWatch:
+  """`node_readout` every few seconds in a thread while G11 and G12
+  run, each sample printed as it is taken, timed from `t0`."""
+
+  def __init__(self, run, args, ports, every=5.0):
+    self.run, self.args, self.ports, self.every = run, args, ports, every
+    self.t0 = time.time()
+    self._stop = threading.Event()
+    self._thread = threading.Thread(target=self._loop, daemon=True)
+
+  def _loop(self):
+    while not self._stop.is_set():
+      try:
+        got = node_readout(self.run, self.args, self.ports)
+      except Exception as exc:  # noqa: BLE001 - a round lost
+        got = {"error": str(exc)}
+      print(f"G11/G12 {time.time() - self.t0:+.0f} s: {got}", flush=True)
+      self._stop.wait(self.every)
+
+  def __enter__(self):
+    self._thread.start()
+    return self
+
+  def __exit__(self, *exc):
+    self._stop.set()
+    self._thread.join(timeout=60)
+
 def restart_under_load(run, results, args, w, addrs):
   """G11: fd restarted on every node while gw_load.py runs outside."""
   node_ips = set()
@@ -682,10 +922,13 @@ def restart_under_load(run, results, args, w, addrs):
   targets = ports + gateway
   load = subprocess.Popen(
     [args.docker, "exec", w.outside, "python3", "-c", LOAD.read_text(),
-     str(RESTART_LOAD_S), "one.example.test", *targets, "--threads", "1",
-     "--held", "1", "--protocol", "echo", "--pause", str(RESTART_PAUSE_S)],
+     str(RESTART_LOAD_S), "one.example.test", *targets, "--threads",
+     str(args.load_threads), "--held", "1", "--protocol", "echo",
+     "--pause", str(args.load_pause)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-  with SliceWatch(run, svc["metadata"]["name"]) as watch:
+  watch_ports = {str(node_port), "443", "8443"}
+  with SliceWatch(run, svc["metadata"]["name"]) as watch, \
+       NodeWatch(run, args, watch_ports, every=args.watch_every):
     time.sleep(RESTART_AFTER_S)
     t0 = time.time()
     if not args.no_restart:
@@ -694,16 +937,8 @@ def restart_under_load(run, results, args, w, addrs):
     out, err = load.communicate(timeout=RESTART_LOAD_S + 300)
   spans = not_ready_spans(watch.samples, t0)
   # What f-l7 and fd counted on each node, for a run that fails.
-  for pod, (_ip, node) in base.pods(run, "kube-system",
-                                    "app.kubernetes.io/name=f").items():
-    stats = run.k("exec", "-n", "kube-system", pod, "-c", "l7", "--", "cat",
-                  "/run/f-l7/stats.json", quiet=True, check=False)
-    try:
-      c = json.loads(stats)
-      c = {k: v for k, v in c.items() if k.startswith(("gw_", "term_"))}
-    except ValueError:
-      c = stats[-200:]
-    print(f"G11/G12 {node}: f-l7 {c}", flush=True)
+  for node, row in node_readout(run, args, watch_ports).items():
+    print(f"G11/G12 {node}: {row}", flush=True)
   try:
     summary = json.loads(out.strip().splitlines()[-1])
   except (ValueError, IndexError):
@@ -734,12 +969,22 @@ def main():
                   help="delete the cluster and the client at the end")
   ap.add_argument("--docker", default="docker")
   ap.add_argument("--restart-only", action="store_true",
-                  help="G11 and G12 alone, once the Gateway is programmed")
+                  help="G11, G12 and G13 alone, once the Gateway is "
+                  "programmed")
   ap.add_argument("--fd-image", default="",
                   help="the fd container's image, where not --image: "
                   "an fd of another build beside this f-l7")
   ap.add_argument("--l7-image", default="",
                   help="the l7 container's image, where not --image")
+  ap.add_argument("--load-pause", type=float, default=RESTART_PAUSE_S,
+                  help="G11 and G12: seconds between one connection and "
+                  "the next of a load thread (0: unpaced, a flood)")
+  ap.add_argument("--load-threads", type=int, default=1,
+                  help="G11 and G12: load threads a target")
+  ap.add_argument("--watch-every", type=float, default=5.0,
+                  help="G11 and G12: seconds between the per-node "
+                  "readouts (f-l7's counters, fd's conntrack, queued "
+                  "connections) printed while the load runs")
   ap.add_argument("--no-restart", action="store_true",
                   help="G11 and G12's load with fd left alone: the "
                   "control")
@@ -814,6 +1059,7 @@ def main():
                      for a in addrs},
             lambda g: all(v[0] == "OK" for v in g.values()))
     restart_under_load(run, results, args, w, addrs)
+    tuple_clash(run, results, args, w, addrs)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -823,7 +1069,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  want = 2 if args.restart_only else CHECKS
+  want = 3 if args.restart_only else CHECKS
   ok = len(results) == want
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")

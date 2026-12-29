@@ -139,3 +139,50 @@ def test_a_mix_gives_fd_and_f_l7_images_of_their_own():
   images = {c["name"]: c["image"]
             for c in out[1]["spec"]["template"]["spec"]["containers"]}
   assert images == {"fd": "f:new", "l7": "f:old", "agent": "c:new"}
+
+def test_the_node_readout_finds_f_l7s_counters_nested_or_not():
+  now = {"v": 1, "counters": {"gw_accepted": 5, "gw_routed": 5,
+                              "term_reset": 0, "flows": 9}}
+  assert kg.l7_counters(now) == {"gw_accepted": 5, "gw_routed": 5}
+  # An f-l7 from before said them at the top.
+  assert kg.l7_counters({"gw_held": 2, "syn": 3}) == {"gw_held": 2}
+  assert kg.l7_counters([]) == {}
+
+def test_the_node_readout_finds_conntrack_wherever_status_has_it():
+  st = {"components": [{"name": "x"}, {"conntrack": {
+    "entries": 10, "entries6": 2, "capacity": 65536,
+    "pressure_scale": 1000, "total_evicted": 4, "timeouts": {}}}]}
+  assert kg.conntrack_of(st) == {"entries": 10, "entries6": 2,
+                                 "capacity": 65536,
+                                 "pressure_scale": 1000,
+                                 "total_evicted": 4}
+  assert kg.conntrack_of({"l7": {}}) == {}
+
+def test_the_node_readout_lists_connections_with_bytes_queued():
+  lines = ["0 0 172.20.0.2:29000 172.20.0.9:40000",
+           "12 0 172.20.0.2:29000 172.20.0.9:40001",
+           "0 7 [fd00::2]:51000 [fd00::5]:8443",
+           "5 5 172.20.0.2:22 172.20.0.9:40002",
+           "short"]
+  got = kg.queued(lines, {"29000", "8443"})
+  assert got == {"established": 3, "queued": [
+    (12, 0, "172.20.0.2:29000", "172.20.0.9:40001"),
+    (0, 7, "[fd00::2]:51000", "[fd00::5]:8443")]}
+
+def test_g13_passes_only_where_held_connections_echoed_and_met_the_clash():
+  met = {"echo": ["ok", "ok", "ok"],
+         "others": [["a:29000", "TimeoutError"], ["b:29000", "ok"]]}
+  missed = {"echo": ["ok", "ok", "ok"],
+            "others": [["a:29000", "ok"], ["b:29000", "ok"]]}
+  assert kg.met_clash(met) and not kg.met_clash(missed)
+  assert kg.judge_clash({"IPv4": [missed, met], "IPv6": [met]})[0]
+  # The held one cut, in any run.
+  cut = dict(met, echo=["ok", "ok", "TimeoutError"])
+  assert not kg.judge_clash({"IPv4": [cut], "IPv6": [met]})[0]
+  # Never met: nothing was shown.
+  assert not kg.judge_clash({"IPv4": [missed, missed], "IPv6": [met]})[0]
+  refused = {"echo": ["open:ConnectionRefusedError"]}
+  assert not kg.judge_clash({"IPv4": [refused]})[0]
+  assert not kg.judge_clash({"IPv4": [{"error": "no output"}]})[0]
+  assert not kg.judge_clash({"IPv4": []})[0]
+  assert not kg.judge_clash({})[0]
