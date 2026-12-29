@@ -206,10 +206,11 @@ def test_a_tls_name_taken_out_waits_for_f_l7_to_hold_its_tables(tmp_path):
   doc = status.document(a.state, None, fd)
   assert doc["fqdn"]["enforced"] == ["shop/f0"]
   assert doc["fqdn"]["digests"] == {"shop/f0": version(one, "shop/f0")}
-  # A pass that changes nothing asks fd nothing more, and keeps the wait.
+  # A pass that changes nothing keeps the wait, asking fd once more
+  # whether it started again since (its epoch).
   asked = fd.asked
   a.once(one)
-  assert fd.asked == asked
+  assert fd.asked == asked + 1
   assert a.state.facts()["fqdn"]["l7_waits"] == {"shop/f0": 8}
 
 def test_a_policy_without_names_never_waits_for_f_l7(tmp_path):
@@ -256,10 +257,14 @@ def test_a_firewallpolicy_by_name_waits_for_f_l7_too(tmp_path):
 # --- status: f-l7's table generation -----------------------------------------
 
 def l7(generation, held, pending=False, connected=True, state="up",
-       enabled=True, refused=None):
+       enabled=True, refused=None, epoch=None, told=None):
   sends = {"generation": generation, "held": held, "pending": pending}
   if refused is not None:
     sends["refused"] = refused
+  if epoch is not None:
+    sends["epoch"] = epoch
+  if told is not None:
+    sends["told"] = told
   return {"enabled": enabled, "connected": connected, "state": state,
           "handoff": {"table_sends": sends}}
 
@@ -310,7 +315,7 @@ def test_fd_facts_say_f_l7s_generations():
   got = status.fd_facts_of({"fd_version": "x", "l7": l7(3, 2, True)})
   assert got["l7"] == {"enabled": True, "connected": True, "state": "up",
                        "generation": 3, "pending": True, "held": 2,
-                       "refused": None}
+                       "refused": None, "epoch": None, "told": None}
   # An fd before the generations: none said.
   old = {"enabled": True, "connected": True, "state": "up",
          "handoff": {"table_sends": {"generation": 3}}}
@@ -408,9 +413,22 @@ def test_a_refused_handoff_refuses_every_version_with_rules_by_name():
   # One sent after it (a fixed version on its way): not answered yet.
   assert status.l7_refusal(status.l7_facts(l7(7, 5, refused=r)), 7) is None
   assert not status.l7_holds(status.l7_facts(l7(7, 5, refused=r)), 7)
-  # f-l7 not deciding at all: the zones' fail mode, as before.
+  # Its heartbeat stale (an f-l7 that refused its connection's first
+  # handoff beats none): still what it says.
   assert status.l7_refusal(
-    status.l7_facts(l7(6, 5, state="stale", refused=r)), 6) is None
+    status.l7_facts(l7(6, 5, state="stale", refused=r)), 6) == r
+  assert not status.l7_holds(
+    status.l7_facts(l7(6, 5, state="stale", refused=r)), 6)
+  # Not connected: the zones' fail mode, as before.
+  assert status.l7_refusal(
+    status.l7_facts(l7(6, 5, connected=False, refused=r)), 6) is None
+  # A refused table update from an f-l7 whose heartbeat is stale (stuck,
+  # it decides nothing): the fail mode.
+  t = refusal("tables", 6, 5)
+  assert status.l7_refusal(
+    status.l7_facts(l7(6, 5, state="stale", refused=t)), 6) is None
+  assert status.l7_holds(
+    status.l7_facts(l7(6, 5, state="stale", refused=t)), 6)
 
 def test_a_refused_table_update_refuses_the_versions_it_carried():
   r = refusal("tables", 6, 4)
@@ -540,3 +558,175 @@ def test_an_fqdnpolicys_refusal_is_said_on_it():
   # Gone with the policy: nothing more said.
   assert said.observe({"fqdn": {"enforced": [], "refused": []}}) == []
   assert len(posted) == 1
+
+# --- fd or f-l7 started again while f-l7 refused -----------------------------
+
+def test_fd_says_its_epoch_and_whether_f_l7_said_anything():
+  got = status.l7_facts(l7(1, None, epoch="ab" * 8, told=False))
+  assert got["epoch"] == "ab" * 8 and got["told"] is False
+  for bad in (3, "", None):
+    assert status.l7_facts(l7(1, 1, epoch=bad))["epoch"] is None
+  assert status.l7_facts(l7(1, 1, told="yes"))["told"] is None
+
+# The sequence: fd numbered its table sends up to 31, f-l7 refused 31's
+# tables (holding 30), and the version waiting for 31 was refused. fd
+# started again: its sends count from 1, and its handoff of the tables
+# it kept on disk (the same 60 names) is refused at generation 1, f-l7
+# holding nothing of this fd's. Against those numbers, 31 is "sent
+# after the refusal" (pending, not refused) and a version waiting for 3
+# "held before it" (in force): neither is so.
+OLD, NEW = "0" * 15 + "1", "0" * 15 + "2"
+
+def test_a_wait_from_before_fd_started_again_is_no_generation():
+  fact = {"enforced": ["late", "early", "plain"],
+          "digests": {"late": "1", "early": "2", "plain": "3"},
+          "pending": [], "refused": [],
+          "l7_waits": {"late": 31, "early": 3}, "l7_epoch": OLD,
+          "l7_names": ["late", "early"]}
+  before = status.l7_facts(l7(31, 30, epoch=OLD,
+                              refused=refusal("tables", 31, 30)))
+  out = status.by_name_against_fd(fact, before)
+  assert [r["name"] for r in out["refused"]] == ["late"]
+  assert out["enforced"] == ["early", "plain"]
+  # fd's handoff of the same tables refused, in its numbering.
+  after = status.l7_facts(l7(1, 0, epoch=NEW,
+                             refused=refusal("handoff", 1, 0)))
+  out = status.by_name_against_fd(fact, after)
+  assert sorted(r["name"] for r in out["refused"]) == ["early", "late"]
+  assert all(r["reason"].startswith(status.L7_REFUSED["handoff"])
+             for r in out["refused"])
+  assert out["enforced"] == ["plain"] and out["pending"] == []
+  # The same numbers read without the epoch (what /status did): both
+  # "sent after the refusal" of generation 1, pending, until fd's
+  # sends reach 31 again.
+  old_way = dict(fact)
+  del old_way["l7_epoch"]
+  out = status.by_name_against_fd(old_way, after)
+  assert [p["name"] for p in out["pending"]] == ["late", "early"]
+  # fd's handoff taken this time, and a table update of its refused:
+  # `early` waited for 3 of the old numbering, which says nothing of
+  # what the new fd's 2 and 3 carry. Pending until the next pass waits
+  # again, not in force on the old number.
+  after = status.l7_facts(l7(3, 2, epoch=NEW,
+                             refused=refusal("tables", 3, 2)))
+  out = status.by_name_against_fd(fact, after)
+  assert sorted(p["name"] for p in out["pending"]) == ["early", "late"]
+  assert out["refused"] == [] and out["enforced"] == ["plain"]
+  # Read without the epoch, the old 3 is the new fd's refused 3:
+  # `early` refused on another fd's number.
+  out = status.by_name_against_fd(old_way, after)
+  assert [r["name"] for r in out["refused"]] == ["early"]
+  # Not connected: the fail mode, as for any version.
+  gone = status.l7_facts(l7(3, 2, epoch=NEW, connected=False))
+  assert status.by_name_against_fd(fact, gone) is fact
+  # An fd before epochs says none: the waits stand as they are.
+  plain = status.l7_facts(l7(31, 31))
+  assert status.by_name_against_fd(fact, plain) is fact
+
+# f-l7 started again: the old one's heartbeat still looks fresh for a
+# moment, and fd says nothing yet of what the new one holds. Pending,
+# not in force on the old f-l7's word; then its refusal of the handoff,
+# heartbeat or not.
+def test_an_f_l7_started_again_is_heard_before_anything_is_in_force():
+  fact = {"enforced": ["a", "b"], "digests": {"a": "1", "b": "2"},
+          "pending": [], "refused": [], "l7_waits": {"a": 6},
+          "l7_epoch": OLD, "l7_names": ["a", "b"]}
+  quiet = status.l7_facts(l7(7, None, epoch=OLD, told=False))
+  out = status.by_name_against_fd(fact, quiet)
+  assert sorted(p["name"] for p in out["pending"]) == ["a", "b"]
+  assert out["enforced"] == []
+  # Its heartbeat stale too: the fail mode decides, as for any f-l7
+  # that decides nothing.
+  stale = status.l7_facts(l7(7, None, epoch=OLD, told=False,
+                             state="stale"))
+  assert status.by_name_against_fd(fact, stale) is fact
+  # It refused the handoff, and beats no heartbeat: refused, the fail
+  # mode in force.
+  r = refusal("handoff", 7, 0)
+  for st in ("up", "stale"):
+    said = status.l7_facts(l7(7, 0, epoch=OLD, told=True, state=st,
+                              refused=r))
+    out = status.by_name_against_fd(fact, said)
+    assert sorted(x["name"] for x in out["refused"]) == ["a", "b"], st
+    assert out["enforced"] == []
+  assert out["refused"][0]["in_force"] == status.L7_REFUSED_FAILING
+  # Taken: in force.
+  took = status.l7_facts(l7(7, 7, epoch=OLD, told=True))
+  assert status.by_name_against_fd(fact, took) is fact
+
+def test_the_problems_say_a_refusal_from_an_f_l7_that_holds_nothing():
+  r = refusal("handoff", 7, 0)
+  said = l7(7, 0, state="stale", told=True, refused=r)
+  doc = {"fd": {"l7": status.l7_facts(said)}}
+  (p,) = [p for p in status.problems(doc) if p.startswith("f-l7 refused")]
+  assert "each zone's fail mode decides" in p
+
+def test_the_agent_waits_again_once_fd_started_again(tmp_path):
+  fd = L7Fd(generation=2, held=1)
+  fd.l7["handoff"]["table_sends"].update(epoch=OLD, told=True)
+  rec = make_reconciler(tmp_path, fd)
+  rec.config = translate.Config(node_name="n1", l7=True,
+                                table_dir=rec.config.table_dir)
+  args = agent_mod.build_parser().parse_args([
+    "--node-name", "n1", "--record-dir", str(tmp_path / "cni"),
+    "--state-dir", str(tmp_path / "agent")])
+  args.routes = False
+  args.cni_conf_dir = ""
+  a = agent_mod.Agent(args, fd, None, rec, ids.Allocator())
+  c = fw_cluster(tiktok())
+  a.once(c)
+  fact = a.state.facts()["firewall"]
+  assert fact["l7_waits"] == {"no-tiktok": 2}
+  assert fact["l7_epoch"] == OLD
+  # fd started again, f-l7 not connected to it yet: nothing to wait
+  # for now, and the pass is not settled, so the next one waits again.
+  fd.l7["handoff"]["table_sends"].update(generation=0, held=None,
+                                         epoch=NEW)
+  fd.l7["connected"] = False
+  a.pending = False
+  a.once(c)
+  assert a.pending
+  assert a.state.facts()["firewall"]["l7_epoch"] == OLD
+  # Connected: generation 1 of its own, f-l7 holding it.
+  fd.l7["connected"] = True
+  fd.l7["handoff"]["table_sends"].update(generation=1, held=1, epoch=NEW)
+  doc = status.document(a.state, None, fd)
+  assert doc["firewall"]["enforced"] == []
+  assert doc["firewall"]["pending"][0]["reason"] == status.L7_TAKING
+  # The next pass waits again, in its numbering: in force.
+  a.once(c)
+  fact = a.state.facts()["firewall"]
+  assert fact["l7_waits"] == {"no-tiktok": 1}
+  assert fact["l7_epoch"] == NEW
+  assert status.document(a.state, None, fd)["firewall"]["enforced"] == [
+    "no-tiktok"]
+  # Again, its handoff refused: refused, saying so.
+  fd.l7["handoff"]["table_sends"].update(
+    generation=1, held=0, epoch=OLD, refused=refusal("handoff", 1, 0))
+  a.once(c)
+  doc = status.document(a.state, None, fd)
+  assert a.state.facts()["firewall"]["l7_epoch"] == OLD
+  assert doc["firewall"]["enforced"] == []
+  assert doc["firewall"]["refused"][0]["reason"].startswith(
+    status.L7_REFUSED["handoff"])
+
+# fd not answering (stopped, or started again and not up yet): what
+# f-l7 holds is fd's to say, so a version with rules by name is
+# unknown, not in force by the loop's last word and not refused.
+def test_a_version_by_name_is_unknown_while_fd_does_not_answer():
+  facts = {"firewall": {"enforced": ["a", "c"],
+                        "digests": {"a": "1", "c": "3"},
+                        "pending": [], "refused": [],
+                        "l7_waits": {"a": 6}, "l7_epoch": OLD},
+           "fqdn": {"enforced": ["shop/f0"], "digests": {"shop/f0": "9"},
+                    "pending": [], "refused": [],
+                    "l7_names": ["shop/f0"]}}
+  out = status.against_fd(facts, {"up": False, "error": "gone"})
+  assert out["firewall"]["enforced"] == ["c"]
+  assert out["firewall"]["refused"] == [{
+    "name": "a", "reason": status.L7_UNKNOWN, "in_force": "unknown",
+    "state": "unknown"}]
+  assert out["fqdn"]["enforced"] == []
+  assert status.state_counts(out["firewall"], "firewall")["unknown"] == 1
+  # The metrics with no answer of fd's at all keep the loop's word.
+  assert status.against_fd(facts, {})["firewall"] is facts["firewall"]

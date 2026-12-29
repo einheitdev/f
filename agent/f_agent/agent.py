@@ -427,6 +427,9 @@ class Agent:
     # with them, which f-l7 is to hold before /status says them in
     # force (status.by_name_against_fd).
     self.l7_waits = {}
+    # The epoch of fd's table generations l7_waits are numbered in
+    # (status.l7_stale), None before fd said one.
+    self.l7_epoch = None
     # {(kind, name)}: the policies in force with rules by name, as the
     # last pass found them, which a handoff f-l7 refused leaves without
     # them; and {(kind, name): uid}, for the Events of l7_refusals.
@@ -1011,6 +1014,8 @@ class Agent:
              if k == kind and digests.get(name) == dg}
     if waits:
       fact["l7_waits"] = waits
+      if self.l7_epoch is not None:
+        fact["l7_epoch"] = self.l7_epoch
     named = sorted(n for k, n in self.l7_named
                    if k == kind and n in digests)
     if named:
@@ -1026,7 +1031,13 @@ class Agent:
     table writes; /status says those versions in force once f-l7 says
     it holds that generation. Not asked when f-l7 is not there to
     wait for (off, or not connected: the zones' fail mode decides
-    every held connection)."""
+    every held connection).
+
+    The generations are numbered in fd's epoch (`l7_epoch`, said with
+    them): fd started again counts from 1 again, and every version
+    still waited for waits again, at the generation that holds this
+    pass's writes in the new numbering (status.l7_stale says them
+    pending until then)."""
     now = self._carried_now()
     for key, (dg, _gen) in list(self.l7_waits.items()):
       if now.get(key[0], {}).get(key[1]) != dg:
@@ -1048,16 +1059,32 @@ class Agent:
     fresh = {(k, n): now[k][n] for k, n in named
              if n in now.get(k, {}) and had.get(k, {}).get(n) != now[k][n]}
     call = getattr(self.fd, "call", None)
-    if not fresh or call is None:
+    if not (fresh or self.l7_waits) or call is None:
       return
     try:
-      gen = node_status.l7_target(call("l7", timeout=3.0))
+      got = call("l7", timeout=3.0)
     except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
       LOG.debug("l7: cannot ask fd which table generation f-l7 gets: %s",
                 exc)
-      gen = None
-    if gen is None:
       return
+    epoch = (node_status.l7_facts(got) or {}).get("epoch")
+    again = epoch is not None and self.l7_epoch not in (None, epoch)
+    gen = node_status.l7_target(got)
+    if gen is None:
+      if again and self.l7_waits:
+        # fd started again and f-l7 is not connected to it yet: the
+        # next pass, a full one at the next --resync, waits again.
+        self.pending = True
+      return
+    if again:
+      LOG.info("l7: fd started again (its table generations from %s, "
+               "%s before): %d version(s) with rules by name wait "
+               "again, for generation %s", epoch, self.l7_epoch,
+               len(self.l7_waits), gen)
+      fresh.update({key: dg for key, (dg, _gen) in self.l7_waits.items()
+                    if key in named})
+      self.l7_waits = {}
+    self.l7_epoch = epoch
     for key, dg in fresh.items():
       self.l7_waits[key] = (dg, gen)
 
