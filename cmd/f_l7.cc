@@ -46,10 +46,10 @@
 #include "f/l7/gateway.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
+#include "f/l7/intake.h"
 #include "f/l7/policy_store.h"
 #include "f/l7/quic.h"
 #include "f/l7/raw_socket.h"
-#include "f/l7/refusal.h"
 #include "f/l7/report.h"
 #include "f/l7/seccomp.h"
 #include "f/l7/table_delta.h"
@@ -148,7 +148,7 @@ auto ListenersOf(const f::l7::Handoff& h) -> std::vector<ListenPair> {
   }
 }
 
-class Service {
+class Service : public f::l7::Intake::Host {
  public:
   Service(f::l7::Limits limits, f::l7::TermLimits term_limits,
           size_t workers, std::string stats_path, std::string health_path,
@@ -168,41 +168,51 @@ class Service {
   auto operator=(const Service&) -> Service& = delete;
   Service(Service&&) = delete;
   auto operator=(Service&&) -> Service& = delete;
-  ~Service() {
+  ~Service() override {
     StopWorkers();
     StopTerms();
     StopGateway();
-    ForgetRefused();
   }
 
   /// Takes a handoff: the policy, and the maps and sockets.
   auto Take(f::l7::Handoff handoff) -> bool {
-    auto policy = f::l7::PolicyOf(handoff.doc);
-    if (!policy) {
-      Refuse(std::move(handoff), policy.error(), true);
-      return false;
+    return intake_.Take(std::move(handoff));
+  }
+
+  /// A table update (f/l7/handoff.h): the tables a runtime write
+  /// changed, whole or as a delta (f/l7/table_delta.h), the flows and
+  /// the workers left as they are (f/l7/intake.h).
+  void Update(const nlohmann::json& doc) { intake_.Update(doc); }
+
+  /// Intake::Host: the workers stopped, before a handoff is put in
+  /// force.
+  void Quiesce() override { StopWorkers(); }
+
+  /// Intake::Host: what f-l7 tells fwd goes on datagram socket `fd`.
+  void ReportOn(int fd) override { drops_.SetFd(fd); }
+  void Report(const std::vector<uint8_t>& bytes) override {
+    drops_.Send(bytes);
+  }
+  void Failed(std::string why) override { Fail(std::move(why)); }
+  void Log(f::l7::Intake::Level level, std::string_view text) override {
+    switch (level) {
+      case f::l7::Intake::Level::kInfo:
+        spdlog::info("{}", text);
+        break;
+      case f::l7::Intake::Level::kWarn:
+        spdlog::warn("{}", text);
+        break;
+      case f::l7::Intake::Level::kError:
+        spdlog::error("{}", text);
+        break;
     }
-    if (auto over = f::l7::BudgetError(policy->tables, store_.MaxEntries());
-        !over.empty()) {
-      Refuse(std::move(handoff), over, true);
-      return false;
-    }
-    for (auto name : kRingMaps) {
-      if (handoff.Fd(name) < 0) {
-        Refuse(std::move(handoff), std::format("no {}", name), false);
-        return false;
-      }
-    }
-    if (handoff.Fd(f::l7::kFdConntrack) < 0 ||
-        handoff.Fd(f::l7::kFdCfg) < 0 || handoff.Fd(f::l7::kFdRaw4) < 0) {
-      Refuse(std::move(handoff), "conntrack, cfg and raw4 are needed",
-             false);
-      return false;
-    }
-    auto zones = policy->ruleset.zones.size();
-    const uint64_t generation = f::l7::TableGenerationOf(handoff.doc);
-    store_.SetWhole(std::move(*policy), generation);
-    StopWorkers();
+  }
+
+  /// Intake::Host: the handoff's maps and sockets, the workers and the
+  /// terminators on them.
+  auto Install(f::l7::Handoff handoff) -> bool override {
+    auto policy = shared_.GetPolicy();
+    auto zones = policy ? policy->ruleset.zones.size() : 0;
     auto next = std::make_unique<Held>();
     next->handoff = std::move(handoff);
     const auto& h = next->handoff;
@@ -228,10 +238,6 @@ class Service {
     }
     next->sender = std::make_unique<f::l7::RawSender>(
         h.Fd(f::l7::kFdRaw4), h.Fd(f::l7::kFdRaw6), link);
-    drops_.SetFd(h.Fd(f::l7::kFdDrops));
-    // A refused handoff's datagram socket, which said the refusal:
-    // the workers are stopped, and this one says what follows.
-    CloseOwnDrops();
     // The workers are stopped: no verdict is written while the flows a
     // reload's rules moved are written with where those are now.
     SweepDecided(*next);
@@ -271,13 +277,6 @@ class Service {
     StartTerms();
     Fail("");
     taken_.store(true);
-    taken_here_ = true;
-    resync_asked_ = UINT64_MAX;
-    // Taken: whatever was refused before (or kept to try again) is
-    // put right by this ruleset and its tables.
-    ForgetRefused();
-    refusals_.HandoffTaken();
-    SayTables(false);
     spdlog::info(
         "handoff taken: {} zone(s) held, policy {:08x} stamp {:06x}, {} "
         "worker(s), {} proxy listener(s), mark 0x{:x}, {}",
@@ -403,189 +402,6 @@ class Service {
     }
   }
 
-  /// A table update (f/l7/handoff.h): the tables a runtime write
-  /// changed, whole or as a delta (f/l7/table_delta.h), the flows and
-  /// the workers left as they are. A delta f-l7 cannot take (another
-  /// generation than it holds, or one that does not read) changes
-  /// nothing, and fwd is asked for the tables whole.
-  void Update(const nlohmann::json& doc) {
-    auto& c = shared_.counters;
-    if (f::l7::IsTableDelta(doc)) {
-      auto r = store_.ApplyDelta(doc);
-      c.table_standby_copies.store(store_.StandbyCopies(),
-                                   std::memory_order_relaxed);
-      if (r.outcome == f::l7::PolicyStore::Outcome::kApplied) {
-        c.table_updates.fetch_add(1, std::memory_order_relaxed);
-        c.table_deltas.fetch_add(1, std::memory_order_relaxed);
-        spdlog::info("table update taken: a delta of {} entries, "
-                     "generation {}",
-                     r.entries, store_.Generation());
-        refusals_.TablesTaken(store_.Generation());
-        // fwd says in its status which generation f-l7 decides by.
-        SayTables(false);
-        return;
-      }
-      c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
-      if (r.outcome == f::l7::PolicyStore::Outcome::kOverBudget) {
-        // It reads: the tables whole would be past the bound too. Said
-        // to fwd; the next delta, from past what f-l7 holds, asks for
-        // them whole again.
-        RefuseTables(f::l7::TableGenerationOf(doc), r.error);
-        return;
-      }
-      if (r.outcome == f::l7::PolicyStore::Outcome::kGap) {
-        c.table_delta_gaps.fetch_add(1, std::memory_order_relaxed);
-      }
-      // Asked once per generation held: the deltas already on their
-      // way are refused the same, and one whole update answers all.
-      if (resync_asked_ != store_.Generation()) {
-        spdlog::warn("table delta refused: {}; the tables stay at "
-                     "generation {}, asking fwd for them whole",
-                     r.error, store_.Generation());
-        resync_asked_ = store_.Generation();
-        SayTables(true);
-      }
-      return;
-    }
-    if (refused_) {
-      // fwd hands no ruleset again before its next reload: the one
-      // refused is tried again with these tables, which may now read.
-      Retry(doc);
-      return;
-    }
-    if (auto r = store_.ApplyWhole(doc); !r) {
-      c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
-      RefuseTables(f::l7::TableGenerationOf(doc), r.error());
-      return;
-    }
-    refusals_.TablesTaken(store_.Generation());
-    resync_asked_ = UINT64_MAX;
-    c.table_updates.fetch_add(1, std::memory_order_relaxed);
-    spdlog::info("table update taken: {} table(s), generation {}",
-                 doc.value("tables", nlohmann::json::object()).size(),
-                 store_.Generation());
-    SayTables(false);
-  }
-
-  /// Tells fwd the table delta format f-l7 reads and the generation it
-  /// holds, asking for every table whole with `resync` (f/l7/report.h);
-  /// that it reads a ruleset offered ahead of a reload; and that it
-  /// says so after every update it takes (`acks`).
-  void SayTables(bool resync) {
-    drops_.Send(f::l7::EncodeTagged(
-        f::l7::kTablesTag,
-        {{"v", f::l7::kReportVersion},
-         {"delta", f::l7::kTableDeltaVersion},
-         {"ruleset_offer", offers_ahead_ ? f::l7::kRulesetOfferVersion : 0},
-         {"generation", store_.Generation()},
-         {"resync", resync},
-         {"acks", f::l7::kTablesAckVersion},
-         {"refused", refusals_.Json()}}));
-  }
-
-  /// A handoff refused for `why`: what f-l7 held stays in force, the
-  /// refusal is said to fwd (on the refused handoff's own datagram
-  /// socket, which is this connection's even before any handoff was
-  /// taken on it), and one refused for its ruleset or tables is kept
-  /// (`keep`) to be tried again with the next tables fwd sends whole.
-  void Refuse(f::l7::Handoff handoff, const std::string& why, bool keep) {
-    spdlog::error("handoff refused: {}; {}", why,
-                  held_ ? "the previous ruleset stays" : "no ruleset is held");
-    Fail(std::format("handoff refused: {}", why));
-    uint64_t generation = f::l7::TableGenerationOf(handoff.doc);
-    refusals_.HandoffRefused(generation,
-                             taken_here_ ? store_.Generation() : 0, why);
-    AdoptDrops(&handoff);
-    // The deltas that follow are from past what f-l7 holds: the first
-    // asks for the tables whole, which `Retry` tries this one with.
-    resync_asked_ = UINT64_MAX;
-    ForgetRefused();
-    if (keep) {
-      refused_ = std::move(handoff);
-    } else {
-      handoff.CloseAll();
-    }
-    SayTables(false);
-  }
-
-  /// A table update of `generation` refused for `why`: the tables stay
-  /// as they were, said to fwd, and the next one from past them is
-  /// asked for whole.
-  void RefuseTables(uint64_t generation, const std::string& why) {
-    spdlog::error("table update of generation {} refused: {}; the tables "
-                  "stay at generation {}",
-                  generation, why, store_.Generation());
-    refusals_.TablesRefused(generation, store_.Generation(), why);
-    resync_asked_ = UINT64_MAX;
-    SayTables(false);
-  }
-
-  /// The handoff refused before, with the tables of whole update `doc`
-  /// over its own, taken now if it can be.
-  void Retry(const nlohmann::json& doc) {
-    if (!refused_) {
-      return;
-    }
-    auto h = std::move(*refused_);
-    refused_.reset();
-    if (!h.doc.contains("tables") || !h.doc["tables"].is_object()) {
-      h.doc["tables"] = nlohmann::json::object();
-    }
-    if (doc.contains("tables") && doc["tables"].is_object()) {
-      for (const auto& [source, text] : doc["tables"].items()) {
-        h.doc["tables"][source] = text;
-      }
-    }
-    h.doc["table_generation"] = f::l7::TableGenerationOf(doc);
-    // Its datagram socket was taken out when it was refused
-    // (`AdoptDrops`) and says what f-l7 tells fwd since: back in it,
-    // which the handoff taken hands on as its own.
-    if (h.Fd(f::l7::kFdDrops) < 0 && own_drops_ >= 0) {
-      auto it = std::ranges::find(h.fds, f::l7::kFdDrops,
-                                  &f::l7::NamedFd::name);
-      if (it == h.fds.end()) {
-        h.fds.push_back({std::string(f::l7::kFdDrops), own_drops_});
-      } else {
-        it->fd = own_drops_;
-      }
-      own_drops_ = -1;
-    }
-    spdlog::info("table update of generation {}: the handoff refused "
-                 "before is tried again with it",
-                 f::l7::TableGenerationOf(doc));
-    Take(std::move(h));
-  }
-
-  /// A refused handoff's datagram socket, taken out of it before it is
-  /// closed: what f-l7 says to fwd goes there until a handoff is taken.
-  void AdoptDrops(f::l7::Handoff* h) {
-    for (auto& f : h->fds) {
-      if (f.name != f::l7::kFdDrops || f.fd < 0) {
-        continue;
-      }
-      drops_.SetFd(f.fd);
-      CloseOwnDrops();
-      own_drops_ = f.fd;
-      f.fd = -1;
-      return;
-    }
-  }
-
-  void CloseOwnDrops() {
-    if (own_drops_ >= 0) {
-      ::close(own_drops_);
-      own_drops_ = -1;
-    }
-  }
-
-  /// The refused handoff kept to try again, closed.
-  void ForgetRefused() {
-    if (refused_) {
-      refused_->CloseAll();
-      refused_.reset();
-    }
-  }
-
   /// A ruleset fwd offered ahead of a reload (f/l7/handoff.h): kept
   /// beside the one in force for the copies the reload's programs
   /// stamp with it, until the handoff puts it in force. Nothing else
@@ -696,8 +512,7 @@ class Service {
   /// try again was the connection's before.
   void SetConnected(bool connected) {
     connected_.store(connected);
-    taken_here_ = false;
-    ForgetRefused();
+    intake_.ConnectionChanged();
   }
 
   /// The facts f-l7's state is read from (f/l7/health.h).
@@ -890,18 +705,9 @@ class Service {
   f::l7::PolicyStore store_{[this](std::shared_ptr<const f::l7::Policy> p) {
     shared_.SetPolicy(std::move(p), NowNs());
   }};
-  /// The generation a whole update was last asked for at.
-  uint64_t resync_asked_ = UINT64_MAX;
-  /// What f-l7 refused, said to fwd with every "FL7T" while it stands.
-  f::l7::Refusals refusals_;
-  /// A handoff refused for its ruleset or tables, with its
-  /// descriptors, tried again with the next tables sent whole.
-  std::optional<f::l7::Handoff> refused_;
-  /// Whether a handoff was taken on this connection to fwd: one
-  /// refused before any says f-l7 holds nothing of this fwd's.
-  bool taken_here_ = false;
-  /// A refused handoff's datagram socket, while `drops_` sends on it.
-  int own_drops_ = -1;
+  /// What f-l7 makes of fwd's handoffs and table updates, and tells it
+  /// back (f/l7/intake.h).
+  f::l7::Intake intake_{&store_, &shared_.counters, this, offers_ahead_};
   f::l7::TermLimits term_limits_;
   std::vector<std::unique_ptr<TermSlot>> terms_;
   std::atomic<bool> terms_stopping_{false};

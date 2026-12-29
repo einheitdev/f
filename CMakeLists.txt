@@ -525,6 +525,7 @@ add_library(libf-l7d STATIC
   src/l7/decided.cc
   src/l7/handoff.cc
   src/l7/health.cc
+  src/l7/intake.cc
   src/l7/policy_store.cc
   src/l7/raw_socket.cc
   src/l7/refusal.cc
