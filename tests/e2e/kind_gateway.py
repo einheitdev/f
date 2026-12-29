@@ -74,11 +74,14 @@ a name, and check:
       share its 4-tuple does not connect (its SYN dropped, counted
       `clash`); before, it took the tuple and the held one stalled,
       which a flood of new connections walking the client's ports met
-      by chance (G11 and G12 unpaced). The other order (held to a
-      node's address, then the Gateway's from its port) is said, not
-      judged: the agent's uplink reads no conntrack, so it does not
-      know that direct connection, and the newer one still takes the
-      tuple.
+      by chance (G11 and G12 unpaced). And the other order: a
+      connection held straight to a node's own address at the node
+      port, then from its port to the Gateway's address, again from
+      another port (each node's address in turn) until one was given
+      the node the held one is at: the held one carries bytes
+      throughout and that newer one does not connect. The agent's
+      uplink reads no conntrack; it asks the node's own sockets
+      (`bpf_skc_lookup_tcp`), which hold the direct connection.
 
 Never touches the machine's own network: the cluster and the client are
 containers on kind's network. `--delete` removes them.
@@ -271,13 +274,15 @@ def judge_clash(rows):
 
 def clash_runs(args, w, held, others, port, tries):
   """CLASH from `port` on, until a run meets the clash or `tries` runs:
-  the runs."""
+  the runs. `held` is the held target, or a list of them taken in
+  turn, one a run."""
   runs = []
+  helds = [held] if isinstance(held, str) else list(held)
   for i in range(tries):
     r = subprocess.run([args.docker, "exec", w.outside, "python3", "-c",
-                        CLASH, held, str(port + i), "one.example.test",
-                        *others], capture_output=True, text=True,
-                       check=False)
+                        CLASH, helds[i % len(helds)], str(port + i),
+                        "one.example.test", *others],
+                       capture_output=True, text=True, check=False)
     try:
       runs.append(json.loads(r.stdout.strip().splitlines()[-1]))
     except (ValueError, IndexError):
@@ -289,17 +294,18 @@ def clash_runs(args, w, held, others, port, tries):
 def tuple_clash(run, results, args, w, addrs):
   """G13: a connection held through the Gateway's address, then from
   its port to each node's own address at the node port, both families,
-  until one met the clash. The other order, a connection held to a
-  node's address and then the Gateway's from its port, is run and said,
-  not judged: an uplink that reads no conntrack (the agent's, by
-  default) does not know that direct connection."""
+  until one met the clash. And the other order: a connection held to a
+  node's address (each node's in turn, a run each), then the Gateway's
+  from its port four times, until a run met the clash, which the
+  uplink, reading no conntrack, knows from the node's socket of the
+  held connection."""
   node_ips = set()
   for n in run.kj("get", "nodes")["items"]:
     node_ips |= {a["address"] for a in n["status"]["addresses"]
                  if a["type"] == "InternalIP"}
   svc = next(s for s in w.gateway_services("gw"))
   node_port = svc["spec"]["ports"][0]["targetPort"]
-  rows, other = {}, {}
+  rows = {}
   # A port the run's earlier connections did not use: a Service flow's
   # backend is kept by its client port while its entry lives, and every
   # try must be a fresh choice.
@@ -309,15 +315,14 @@ def tuple_clash(run, results, args, w, addrs):
     nodes = sorted(target(a, node_port) for a in node_ips
                    if (":" in a) == six)
     fam = "IPv6" if six else "IPv4"
-    rows[fam] = clash_runs(args, w, target(vip, 443), nodes, port, 6)
+    rows[f"{fam} gateway then node"] = clash_runs(
+      args, w, target(vip, 443), nodes, port, 6)
     port += 10
-    other[fam] = clash_runs(args, w, nodes[0], [target(vip, 443)] * 4,
-                            port, 1)
+    rows[f"{fam} node then gateway"] = clash_runs(
+      args, w, nodes, [target(vip, 443)] * 4, port, 8)
     port += 10
-  print(f"G13 the other order (not judged): {other}", flush=True)
-  results["G13. one 4-tuple twice at a node: a connection held through "
-          "the Gateway's address keeps it, both families"] = (
-    judge_clash(rows))
+  results["G13. one 4-tuple twice at a node: the held connection keeps "
+          "it, in both orders and families"] = judge_clash(rows)
 
 def manifest(args, api_host=""):
   """f as `kubectl f install --l7` renders it, NodePorts and

@@ -3,8 +3,10 @@ agent's Gateway logic as the controller would, and how it reads its
 client's answers."""
 
 import ipaddress
+import json
 import pathlib
 import sys
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "agent"))
@@ -186,3 +188,26 @@ def test_g13_passes_only_where_held_connections_echoed_and_met_the_clash():
   assert not kg.judge_clash({"IPv4": [{"error": "no output"}]})[0]
   assert not kg.judge_clash({"IPv4": []})[0]
   assert not kg.judge_clash({})[0]
+
+def test_g13s_other_order_takes_each_node_in_turn(monkeypatch):
+  # The held target of each run, from a list, in turn, until a run met
+  # the clash.
+  seen = []
+  outs = iter([{"echo": ["ok"], "others": [["v:443", "ok"]]},
+               {"echo": ["ok"], "others": [["v:443", "ok"]]},
+               {"echo": ["ok", "ok"], "others": [["v:443", "timeout"]]}])
+
+  def run(cmd, **_kw):
+    seen.append((cmd[6], cmd[7]))
+    return types.SimpleNamespace(stdout=json.dumps(next(outs)), stderr="")
+
+  monkeypatch.setattr(kg.subprocess, "run", run)
+  args = types.SimpleNamespace(docker="docker")
+  w = types.SimpleNamespace(outside="out")
+  runs = kg.clash_runs(args, w, ["a:1", "b:1"], ["v:443"], 40000, 8)
+  assert seen == [("a:1", "40000"), ("b:1", "40001"), ("a:1", "40002")]
+  assert len(runs) == 3 and kg.met_clash(runs[-1])
+  seen.clear()
+  outs = iter([{"echo": ["ok"], "others": [["v:443", "timeout"]]}])
+  kg.clash_runs(args, w, "a:1", ["v:443"], 40000, 8)
+  assert seen == [("a:1", "40000")]
