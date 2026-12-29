@@ -279,6 +279,11 @@ class L7Host {
  private:
   void SendOffer();
   void DropPeer();
+  /// What f-l7 says it refused, from `before` to `now` (its "FL7T"
+  /// `refused`, f/l7/refusal.h): logged once, and kept as the last
+  /// error.
+  void SayRefusal(const nlohmann::json& before,
+                  const nlohmann::json& now);
   /// `proxy to`: the listeners, routes and sk_lookup program a bundle
   /// that terminates flows needs (`manifest` is its `l7` section), or
   /// all of them gone for one that does not. Adds the listeners to the

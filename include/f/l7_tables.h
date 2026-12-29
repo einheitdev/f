@@ -96,12 +96,18 @@ class L7TableSender {
   /// so after every update (`acks`, f/l7/report.h); nothing from one
   /// that does not, or before it said, since the last handoff.
   [[nodiscard]] auto Held() const -> std::optional<uint64_t>;
+  /// What f-l7 says it refused and why, while that stands
+  /// (f/l7/refusal.h): `{what, generation, held, reason}`, or null.
+  [[nodiscard]] auto Refused() const -> const nlohmann::json& {
+    return refused_;
+  }
   /// Whether changes are noted that the next send carries.
   [[nodiscard]] auto HasPending() const -> bool {
     return resync_ || !pending_.empty();
   }
   /// For status: the generation sent, whether more is due (`pending`)
-  /// and the one f-l7 holds (`held`, null: not said), deltas and whole
+  /// and the one f-l7 holds (`held`, null: not said), what it refused
+  /// (`refused`, null: nothing stands), deltas and whole
   /// updates sent, notes merged into a pending send, whole sends a
   /// delta's size called for, and f-l7's requests for the tables whole.
   /// The agent waits for `held` to reach the generation its writes
@@ -133,6 +139,7 @@ class L7TableSender {
   /// update (`acks`).
   uint64_t held_ = 0;
   bool acks_ = false;
+  nlohmann::json refused_;
   uint64_t last_send_ns_ = 0;
   uint64_t deltas_ = 0;
   uint64_t wholes_ = 0;

@@ -317,6 +317,59 @@ TEST(L7PolicyStoreTest, AWholeUpdateReplacesTheTablesItNames) {
   EXPECT_EQ(store.Generation(), 10U);
 }
 
+// f-l7's --max-table-entries: every table's entries together, past
+// which a whole update or a delta is refused and nothing changes.
+TEST(L7PolicyStoreTest, TheTablesAreHeldToTheirBound) {
+  Published pub;
+  PolicyStore store(pub.Publisher());
+  auto whole = Whole("10.0.0.1/32\n10.0.0.2/32\n", "10.0.0.1/32\n");
+  EXPECT_EQ(whole.tables.Entries(), 3U);
+  EXPECT_EQ(BudgetError(whole.tables, 0), "");
+  EXPECT_EQ(BudgetError(whole.tables, 3), "");
+  EXPECT_EQ(BudgetError(whole.tables, 2),
+            "its tables hold 3 entries, more than f-l7's "
+            "--max-table-entries 2");
+  store.SetMaxEntries(4);
+  EXPECT_EQ(store.MaxEntries(), 4U);
+  store.SetWhole(std::move(whole), 3);
+  // Up to the bound: taken.
+  ASSERT_EQ(store.ApplyDelta(Delta(3, {{kA, {{"add", {"10.0.0.3/32"}}}}}))
+                .outcome,
+            PolicyStore::Outcome::kApplied);
+  auto before = pub.Get();
+  // Past it, a delta: refused, nothing published, the generation kept.
+  auto r = store.ApplyDelta(Delta(4, {{kA, {{"add", {"10.0.0.4/32"}}}}}));
+  EXPECT_EQ(r.outcome, PolicyStore::Outcome::kOverBudget);
+  EXPECT_NE(r.error.find("hold 5 entries"), std::string::npos) << r.error;
+  EXPECT_EQ(pub.Get(), before);
+  EXPECT_EQ(store.Generation(), 4U);
+  EXPECT_FALSE(pub.Get()->tables.AddrIn(0, kFamilyIpv4, A4(0, 4)));
+  // The standby was let go: the next delta in bounds is applied whole
+  // and right, from the live instance.
+  r = store.ApplyDelta(Delta(4, {{kA, {{"del", {"10.0.0.1/32"}},
+                                       {"add", {"10.0.0.4/32"}}}}}));
+  ASSERT_EQ(r.outcome, PolicyStore::Outcome::kApplied) << r.error;
+  EXPECT_TRUE(pub.Get()->tables.AddrIn(0, kFamilyIpv4, A4(0, 4)));
+  EXPECT_FALSE(pub.Get()->tables.AddrIn(0, kFamilyIpv4, A4(0, 1)));
+  EXPECT_EQ(pub.Get()->tables.Entries(), 4U);
+  // Past it, a whole update: refused, nothing changed.
+  auto w = store.ApplyWhole(
+      {{"update", "tables"},
+       {"generation", 9},
+       {"tables", {{kA, "10.0.1.1/32\n10.0.1.2/32\n10.0.1.3/32\n"
+                        "10.0.1.4/32\n"}}}});
+  ASSERT_FALSE(w.has_value());
+  EXPECT_NE(w.error().find("--max-table-entries 4"), std::string::npos);
+  EXPECT_EQ(store.Generation(), 5U);
+  // Within it: taken.
+  w = store.ApplyWhole({{"update", "tables"},
+                        {"generation", 9},
+                        {"tables", {{kA, "10.0.1.1/32\n"}}}});
+  ASSERT_TRUE(w.has_value()) << w.error();
+  EXPECT_EQ(store.Generation(), 9U);
+  EXPECT_EQ(pub.Get()->tables.Entries(), 2U);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

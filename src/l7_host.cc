@@ -871,7 +871,9 @@ auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
     return false;
   }
   if (kind == l7::Datagram::kTables) {
+    auto before = tables_.Refused();
     tables_.Told(*doc);
+    SayRefusal(before, tables_.Refused());
     offers_ahead_ok_ =
         doc->value("ruleset_offer", 0) == l7::kRulesetOfferVersion;
     return true;
@@ -907,6 +909,34 @@ auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
     name_order_.pop_front();
   }
   return true;
+}
+
+void L7Host::SayRefusal(const nlohmann::json& before,
+                        const nlohmann::json& now) {
+  auto words = [](const nlohmann::json& r) {
+    return r.is_object() ? r.value("what", std::string{}) + ": " +
+                               r.value("reason", std::string{})
+                         : std::string{};
+  };
+  // Said once a refusal: its generation grows with the tables f-l7
+  // takes meanwhile.
+  if (words(now) == words(before)) {
+    return;
+  }
+  if (now.is_object()) {
+    std::string why = now.value("reason", std::string{});
+    last_error_ = std::format("f-l7 refused the {}: {}",
+                              now.value("what", std::string{}), why);
+    spdlog::error("f-l7 refused the {} of table generation {}: {}; it "
+                  "decides by generation {}, with the ruleset before",
+                  now.value("what", std::string{}),
+                  now.value("generation", uint64_t{0}), why,
+                  now.value("held", uint64_t{0}));
+    return;
+  }
+  spdlog::info("f-l7 took what it had refused ({}): nothing refused "
+               "stands",
+               before.value("what", std::string{}));
 }
 
 auto L7Host::DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns)

@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "f/l7/handoff.h"
+#include "f/l7/refusal.h"
 #include "f/l7/report.h"
 #include "f/l7/table_delta.h"
 
@@ -62,6 +63,7 @@ void L7TableSender::Disconnected() {
   delta_ok_ = false;
   connected_ = false;
   acks_ = false;
+  refused_ = nullptr;
 }
 
 void L7TableSender::Told(const nlohmann::json& doc) {
@@ -80,6 +82,8 @@ void L7TableSender::Told(const nlohmann::json& doc) {
        (g.is_number_integer() && g.get<int64_t>() >= 0))) {
     held_ = g.get<uint64_t>();
     acks_ = true;
+    // Said with every "FL7T" while it stands: none said, none stands.
+    refused_ = l7::RefusalOf(doc);
   }
 }
 
@@ -181,6 +185,7 @@ auto L7TableSender::Status() const -> nlohmann::json {
   return {{"generation", generation_},
           {"pending", HasPending()},
           {"held", held ? nlohmann::json(*held) : nlohmann::json(nullptr)},
+          {"refused", refused_},
           {"delta", delta_ok_},
           {"deltas", deltas_},
           {"whole", wholes_},

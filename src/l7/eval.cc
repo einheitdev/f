@@ -460,6 +460,23 @@ void MemoryTables::Insert(uint32_t id, const TableEntry& e) {
   }
 }
 
+auto MemoryTables::Entries() const -> size_t {
+  size_t n = 0;
+  for (const auto& [id, t] : fqdn_) {
+    (void)id;
+    n += t.Size();
+  }
+  for (const auto& [id, t] : ports_) {
+    (void)id;
+    n += t.size();
+  }
+  for (const auto& [id, t] : prefixes_) {
+    (void)id;
+    n += t.Size();
+  }
+  return n;
+}
+
 void MemoryTables::Erase(uint32_t id, const TableEntry& e) {
   switch (e.kind) {
     case TableKind::kFqdn:

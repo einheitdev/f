@@ -212,7 +212,16 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                  {"workers", last.value("workers", 0)},
                  {"policy_id", last.value("policy_id", 0)},
                  {"stamp", last.value("stamp", 0)},
-                 {"zones", last.value("zones", 0)}};
+                 {"zones", last.value("zones", 0)},
+                 // Its tables' entries together, and its bound on them
+                 // (`--max-table-entries`; 0: none); null from an f-l7
+                 // before 0.19.
+                 {"table_entries", last.contains("table_entries")
+                                       ? last["table_entries"]
+                                       : json(nullptr)},
+                 {"max_table_entries", last.contains("max_table_entries")
+                                           ? last["max_table_entries"]
+                                           : json(nullptr)}};
   } else {
     j["report_age_ms"] = nullptr;
     j["f_l7"] = nullptr;

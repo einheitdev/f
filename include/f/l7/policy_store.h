@@ -18,6 +18,13 @@
 /// some generation fwd held, whole. When an old instance is still held
 /// past `drain`, it is let go and the standby is copied afresh from the
 /// live one: slower, never wrong.
+///
+/// The tables may be bounded (`SetMaxEntries`, f-l7's
+/// `--max-table-entries`): every entry of every table together, the
+/// ipcache's too. An update past the bound is refused whole, as one
+/// that does not read is, and the tables stay as they were: f-l7 holds
+/// what it can within its memory, rather than be killed by its
+/// container's limit on every handoff of the same tables.
 
 #ifndef INCLUDE_F_L7_POLICY_STORE_H_
 #define INCLUDE_F_L7_POLICY_STORE_H_
@@ -38,6 +45,10 @@
 
 namespace f::l7 {
 
+/// Why `tables` are past `max` entries together (f-l7's
+/// `--max-table-entries`), or "" when they are not, or `max` is 0.
+auto BudgetError(const MemoryTables& tables, size_t max) -> std::string;
+
 class PolicyStore {
  public:
   /// Makes a policy the one in force (`Shared::SetPolicy`).
@@ -52,9 +63,15 @@ class PolicyStore {
   /// handoff, and a whole table update.
   void SetWhole(Policy policy, uint64_t generation);
 
+  /// The most entries the tables may hold together; 0 (the default):
+  /// no bound.
+  void SetMaxEntries(size_t max) { max_entries_ = max; }
+  [[nodiscard]] auto MaxEntries() const -> size_t { return max_entries_; }
+
   /// A whole table update (f/l7/handoff.h): the tables it names read
   /// again over the policy in force, then in force. Refused, and
-  /// nothing changed, when there is no policy or a file does not read.
+  /// nothing changed, when there is no policy, a file does not read,
+  /// or the tables would be past the bound (`BudgetError`).
   auto ApplyWhole(const nlohmann::json& doc)
       -> std::expected<void, std::string>;
 
@@ -65,6 +82,9 @@ class PolicyStore {
     kGap,
     /// It does not read: nothing changed.
     kRefused,
+    /// It reads, and the tables would be past the bound: nothing
+    /// changed.
+    kOverBudget,
   };
   struct Result {
     Outcome outcome = Outcome::kRefused;
@@ -99,6 +119,7 @@ class PolicyStore {
   std::vector<TableDelta> lag_;
   uint64_t generation_ = 0;
   uint64_t copies_ = 0;
+  size_t max_entries_ = 0;
 };
 
 }  // namespace f::l7

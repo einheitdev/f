@@ -290,6 +290,10 @@ class FqdnTable {
   void Remove(const Pattern& p);
   [[nodiscard]] auto Lookup(std::string_view name) const
       -> std::optional<uint32_t>;
+  /// The entries it holds: exact names, wildcards and `*`.
+  [[nodiscard]] auto Size() const -> size_t {
+    return exact_.size() + wild_.size() + (any_ ? 1 : 0);
+  }
 
  private:
   std::unordered_map<std::string, uint32_t> exact_;
@@ -372,6 +376,10 @@ class MemoryTables : public Tables {
   void Insert(uint32_t id, const TableEntry& e);
   /// The entry of `e`'s key gone from table `id`, if it was there.
   void Erase(uint32_t id, const TableEntry& e);
+
+  /// The entries of every table together: what f-l7's
+  /// `--max-table-entries` bounds (f/l7/policy_store.h).
+  [[nodiscard]] auto Entries() const -> size_t;
 
   [[nodiscard]] auto NameIn(uint32_t id, std::string_view name) const
       -> bool override;

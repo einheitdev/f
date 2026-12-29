@@ -310,6 +310,55 @@ TEST(L7TableSenderTest, TheGenerationFl7HoldsIsSaidOnceItAcks) {
   EXPECT_FALSE(s.Held().has_value());
 }
 
+// What f-l7 refused (f/l7/refusal.h), said with every "FL7T" while it
+// stands: fwd's status says it as said, and nothing once f-l7 says
+// none, or is gone.
+TEST(L7TableSenderTest, WhatFl7RefusedIsSaidWhileItStands) {
+  L7TableSender s;
+  s.Offered(Ruleset());
+  EXPECT_EQ(s.Handoff(0), 1U);
+  EXPECT_TRUE(s.Status()["refused"].is_null());
+  nlohmann::json told = {{"v", 1},
+                         {"delta", 1},
+                         {"generation", 0},
+                         {"resync", false},
+                         {"acks", l7::kTablesAckVersion},
+                         {"refused",
+                          {{"what", "handoff"},
+                           {"generation", 1},
+                           {"held", 0},
+                           {"reason", "its tables hold 9 entries, more "
+                                      "than f-l7's --max-table-entries 4"}}}};
+  s.Told(told);
+  auto st = s.Status();
+  ASSERT_TRUE(st["refused"].is_object());
+  EXPECT_EQ(st["refused"]["what"], "handoff");
+  EXPECT_EQ(st["refused"]["generation"], 1);
+  EXPECT_EQ(st["refused"]["held"], 0);
+  EXPECT_EQ(st["held"], 0);
+  // One with a field missing or of another type is not a refusal.
+  auto bad = told;
+  bad["refused"].erase("held");
+  s.Told(bad);
+  EXPECT_TRUE(s.Status()["refused"].is_null());
+  s.Told(told);
+  EXPECT_TRUE(s.Refused().is_object());
+  // Taken: the next "FL7T" says none.
+  told.erase("refused");
+  told["generation"] = 2;
+  s.Told(told);
+  EXPECT_TRUE(s.Status()["refused"].is_null());
+  // Said again, then f-l7 gone: nothing stands.
+  told["refused"] = {{"what", "tables"},
+                     {"generation", 3},
+                     {"held", 2},
+                     {"reason", "x"}};
+  s.Told(told);
+  EXPECT_EQ(s.Status()["refused"]["what"], "tables");
+  s.Disconnected();
+  EXPECT_TRUE(s.Status()["refused"].is_null());
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

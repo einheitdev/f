@@ -172,6 +172,13 @@ TEST(L7StatusTest, DecisionsASecondFromTwoReports) {
   EXPECT_DOUBLE_EQ(j["decisions_per_s"].get<double>(), 20.0);
   EXPECT_EQ(j["report_age_ms"], 1000);
   EXPECT_EQ(j["f_l7"]["pid"], 77);
+  // An f-l7 that does not say its tables' entries: null, not 0.
+  EXPECT_TRUE(j["f_l7"]["table_entries"].is_null());
+  EXPECT_TRUE(j["f_l7"]["max_table_entries"].is_null());
+  in.last->doc["table_entries"] = 120;
+  in.last->doc["max_table_entries"] = 500;
+  EXPECT_EQ(L7StatusJson(in)["f_l7"]["table_entries"], 120);
+  EXPECT_EQ(L7StatusJson(in)["f_l7"]["max_table_entries"], 500);
   EXPECT_EQ(j["pending"]["now"], 5);
   EXPECT_EQ(j["pending"]["per_source_cap"], 64);
   EXPECT_EQ(j["pending"]["global_cap"], 8192);
