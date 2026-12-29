@@ -239,6 +239,17 @@ Scenarios, each with its control (`--only` picks):
             segment makes a new masquerade anchor, and the park drops
             the hello as an orphan; the server never reads a refused
             one. The control: with the entry kept, it is reset.
+  gwapi     Gateway API passthrough (`Cmd::kSetGateway`, as f-agent
+            sends it) on the box's node ports, to the DMZ server, under
+            steady TLS load from the client in both families and with
+            connections held open: fwd restarted (SIGTERM with
+            `on_stop: keep`, then SIGKILL; the routes sent again once it
+            answers, as f-agent does) drops not one connection on the
+            listener that stays, a held one carries bytes both ways
+            throughout, a listener added while fwd was away is served
+            and one taken out refuses; f-l7 restarted, the Gateway is
+            served again. The gap and the longest a connection waited
+            are said.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -1104,8 +1115,9 @@ class Bench:
       raise RuntimeError(f"fwl compile: {r.stderr.strip()}")
     return out
 
-  def start_fwd(self, bundle, l7=True):
-    """fwd on `bundle`, f-l7's handoff on /run/f/l7.sock."""
+  def start_fwd(self, bundle, l7=True, extra=""):
+    """fwd on `bundle`, f-l7's handoff on /run/f/l7.sock; `extra` is
+    more of fd.yaml."""
     self.stop_fwd()
     self.bundle = bundle
     root = os.path.join(self.work, "fdroot")
@@ -1121,18 +1133,37 @@ class Bench:
               f"l7:\n  enabled: {'true' if l7 else 'false'}\n"
               f"  mark: {MARK}\n  link_mark: {LINK_MARK}\n"
               "  socket: /run/f/l7.sock\n"
-              "  group: nogroup\n")
+              "  group: nogroup\n" + extra)
     self.fwd_log = os.path.join(self.work, "fwd.log")
+    self.fwd_argv = [self.args.fwd, "-c", cfg, "--bundle-dir", root, "run"]
+    return self.run_fwd()
+
+  def run_fwd(self):
+    """fwd as `start_fwd` last started it, until it says it runs."""
+    start = len(self.fwd_text())
     log = open(self.fwd_log, "a", encoding="utf-8")
-    self.fwd = subprocess.Popen(
-        [self.args.fwd, "-c", cfg, "--bundle-dir", root, "run"],
-        stdout=log, stderr=subprocess.STDOUT)
+    self.fwd = subprocess.Popen(self.fwd_argv, stdout=log,
+                                stderr=subprocess.STDOUT)
     for _ in range(80):
-      text = self.fwd_text()
+      text = self.fwd_text()[start:]
       if self.fwd.poll() is not None or "Engine running" in text:
         break
       time.sleep(0.1)
     return self.fwd.poll() is None
+
+  def restart_fwd(self, sig=signal.SIGTERM, gap=0.0):
+    """fwd stopped by `sig` (its datapath left as its fd.yaml's
+    on_stop says, its pins kept), `gap` seconds, and started again on
+    the same configuration, as a container is."""
+    if self.fwd is not None and self.fwd.poll() is None:
+      self.fwd.send_signal(sig)
+      try:
+        self.fwd.wait(timeout=10)
+      except subprocess.TimeoutExpired:
+        self.fwd.kill()
+        self.fwd.wait()
+    time.sleep(gap)
+    return self.run_fwd()
 
   def fwd_text(self):
     """fwd's log so far."""
@@ -5327,6 +5358,182 @@ def scenario_orphan(b):
         park.get("orphan", 0) >= 6 and park.get("untracked", 0) == 0,
         park)
 
+# gwapi: the box's own policy, its LAN addresses reached in both
+# families; the Gateway's node ports and its backend, the DMZ server's
+# TLS, which answers `sni=<name>`.
+GWAPI_POLICY = TOBOX_POLICY.replace(
+    "allow if pkt.dst_ip == 10.0.0.1\n",
+    "allow if pkt.dst_ip == 10.0.0.1\n"
+    f"allow if pkt.dst_ip6 in [{BOX6}/128]\n")
+GW_PORT = 30443
+GW_ADDED = 30444
+GW_REMOVED = 30445
+GW_NAME = "www.gw.example"
+GW_LOAD = os.path.join(HERE, "l7", "gw_load.py")
+
+
+def gw_doc(ports):
+  """The routes f-agent would send: each port's listener takes GW_NAME
+  to the DMZ server's TLS, both families."""
+  eps = [{"address": DMZ_SERVER, "port": 443},
+         {"address": DMZ6_SERVER, "port": 443}]
+  return {"v": 1, "listeners": [
+      {"port": p, "name": f"gw/gw:{p}", "routes": [
+          {"route": "gw/one", "host": GW_NAME,
+           "backends": [{"weight": 1, "endpoints": eps}]}]}
+      for p in ports]}
+
+
+def gw_set(b, ports):
+  """`Cmd::kSetGateway` (38), as f-agent sends it: fwd's reply."""
+  doc = gw_doc(ports)
+  try:
+    return b.control(38, json.dumps(
+        {"gateway": doc, "digest": f"d{'-'.join(map(str, ports))}"}).encode())
+  except Exception as exc:  # noqa: BLE001 - fwd not answering is a result
+    return {"error": str(exc)}
+
+
+def gw_listening(b):
+  """The node ports fwd says f-l7 listens on."""
+  try:
+    st = b.status()
+  except Exception:  # noqa: BLE001
+    return set()
+  gw = ((st.get("l7") or {}).get("handoff") or {}).get("gateway") or {}
+  return {li["port"] for li in gw.get("listeners", []) if li.get("listening")}
+
+
+def gw_wait(b, want, timeout=10.0):
+  """Until fwd says f-l7 listens on exactly `want`."""
+  t0 = time.monotonic()
+  while time.monotonic() - t0 < timeout:
+    if gw_listening(b) == set(want):
+      return True
+    time.sleep(0.1)
+  return False
+
+
+def gw_targets(port):
+  return [f"{BOX4}:{port}", f"[{BOX6}]:{port}"]
+
+
+def gw_load(b, seconds, port=GW_PORT, held=0, threads=2):
+  """gw_load.py from the client: its process."""
+  return b.client.popen(
+      [sys.executable, GW_LOAD, str(seconds), GW_NAME] + gw_targets(port) +
+      ["--held", str(held), "--threads", str(threads)],
+      stdout=subprocess.PIPE, text=True)
+
+
+def gw_result(proc, timeout):
+  out, _ = proc.communicate(timeout=timeout)
+  try:
+    return json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"error": out[-500:], "targets": {}}
+
+
+def gw_one(b, port):
+  """One connection's outcome per family, at `port`."""
+  r = gw_result(gw_load(b, 0.3, port=port, threads=1), 30)
+  return {t: sorted(v["counts"]) for t, v in r.get("targets", {}).items()}
+
+
+def gw_restart_round(b, label, sig, gap):
+  """Load on GW_PORT across a restart of fwd by `sig`, the routes sent
+  again (GW_ADDED in, GW_REMOVED out) once it answers."""
+  print(f"  {label}: fwd stopped by {signal.Signals(sig).name}, started "
+        f"again {gap} s later, under load")
+  load = gw_load(b, 15 + gap, held=2)
+  time.sleep(3)
+  before = b.counters()
+  t_stop = time.time()
+  up = b.restart_fwd(sig, gap)
+  t_up = time.time()
+  # f-agent's loop asks fwd every second and sends the routes once
+  # its digest differs.
+  time.sleep(1.0)
+  set_reply = gw_set(b, [GW_PORT, GW_ADDED])
+  t_set = time.time()
+  served = gw_wait(b, {GW_PORT, GW_ADDED})
+  res = gw_result(load, 60 + gap)
+  after = b.counters()
+  rows = res.get("targets", {})
+  print(f"    fwd down {t_up - t_stop:.2f} s, routes sent "
+        f"{t_set - t_stop:.2f} s after the stop")
+  for target, r in rows.items():
+    gapped = ""
+    if r["first_fail"] is not None:
+      gapped = (f", failures from {r['first_fail'] - t_stop:+.2f} s to "
+                f"{r['last_fail'] - t_stop:+.2f} s after the stop")
+    print(f"    {target}: {r['counts']}, longest ok {r['max_ok_s']} s"
+          f"{gapped}; held {[h['end'] for h in r['held']]}")
+  grew = {k: after.get(k, 0) - before.get(k, 0)
+          for k in ("gw_accepted", "gw_routed", "gw_held", "gw_hold_expired",
+                    "term_reset")}
+  print(f"    f-l7: {grew}")
+  check(f"{label}: fwd started again and took the routes",
+        up and "error" not in set_reply and served,
+        (up, set_reply, gw_listening(b), b.fwd_text()[-1500:]))
+  check(f"{label}: not one connection on the listener kept failed, "
+        "either family",
+        len(rows) == 2 and all(r["failed"] == 0 and r["counts"].get("ok", 0)
+                               > 0 for r in rows.values()),
+        {t: (r["counts"], r["fails"]) for t, r in rows.items()} or res)
+  check(f"{label}: the connections held carried bytes throughout",
+        len(rows) == 2 and all(
+            [h["end"] for h in r["held"]] == ["ok", "ok"]
+            for r in rows.values()),
+        {t: r["held"] for t, r in rows.items()})
+  added = gw_one(b, GW_ADDED)
+  check(f"{label}: the listener added while fwd was away is served",
+        added and all(v == ["ok"] for v in added.values()), added)
+  removed = gw_one(b, GW_REMOVED)
+  check(f"{label}: the listener taken out while fwd was away refuses",
+        removed and all(v == ["refused"] for v in removed.values()),
+        removed)
+  # Back to the routes before, for the next round.
+  gw_set(b, [GW_PORT, GW_REMOVED])
+  gw_wait(b, {GW_PORT, GW_REMOVED})
+  return rows
+
+
+def scenario_gwapi(b):
+  """Gateway API listeners across restarts of fwd and f-l7."""
+  print("gwapi: Gateway listeners under load across fwd and f-l7 restarts")
+  bundle = b.compile(GWAPI_POLICY, "gwapi")
+  check("fwd loads the box's policy, on_stop: keep",
+        b.start_fwd(bundle, extra="on_stop: keep\n"), b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  reply = gw_set(b, [GW_PORT, GW_REMOVED])
+  check("fwd takes the routes and f-l7 listens on both node ports",
+        "error" not in reply and gw_wait(b, {GW_PORT, GW_REMOVED}),
+        (reply, gw_listening(b)))
+  base = gw_result(gw_load(b, 2, held=1), 60)
+  rows = base.get("targets", {})
+  check("the control: steady load, every connection answered",
+        len(rows) == 2 and all(r["failed"] == 0 and r["counts"].get("ok", 0)
+                               > 0 and [h["end"] for h in r["held"]] ==
+                               ["ok"] for r in rows.values()),
+        {t: (r["counts"], r["fails"], r["held"]) for t, r in rows.items()}
+        or base)
+  gw_restart_round(b, "clean restart", signal.SIGTERM, 3.0)
+  gw_restart_round(b, "crash", signal.SIGKILL, 1.0)
+  # f-l7 gone is fail closed (the listeners go with it), then served
+  # again by the f-l7 started after.
+  print("  f-l7 restarted")
+  b.stop_l7()
+  up = b.start_l7()
+  served = gw_wait(b, {GW_PORT, GW_REMOVED})
+  again = gw_one(b, GW_PORT)
+  answered = bool(again) and all(v == ["ok"] for v in again.values())
+  check("f-l7 restarted: the Gateway is served again",
+        up and served and answered, (up, gw_listening(b), again))
+  # Back to the bench's own policy for the scenarios after.
+  use_policy(b, POLICY, "bundle")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -5365,6 +5572,7 @@ SCENARIOS = {
     "natmove": scenario_natmove,
     "churn": scenario_churn,
     "orphan": scenario_orphan,
+    "gwapi": scenario_gwapi,
 }
 EXTRA = {"debug": scenario_debug}
 
