@@ -250,6 +250,17 @@ Scenarios, each with its control (`--only` picks):
             and one taken out refuses; f-l7 restarted, the Gateway is
             served again. The gap and the longest a connection waited
             are said.
+  gwflood  held Gateway connections beside a flood of new ones
+            (tests/system/l7/gw_flood.py, open loop, both families,
+            from the client's seven addresses, to an echo backend in
+            the DMZ; `--flood-rates`, `--flood-seconds`): at 1,000 new
+            connections a second for 10 s, 99% of them answered, and
+            every held connection's bytes echoed, none waiting 500 ms
+            or more. f-l7 accepts, routes and relays them all on one
+            thread, so a stall there is a stall here.
+  gwflood_kind (only with --only) kind_gateway.py's own backend and
+            gw_load.py unpaced (`--kind-threads`), as G11 and G12 run
+            them, to tell the bench from the cluster.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -3250,6 +3261,28 @@ def kfwd_checks(b):
   check("the link guard refused none of them", refused == 0, refused)
 
 
+def veth_drops(b):
+  """The client's link's drop counters, both ends: where a flood's
+  frames went that never reached the box's XDP."""
+  out = {}
+  for name, run in (("cl0", b.client.run), ("lan0", sh)):
+    r = run(f"ethtool -S {name}")
+    for line in r.stdout.splitlines():
+      key, _, val = line.strip().partition(":")
+      if ("drop" in key or "err" in key) and val.strip() not in ("", "0"):
+        out[f"{name}.{key}"] = int(val)
+    # The device's own count: a veth whose peer's ring was full.
+    try:
+      st = json.loads(run(f"ip -s -j link show {name}").stdout)[0]
+      for way in ("rx", "tx"):
+        n = st.get("stats64", {}).get(way, {}).get("dropped", 0)
+        if n:
+          out[f"{name}.{way}_dropped"] = n
+    except (ValueError, IndexError):
+      pass
+  return out
+
+
 def scenario_synflood(b):
   """A spoofed SYN flood at the held port: a conntrack entry each and
   nothing for f-l7, which stays as it was, deciding real clients."""
@@ -3257,45 +3290,67 @@ def scenario_synflood(b):
   if not use_policy(b, POLICY, "bundle"):
     return
   before = b.park_stats()
+  drops0 = veth_drops(b)
   c0 = b.counters()
   rss0 = b.l7_rss_kib()
   flood = b.client.popen(
       [sys.executable, PEERS, "synflood", SERVER4, "8443", "20000",
        "10.0.9.1", "200"], stdout=subprocess.PIPE, text=True)
-  ok, denied = 0, 0
+  ok, denied, slowest = 0, 0, 0.0
   while flood.poll() is None:
     rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
                          443)
     ok += rc == 0 and "sni=www.good.example" in body
     rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
-    denied += rc == 35 and took < 1.0
+    denied += rc == 35
+    if rc == 35:
+      slowest = max(slowest, took)
   out, _ = flood.communicate(timeout=60)
   try:
     res = json.loads(out.strip().splitlines()[-1])
   except (ValueError, IndexError):
     res = {"error": out}
   after = b.park_stats()
+  drops = {k: v - drops0.get(k, 0) for k, v in veth_drops(b).items()
+           if v != drops0.get(k, 0)}
   c1 = b.counters()
   rss1 = b.l7_rss_kib()
-  print(f"    flood {res}, f-l7 {rss0} -> {rss1} KiB")
+  print(f"    flood {res}, the park's SYNs +"
+        f"{after.get('syn', 0) - before.get('syn', 0)}, the client's "
+        f"link dropped {drops or 'none'}, f-l7 {rss0} -> {rss1} KiB")
   check("the flood was sent", res.get("sent", 0) >= 19000, res)
-  check("the park took each SYN (a pending entry, nothing copied)",
-        after.get("syn", 0) - before.get("syn", 0) >= res.get("sent", 0) * 0.9
+  # The raw socket outruns the veth: a frame sent while the box's XDP
+  # ring (256 frames) is full is dropped by the client's link and
+  # counted there (`tx_dropped`), never reaching the box. What reached
+  # it, the park took.
+  lost = drops.get("cl0.tx_dropped", 0)
+  check("the park took each SYN that reached the box (a pending entry, "
+        "nothing copied)",
+        after.get("syn", 0) - before.get("syn", 0) >=
+        res.get("sent", 0) - lost and res.get("sent", 0) - lost >= 15000
         and after.get("ct_full", 0) == before.get("ct_full", 0),
-        {k: after.get(k, 0) - before.get(k, 0)
-         for k in ("syn", "copy", "ct_full", "ring_full")})
+        ({k: after.get(k, 0) - before.get(k, 0)
+          for k in ("syn", "copy", "ct_full", "ring_full")}, drops))
+  # At once: a SYN of the client's own that the full ring dropped too is
+  # sent again a second later, still well before f-l7's deadline (5 s).
   check("real clients during the flood: allowed names answered, denied "
-        "ones reset at once", ok >= 1 and denied >= 1 and ok == denied,
-        (ok, denied))
+        "ones reset at once", ok >= 1 and denied >= 1 and ok == denied
+        and slowest < 2.5, (ok, denied, round(slowest, 2), drops))
   flows = c1.get("flows", 0) - c0.get("flows", 0)
   check("f-l7 saw only the real clients' connections",
         flows == ok + denied, (flows, ok, denied))
   check("f-l7's memory did not move (under 1 MiB)", rss1 - rss0 < 1024,
         (rss0, rss1))
   st = b.control(36)
+  # What the park took, not what the raw socket sent: a SYN the veth
+  # dropped before the box's XDP (its ring full under the flood) never
+  # reached the park, and is no count of fwd's to miss.
   check("show l7 counts the flood's SYNs and nothing pending",
-        (st.get("held") or {}).get("flows", 0) >= res.get("sent", 0) and
-        (st.get("pending") or {}).get("now") == 0, st.get("held"))
+        (st.get("held") or {}).get("flows", 0) >= after.get("syn", 0) and
+        (st.get("pending") or {}).get("now") == 0,
+        (st.get("held"), st.get("pending"), res,
+         {k: after.get(k, 0) - before.get(k, 0) for k in ("syn", "ct_full")},
+         drops))
 
 
 def flood(b, sources, per, hold, partial=40):
@@ -5534,6 +5589,157 @@ def scenario_gwapi(b):
   use_policy(b, POLICY, "bundle")
 
 
+# gwflood: a Gateway listener to gw_flood.py's backend in the DMZ.
+GW_FLOOD = os.path.join(HERE, "l7", "gw_flood.py")
+GW_FLOOD_PORT = 30450
+GW_FLOOD_BACKEND = 9443
+# The longest a held connection's eight bytes may take there and back
+# while the flood runs: at 8,000 a second the bench's worst was 98 ms.
+GW_FLOOD_HELD_MAX_MS = 500
+
+
+def gw_flood_doc():
+  """One listener, GW_FLOOD_PORT, its name to gw_flood.py's backend."""
+  eps = [{"address": DMZ_SERVER, "port": GW_FLOOD_BACKEND},
+         {"address": DMZ6_SERVER, "port": GW_FLOOD_BACKEND}]
+  return {"v": 1, "listeners": [
+      {"port": GW_FLOOD_PORT, "name": f"gw/gw:{GW_FLOOD_PORT}", "routes": [
+          {"route": "gw/flood", "host": GW_NAME,
+           "backends": [{"weight": 1, "endpoints": eps}]}]}]}
+
+
+def gw_flood_round(b, rate, seconds):
+  """gw_flood.py from the client at `rate` new connections a second
+  for `seconds`, two held connections a family beside them: its JSON
+  and what f-l7's counters grew by."""
+  before = b.counters()
+  proc = b.client.popen(
+      [sys.executable, GW_FLOOD, "run", str(seconds), GW_NAME] +
+      gw_targets(GW_FLOOD_PORT) +
+      ["--rate", str(rate), "--held", "2", "--procs", "4",
+       "--sources", ",".join(["10.0.0.2"] + FLOOD_SOURCES)],
+      stdout=subprocess.PIPE, text=True)
+  try:
+    out, _ = proc.communicate(timeout=seconds + 120)
+    res = json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError, subprocess.TimeoutExpired) as exc:
+    proc.kill()
+    res = {"error": str(exc), "flood": {}, "held": []}
+  after = b.counters()
+  grew = {k: after.get(k, 0) - before.get(k, 0)
+          for k in sorted(after) if isinstance(after.get(k), int) and
+          after.get(k, 0) != before.get(k, 0)}
+  fl = res.get("flood", {})
+  print(f"    {rate}/s for {seconds} s: {fl.get('counts')}, "
+        f"{fl.get('ok_per_s')} ok/s, connect {fl.get('connect_ms')}, "
+        f"whole {fl.get('whole_ms')}")
+  for h in res.get("held", []):
+    print(f"      held {h['target']}: {h['end']}, bytes {h['rtt_ms']}, "
+          f"{h['over_1s']} waited 1 s or more")
+  print(f"      f-l7: {grew}")
+  return res, grew
+
+
+def scenario_gwflood(b):
+  """Held Gateway connections beside a flood of new ones."""
+  print("gwflood: held Gateway connections beside a connection flood")
+  bundle = b.compile(GWAPI_POLICY, "gwapi")
+  check("fwd loads the box's policy", b.start_fwd(bundle),
+        b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(log_level="info"), b.l7_text()[-2000:])
+  backend = b.dmz.popen([sys.executable, GW_FLOOD, "serve",
+                         str(GW_FLOOD_BACKEND)],
+                        stdout=subprocess.PIPE, text=True)
+  backend.stdout.readline()
+  try:
+    try:
+      reply = b.control(38, json.dumps(
+          {"gateway": gw_flood_doc(), "digest": "flood"}).encode())
+    except Exception as exc:  # noqa: BLE001
+      reply = {"error": str(exc)}
+    check("fwd takes the route and f-l7 listens",
+          "error" not in reply and gw_wait(b, {GW_FLOOD_PORT}),
+          (reply, gw_listening(b)))
+    for rate in b.args.flood_rates:
+      res, grew = gw_flood_round(b, rate, b.args.flood_seconds)
+      fl = res.get("flood") or {}
+      held = res.get("held") or []
+      attempted = fl.get("attempted", 0)
+      ok = (fl.get("counts") or {}).get("ok", 0)
+      check(f"{rate}/s: the flood was served (99% answered)",
+            attempted > 0 and ok >= 0.99 * attempted,
+            (fl.get("counts"), grew))
+      # The bound: a held connection's bytes wait for no new one. f-l7
+      # relays them on the thread that accepts and routes the flood, so
+      # a stall there is a stall here.
+      worst = max(((h.get("rtt_ms") or {}).get("max", 1e9) for h in held),
+                  default=1e9)
+      check(f"{rate}/s: every held connection carried its bytes, none "
+            f"waiting {GW_FLOOD_HELD_MAX_MS} ms or more",
+            len(held) == 4 and all(h["end"] == "ok" for h in held) and
+            worst < GW_FLOOD_HELD_MAX_MS, (held, grew))
+  finally:
+    backend.kill()
+    backend.wait()
+  use_policy(b, POLICY, "bundle")
+
+
+def kind_backend_code(cert, key):
+  """kind_gateway.py's backend (its SERVER), on GW_FLOOD_BACKEND, its
+  certificate and key at `cert` and `key`."""
+  import ast  # pylint: disable=import-outside-toplevel
+  path = os.path.join(HERE, "..", "e2e", "kind_gateway.py")
+  with open(path, encoding="utf-8") as f:
+    tree = ast.parse(f.read())
+  code = next(n.value.value for n in tree.body
+              if isinstance(n, ast.Assign) and
+              getattr(n.targets[0], "id", "") == "SERVER")
+  return (code.replace("/tls/tls.crt", cert).replace("/tls/tls.key", key)
+          .replace("8443", str(GW_FLOOD_BACKEND)))
+
+
+def scenario_gwflood_kind(b):
+  """kind_gateway.py's G11 peers in the bench: its threaded TLS echo
+  backend and gw_load.py unpaced, held connections beside."""
+  print("gwflood_kind: kind's backend and unpaced gw_load.py")
+  bundle = b.compile(GWAPI_POLICY, "gwapi")
+  check("fwd loads the box's policy", b.start_fwd(bundle),
+        b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(log_level="info"), b.l7_text()[-2000:])
+  code = kind_backend_code(os.path.join(b.work, "cert.pem"),
+                           os.path.join(b.work, "key.pem"))
+  env = dict(os.environ, NAME="one")
+  backend = b.dmz.popen([sys.executable, "-c", code], env=env)
+  time.sleep(1.0)
+  try:
+    b.control(38, json.dumps(
+        {"gateway": gw_flood_doc(), "digest": "flood"}).encode())
+    check("f-l7 listens", gw_wait(b, {GW_FLOOD_PORT}), gw_listening(b))
+    for threads in b.args.kind_threads:
+      before = b.counters()
+      proc = b.client.popen(
+          [sys.executable, GW_LOAD, str(b.args.flood_seconds), GW_NAME] +
+          gw_targets(GW_FLOOD_PORT) +
+          ["--threads", str(threads), "--held", "2", "--protocol", "echo"],
+          stdout=subprocess.PIPE, text=True)
+      res = gw_result(proc, b.args.flood_seconds + 200)
+      after = b.counters()
+      grew = {k: after.get(k, 0) - before.get(k, 0)
+              for k in sorted(after) if isinstance(after.get(k), int) and
+              after.get(k, 0) != before.get(k, 0)}
+      n = sum(sum(r["counts"].values()) for r in res["targets"].values())
+      print(f"    {threads} thread(s) a family: "
+            f"{n / b.args.flood_seconds:.0f} conn/s")
+      for t, r in res["targets"].items():
+        print(f"      {t}: {r['counts']}, longest ok {r['max_ok_s']} s, "
+              f"held {r['held']}")
+      print(f"      f-l7: {grew}")
+  finally:
+    backend.kill()
+    backend.wait()
+  use_policy(b, POLICY, "bundle")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -5573,8 +5779,9 @@ SCENARIOS = {
     "churn": scenario_churn,
     "orphan": scenario_orphan,
     "gwapi": scenario_gwapi,
+    "gwflood": scenario_gwflood,
 }
-EXTRA = {"debug": scenario_debug}
+EXTRA = {"debug": scenario_debug, "gwflood_kind": scenario_gwflood_kind}
 
 
 def main():
@@ -5611,6 +5818,18 @@ def main():
                   "`kernelfwd` checks then is f-l7's frames entering it "
                   "sealed")
   churn_args(ap)
+  ap.add_argument("--flood-rates", type=lambda v: [int(x) for x in
+                                                   v.split(",")],
+                  default=[1000],
+                  help="gwflood: the new connections a second of each "
+                  "round, comma separated")
+  ap.add_argument("--kind-threads", type=lambda v: [int(x) for x in
+                                                    v.split(",")],
+                  default=[3],
+                  help="gwflood_kind: gw_load.py's threads a family, "
+                  "comma separated rounds")
+  ap.add_argument("--flood-seconds", type=float, default=10.0,
+                  help="gwflood: how long each round floods")
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()
