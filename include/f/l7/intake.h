@@ -18,6 +18,12 @@
 /// of a connection can be refused, and fwd hears of it there) until a
 /// handoff is taken.
 ///
+/// The generations are fwd's numbering, which starts again when fwd
+/// does: on a new connection f-l7 holds nothing of that fwd's until it
+/// takes a handoff or the tables whole, says generation 0 until then,
+/// and asks for the tables whole rather than apply a delta to tables
+/// another fwd numbered. Nothing refused on a connection before stands.
+///
 /// A handoff refused for its ruleset or tables is kept, descriptors and
 /// all, and tried again with the next tables fwd sends whole: fwd hands
 /// no ruleset again before its next reload, so tables brought back
@@ -99,8 +105,8 @@ class Intake {
   /// A table update, whole or a delta.
   void Update(const nlohmann::json& doc);
   /// f-l7 connected to fwd, or lost it: a new connection has had no
-  /// handoff taken on it, and a handoff kept to try again was the
-  /// connection's before.
+  /// handoff taken on it, a handoff kept to try again was the
+  /// connection's before, and so was what stands refused.
   void ConnectionChanged();
 
   /// What stands refused.
@@ -142,9 +148,12 @@ class Intake {
   /// A handoff refused for its ruleset or tables, with its
   /// descriptors, tried again with the next tables sent whole.
   std::optional<Handoff> refused_;
-  /// Whether a handoff was taken on this connection to fwd: one
-  /// refused before any says f-l7 holds nothing of this fwd's.
-  bool taken_here_ = false;
+  /// Whether the store's tables are this connection's: a handoff or a
+  /// whole update taken on it. Until then the generation the store
+  /// holds is another fwd's numbering (one before a restart), which
+  /// f-l7 does not say (it says 0: nothing of this fwd's) and no delta
+  /// of this fwd's is applied on.
+  bool here_ = false;
   /// A refused handoff's datagram socket, while it is the channel.
   int own_drops_ = -1;
 };

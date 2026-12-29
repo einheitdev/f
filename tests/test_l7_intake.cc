@@ -589,6 +589,72 @@ TEST(L7IntakeTest, ANewConnectionLetsTheKeptHandoffGo) {
   EXPECT_EQ(OpenFds(), fds + 2);
 }
 
+// fwd started again while a refusal stands: its generations count from
+// 1 again. What the old fwd was refused does not stand on the new
+// connection; f-l7 says generation 0 (nothing of this fwd's) rather
+// than the old fwd's number, and a delta of the new fwd's whose base
+// happens to be the old number held is not applied to the old tables:
+// it asks for them whole.
+TEST(L7IntakeTest, FwdStartedAgainNumbersAfresh) {
+  L7 l7;
+  Peer old_fwd;
+  ASSERT_TRUE(l7.intake.Take(MakeHandoff(30, 1, &old_fwd)));
+  l7.intake.Update(Whole(31, 3));
+  EXPECT_EQ(old_fwd.Last()["refused"]["generation"], 31);
+  // The connection lost, and made to the new fwd.
+  l7.intake.ConnectionChanged();
+  l7.intake.ConnectionChanged();
+  EXPECT_FALSE(l7.intake.Refused().Standing().has_value());
+  // Its handoff, of the tables it kept on disk: past the bound.
+  Peer fwd;
+  EXPECT_FALSE(l7.intake.Take(MakeHandoff(1, 3, &fwd)));
+  auto said = fwd.Last();
+  EXPECT_EQ(said["generation"], 0);
+  EXPECT_EQ(said["refused"]["what"], "handoff");
+  EXPECT_EQ(said["refused"]["generation"], 1);
+  EXPECT_EQ(said["refused"]["held"], 0);
+  // The old fwd's tables still decide, at its generation.
+  EXPECT_EQ(l7.store.Generation(), 30U);
+  // A delta of the new fwd's from "30": not the tables f-l7 holds.
+  l7.intake.Update(Delta(30, {"10.0.0.9/32"}));
+  EXPECT_EQ(l7.store.Generation(), 30U);
+  decltype(Tuple::saddr) nine{};
+  nine[0] = 10;
+  nine[3] = 9;
+  ASSERT_NE(l7.store.Live(), nullptr);
+  EXPECT_FALSE(l7.store.Live()->tables.AddrIn(0, kFamilyIpv4, nine));
+  said = fwd.Last();
+  EXPECT_EQ(said["resync"], true);
+  EXPECT_EQ(said["generation"], 0);
+  EXPECT_EQ(said["refused"]["generation"], 1);
+  // The tables whole, within the bound: the kept handoff taken.
+  l7.intake.Update(Whole(2, 1));
+  said = fwd.Last();
+  EXPECT_EQ(said["generation"], 2);
+  EXPECT_TRUE(said["refused"].is_null());
+  EXPECT_EQ(l7.host.installs, 2);
+  // And its deltas from there are applied.
+  l7.intake.Update(Delta(2, {"10.0.0.9/32"}));
+  EXPECT_EQ(fwd.Last()["generation"], 3);
+  EXPECT_TRUE(l7.store.Live()->tables.AddrIn(0, kFamilyIpv4, nine));
+}
+
+// The same with the new fwd's handoff taken: its numbering from there.
+TEST(L7IntakeTest, FwdStartedAgainHandsWithinTheBound) {
+  L7 l7;
+  Peer old_fwd;
+  ASSERT_TRUE(l7.intake.Take(MakeHandoff(30, 1, &old_fwd)));
+  l7.intake.Update(Delta(30, {"10.0.0.8/32", "10.0.0.9/32"}));
+  EXPECT_EQ(old_fwd.Last()["refused"]["what"], "tables");
+  l7.intake.ConnectionChanged();
+  l7.intake.ConnectionChanged();
+  Peer fwd;
+  ASSERT_TRUE(l7.intake.Take(MakeHandoff(1, 2, &fwd)));
+  auto said = fwd.Last();
+  EXPECT_EQ(said["generation"], 1);
+  EXPECT_TRUE(said["refused"].is_null());
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

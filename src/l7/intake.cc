@@ -53,7 +53,7 @@ auto Intake::Take(Handoff handoff) -> bool {
   if (!host_->Install(std::move(handoff))) {
     return false;
   }
-  taken_here_ = true;
+  here_ = true;
   resync_asked_ = UINT64_MAX;
   // Taken: whatever was refused before (or kept to try again) is put
   // right by this ruleset and its tables.
@@ -66,7 +66,13 @@ auto Intake::Take(Handoff handoff) -> bool {
 void Intake::Update(const nlohmann::json& doc) {
   auto& c = *counters_;
   if (IsTableDelta(doc)) {
-    auto r = store_->ApplyDelta(doc);
+    // The store's generation is another fwd's until this one's tables
+    // are taken: a delta of this fwd's on it is a gap, whatever its
+    // base says.
+    auto r = here_ ? store_->ApplyDelta(doc)
+                   : PolicyStore::Result{
+                         .outcome = PolicyStore::Outcome::kGap,
+                         .error = "nothing of this fwd's tables is held"};
     c.table_standby_copies.store(store_->StandbyCopies(),
                                  std::memory_order_relaxed);
     if (r.outcome == PolicyStore::Outcome::kApplied) {
@@ -115,6 +121,7 @@ void Intake::Update(const nlohmann::json& doc) {
     RefuseTables(TableGenerationOf(doc), r.error());
     return;
   }
+  here_ = true;
   refusals_.TablesTaken(store_->Generation());
   resync_asked_ = UINT64_MAX;
   c.table_updates.fetch_add(1, std::memory_order_relaxed);
@@ -126,8 +133,12 @@ void Intake::Update(const nlohmann::json& doc) {
 }
 
 void Intake::ConnectionChanged() {
-  taken_here_ = false;
+  here_ = false;
+  resync_asked_ = UINT64_MAX;
   ForgetRefused();
+  // Said to the fwd it was refused by, which is gone or will hand
+  // everything again.
+  refusals_.HandoffTaken();
 }
 
 void Intake::SayTables(bool resync) {
@@ -136,7 +147,7 @@ void Intake::SayTables(bool resync) {
       {{"v", kReportVersion},
        {"delta", kTableDeltaVersion},
        {"ruleset_offer", offers_ahead_ ? kRulesetOfferVersion : 0},
-       {"generation", store_->Generation()},
+       {"generation", here_ ? store_->Generation() : 0},
        {"resync", resync},
        {"acks", kTablesAckVersion},
        {"refused", refusals_.Json()}}));
@@ -149,8 +160,8 @@ void Intake::Refuse(Handoff handoff, const std::string& why, bool keep) {
                                  : "no ruleset is held"));
   host_->Failed(std::format("handoff refused: {}", why));
   uint64_t generation = TableGenerationOf(handoff.doc);
-  refusals_.HandoffRefused(generation,
-                           taken_here_ ? store_->Generation() : 0, why);
+  refusals_.HandoffRefused(generation, here_ ? store_->Generation() : 0,
+                           why);
   AdoptDrops(&handoff);
   // The deltas that follow are from past what f-l7 holds: the first
   // asks for the tables whole, which `Retry` tries this one with.
@@ -169,7 +180,8 @@ void Intake::RefuseTables(uint64_t generation, const std::string& why) {
       std::format("table update of generation {} refused: {}; the tables "
                   "stay at generation {}",
                   generation, why, store_->Generation()));
-  refusals_.TablesRefused(generation, store_->Generation(), why);
+  refusals_.TablesRefused(generation, here_ ? store_->Generation() : 0,
+                         why);
   resync_asked_ = UINT64_MAX;
   SayTables(false);
 }
