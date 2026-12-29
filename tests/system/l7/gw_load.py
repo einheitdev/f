@@ -2,10 +2,11 @@
 """Steady TLS load on Gateway listeners, for `test_l7_gateway.py gwapi`.
 
   gw_load.py <seconds> <sni> <target>... [--threads N] [--held N]
-             [--timeout S] [--protocol http|echo]
+             [--timeout S] [--protocol http|echo] [--pause S]
 
 Each target (`addr:port`, `[addr6]:port`) gets N threads that open one
-connection after another for <seconds>: a TLS handshake naming <sni>, a
+connection after another for <seconds> (--pause seconds between
+them, none by default): a TLS handshake naming <sni>, a
 request, the whole answer read; `ok` is an answer that names the SNI.
 Beside them, --held connections per target are opened first and kept
 for the whole run, carrying bytes both ways across whatever happens
@@ -41,8 +42,13 @@ def split(target):
     return socket.AF_INET6, host[1:-1], int(port)
   return socket.AF_INET, host, int(port)
 
+class ConnectTimeout(Exception):
+  """The TCP handshake did not complete in time."""
+
 def outcome(exc):
   """The word for how a connection failed."""
+  if isinstance(exc, ConnectTimeout):
+    return "connect-timeout"
   if isinstance(exc, ConnectionRefusedError):
     return "refused"
   if isinstance(exc, ConnectionResetError):
@@ -65,7 +71,11 @@ def connect(target, sni, timeout):
   s = socket.socket(fam, socket.SOCK_STREAM)
   s.settimeout(timeout)
   try:
-    s.connect((addr, port))
+    try:
+      s.connect((addr, port))
+    except (socket.timeout, TimeoutError) as exc:
+      # No handshake at all, told apart from an answer that never came.
+      raise ConnectTimeout() from exc
     return context().wrap_socket(s, server_hostname=sni)
   except BaseException:
     s.close()
@@ -118,7 +128,9 @@ class Load:
         self.records[target].append((t0, word, time.time() - t0))
       if word != "ok":
         # A refused port answers at once: not a busy loop.
-        time.sleep(0.02)
+        time.sleep(max(0.02, self.args.pause))
+      elif self.args.pause:
+        time.sleep(self.args.pause)
 
   def keeper(self, target, t):
     """A held connection: bytes a tick, then the answer."""
@@ -201,6 +213,7 @@ def main():
   ap.add_argument("--held", type=int, default=0)
   ap.add_argument("--timeout", type=float, default=30.0)
   ap.add_argument("--protocol", choices=("http", "echo"), default="http")
+  ap.add_argument("--pause", type=float, default=0.0)
   args = ap.parse_args()
   load = Load(args)
   start = load.run()

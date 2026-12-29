@@ -121,3 +121,10 @@ def test_g11_fails_on_any_connection_lost_or_held_one_cut():
 def test_the_backend_echoes_a_held_connection():
   assert 'if data == b"hold":' in kg.SERVER
   assert kg.LOAD.exists()
+
+def test_g12_says_when_a_nodes_slice_was_not_ready():
+  samples = [(10.0, {("n1", "IPv4"): True, ("n2", "IPv4"): True}),
+             (11.0, {("n1", "IPv4"): False, ("n2", "IPv4"): True}),
+             (12.5, {("n1", "IPv4"): True, ("n2", "IPv4"): False})]
+  assert kg.not_ready_spans(samples, 10.0) == {
+    "n1/IPv4": [(1.0, 2.5)], "n2/IPv4": [(2.5, None)]}

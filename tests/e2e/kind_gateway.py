@@ -77,6 +77,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -99,6 +100,11 @@ CHECKS = 12
 LOAD = REPO / "tests" / "system" / "l7" / "gw_load.py"
 RESTART_LOAD_S = 60
 RESTART_AFTER_S = 5
+# Between one connection and the next of a target: a steady load of
+# about 20 a second each, not a flood (unpaced, about 1,100 a second
+# in all through two kind nodes stalled held connections with fd left
+# alone).
+RESTART_PAUSE_S = 0.05
 LB_ADDRESS = "f.einheit.dev/lb-address"
 
 # The backend: TLS on 8443, both families; for each connection its own
@@ -578,23 +584,76 @@ def restart_targets(addrs, node_ips, node_port):
   return ([target(a, node_port) for a in sorted(node_ips)],
           [target(a, 443) for a in addrs])
 
-def judge_restart(summary, away_s, only=None):
+def not_ready_spans(samples, t0):
+  """From SliceWatch's samples [(t, {(node, family): ready})]: for each
+  endpoint, the spans (seconds after `t0`) in which it was not ready."""
+  spans = {}
+  open_at = {}
+  for t, ready in samples:
+    for key, ok in ready.items():
+      if not ok and key not in open_at:
+        open_at[key] = t
+      elif ok and key in open_at:
+        spans.setdefault(key, []).append(
+          (round(open_at.pop(key) - t0, 1), round(t - t0, 1)))
+  for key, start in open_at.items():
+    spans.setdefault(key, []).append((round(start - t0, 1), None))
+  return {f"{n}/{f}": v for (n, f), v in sorted(spans.items())}
+
+class SliceWatch:
+  """The Gateway Service's EndpointSlices sampled in a thread while G11
+  and G12 run: which node is a ready endpoint, when."""
+
+  def __init__(self, run, svc_name):
+    self.run, self.svc, self.samples = run, svc_name, []
+    self._stop = threading.Event()
+    self._thread = threading.Thread(target=self._loop, daemon=True)
+
+  def _loop(self):
+    while not self._stop.is_set():
+      try:
+        items = self.run.kj("get", "endpointslices", "-n", GW_NS, "-l",
+                            "kubernetes.io/service-name=" + self.svc)["items"]
+      except Exception:  # noqa: BLE001 - a round lost, the next one read
+        continue
+      ready = {}
+      for s in items:
+        for e in s.get("endpoints") or []:
+          ready[(e.get("nodeName"), s.get("addressType"))] = bool(
+            (e.get("conditions") or {}).get("ready"))
+      self.samples.append((time.time(), ready))
+      self._stop.wait(0.3)
+
+  def __enter__(self):
+    self._thread.start()
+    return self
+
+  def __exit__(self, *exc):
+    self._stop.set()
+    self._thread.join(timeout=30)
+
+def judge_restart(summary, away_s, only=None, t0=0.0, spans=None):
   """G11 or G12 from gw_load.py's summary, its targets in `only` (all
-  when None): (passed, detail)."""
+  when None): (passed, detail). Failures are timed from `t0`, the
+  restart; `spans` are the slices' not-ready spans."""
   rows = {t: r for t, r in ((summary or {}).get("targets") or {}).items()
           if only is None or t in only}
   failed = {t: r["counts"] for t, r in rows.items() if r.get("failed")}
-  held = {t: [h.get("end") for h in r.get("held") or []]
+  held = {t: [h.get("end") if h.get("at") is None
+              else f"{h.get('end')} at {h['at'] - t0:+.1f} s"
+              for h in r.get("held") or []]
           for t, r in rows.items()}
   served = all(r.get("counts", {}).get("ok", 0) > 0 for r in rows.values())
   waited = max((r.get("max_ok_s") or 0 for r in rows.values()), default=0)
   ok = (bool(rows) and served and not failed
         and all(v == ["ok"] for v in held.values()))
-  first = {t: (r.get("fails") or [])[:3] for t, r in rows.items()
-           if r.get("failed")}
+  first = {t: [(round(at - t0, 1), word)
+               for at, word in (r.get("fails") or [])[:5]]
+           for t, r in rows.items() if r.get("failed")}
   return ok, (f"fd away until Ready on every node {away_s:.1f} s, the "
               f"longest a connection waited {waited} s; failed "
               f"{failed or 'none'} {first or ''}; held {held}"
+              + (f"; slices not ready {spans}" if spans is not None else "")
               + ("" if rows else f"; {summary}"))
 
 def restart_under_load(run, results, args, w, addrs):
@@ -610,22 +669,36 @@ def restart_under_load(run, results, args, w, addrs):
   load = subprocess.Popen(
     [args.docker, "exec", w.outside, "python3", "-c", LOAD.read_text(),
      str(RESTART_LOAD_S), "one.example.test", *targets, "--threads", "1",
-     "--held", "1", "--protocol", "echo"],
+     "--held", "1", "--protocol", "echo", "--pause", str(RESTART_PAUSE_S)],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-  time.sleep(RESTART_AFTER_S)
-  t0 = time.time()
-  base.restart(run, "fd")
-  away = time.time() - t0
-  out, err = load.communicate(timeout=RESTART_LOAD_S + 300)
+  with SliceWatch(run, svc["metadata"]["name"]) as watch:
+    time.sleep(RESTART_AFTER_S)
+    t0 = time.time()
+    if not args.no_restart:
+      base.restart(run, "fd")
+    away = time.time() - t0
+    out, err = load.communicate(timeout=RESTART_LOAD_S + 300)
+  spans = not_ready_spans(watch.samples, t0)
+  # What f-l7 and fd counted on each node, for a run that fails.
+  for pod, (_ip, node) in base.pods(run, "kube-system",
+                                    "app.kubernetes.io/name=f").items():
+    stats = run.k("exec", "-n", "kube-system", pod, "-c", "l7", "--", "cat",
+                  "/run/f-l7/stats.json", quiet=True, check=False)
+    try:
+      c = json.loads(stats)
+      c = {k: v for k, v in c.items() if k.startswith(("gw_", "term_"))}
+    except ValueError:
+      c = stats[-200:]
+    print(f"G11/G12 {node}: f-l7 {c}", flush=True)
   try:
     summary = json.loads(out.strip().splitlines()[-1])
   except (ValueError, IndexError):
     summary = {"error": (out + err)[-500:]}
   results["G11. fd restarted on every node under load: no connection to "
           "a node port refused or reset, held ones carry bytes"] = (
-    judge_restart(summary, away, set(ports)))
+    judge_restart(summary, away, set(ports), t0))
   results["G12. the same through the Gateway's addresses"] = (
-    judge_restart(summary, away, set(gateway)))
+    judge_restart(summary, away, set(gateway), t0, spans))
 
 def main():
   """Create the cluster and the outside, deploy, check, report."""
@@ -646,6 +719,11 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster and the client at the end")
   ap.add_argument("--docker", default="docker")
+  ap.add_argument("--restart-only", action="store_true",
+                  help="G11 and G12 alone, once the Gateway is programmed")
+  ap.add_argument("--no-restart", action="store_true",
+                  help="G11 and G12's load with fd left alone: the "
+                  "control")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   work.mkdir(parents=True, exist_ok=True)
@@ -703,9 +781,17 @@ def main():
     run.sh(args.docker, "run", "-d", "--name", outside, "--network", "kind",
            "--entrypoint", "sleep", compiler, "infinity")
     w = World(run, args, outside)
-    scenario(run, results, args, w, nodes)
-    addrs = programmed(w) or []
-    static(run, results, w, addrs, ends)
+    if not args.restart_only:
+      scenario(run, results, args, w, nodes)
+      addrs = programmed(w) or []
+      static(run, results, w, addrs, ends)
+    else:
+      addrs = base.wait("the Gateway programmed with both families",
+                        lambda: programmed(w), timeout=300)
+      # Every name answered before the restart starts.
+      until(lambda: {a: w.from_outside(a, "one.example.test")
+                     for a in addrs},
+            lambda g: all(v[0] == "OK" for v in g.values()))
     restart_under_load(run, results, args, w, addrs)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
@@ -716,11 +802,12 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == CHECKS
+  want = 2 if args.restart_only else CHECKS
+  ok = len(results) == want
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
-  print(f"\n{sum(p for p, _d in results.values())}/{CHECKS}")
+  print(f"\n{sum(p for p, _d in results.values())}/{want}")
   return 0 if ok else 1
 
 if __name__ == "__main__":
