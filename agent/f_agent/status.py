@@ -317,6 +317,23 @@ L7_REFUSED_IN_FORCE = {
 L7_REFUSED_FAILING = ("all of it but its rules by name: f-l7 holds no "
                       "ruleset, and each zone's fail mode decides every "
                       "connection held for a name")
+# ... and of one whose handoff f-l7 refused holding nothing of this
+# fd's (`held` 0) while it decides: fd started again, its first handoff
+# refused, and f-l7 decides by the ruleset and tables the fd before
+# handed it, which the programs of the same bundle stamp theirs with.
+L7_REFUSED_BEFORE = ("all of it, its rules by name as f-l7 had them "
+                     "before fd started again")
+
+def l7_refused_in_force(l7, refused):
+  """What of a version is in force when f-l7 refused what it came with
+  (`refused`, l7_standing), by what fd says of f-l7 (`l7`)."""
+  if refused["what"] != "handoff":
+    return L7_REFUSED_IN_FORCE[refused["what"]]
+  if not l7_deciding(l7):
+    return L7_REFUSED_FAILING
+  if refused["held"] == 0:
+    return L7_REFUSED_BEFORE
+  return L7_REFUSED_IN_FORCE["handoff"]
 
 def by_name_against_fd(fact, l7):
   """The `firewall` or `fqdn` fact as f-l7 makes it (`l7`, fd_facts'
@@ -358,13 +375,10 @@ def by_name_against_fd(fact, l7):
   out["pending"] = list(fact.get("pending") or ()) + [
     {"name": n, "reason": L7_TAKING, "in_force": L7_IN_FORCE,
      "state": "pending"} for n in late]
-  in_force = dict(L7_REFUSED_IN_FORCE)
-  if not l7_deciding(l7):
-    in_force["handoff"] = L7_REFUSED_FAILING
   out["refused"] = list(fact.get("refused") or ()) + [
     {"name": n,
      "reason": f"{L7_REFUSED[r['what']]} ({r['reason']})",
-     "in_force": in_force[r["what"]], "state": "refused"}
+     "in_force": l7_refused_in_force(l7, r), "state": "refused"}
     for n, r in refused.items()]
   return out
 
@@ -555,10 +569,15 @@ def problems(doc):
   l7 = (doc.get("fd") or {}).get("l7") or {}
   said = l7_standing(l7)
   if said and said["what"] == "handoff":
-    what = ("it holds none of the node's policy, and resets every "
-            "connection held for a name" if l7_deciding(l7) else
-            "it holds no ruleset, and each zone's fail mode decides every "
-            "connection held for a name")
+    if not l7_deciding(l7):
+      what = ("it holds no ruleset, and each zone's fail mode decides "
+              "every connection held for a name")
+    elif said["held"] == 0:
+      what = ("it decides by the ruleset and tables it held before fd "
+              "started again")
+    else:
+      what = ("it holds none of the node's policy, and resets every "
+              "connection held for a name")
     out.append(
       f"f-l7 refused the node's ruleset and tables ({said['reason']}): "
       f"{what} until it takes one (`einheit-f show l7` in the fd "

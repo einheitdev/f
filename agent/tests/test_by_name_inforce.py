@@ -595,6 +595,13 @@ def test_a_wait_from_before_fd_started_again_is_no_generation():
   assert sorted(r["name"] for r in out["refused"]) == ["early", "late"]
   assert all(r["reason"].startswith(status.L7_REFUSED["handoff"])
              for r in out["refused"])
+  # f-l7 decides by what the fd before handed it (kind_l7 L27: the
+  # table's first name reset, the second answered).
+  assert all(r["in_force"] == status.L7_REFUSED_BEFORE
+             for r in out["refused"])
+  (p,) = [p for p in status.problems({"fd": {"l7": after}})
+          if p.startswith("f-l7 refused")]
+  assert "it held before fd started again" in p
   assert out["enforced"] == ["plain"] and out["pending"] == []
   # The same numbers read without the epoch (what /status did): both
   # "sent after the refusal" of generation 1, pending, until fd's
