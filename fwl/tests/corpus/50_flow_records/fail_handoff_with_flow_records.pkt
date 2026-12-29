@@ -1,4 +1,4 @@
-name: "a handoff zone records no flows: its program is fixed"
+name: "a handoff zone with blocks of its own records no flows: they are recorded at the pods' zone"
 source_fw: |
   table cluster {
     kind = cidr4
@@ -28,7 +28,7 @@ source_fw: |
   allow
 
   # Blocks of its own, which track flows: still no flow records, the
-  # handoff's zone is an L3 device's.
+  # handoff's zone is an L3 device's, refused as `l3 = on` refuses it.
   @tc_egress(wg)
   allow if conntrack(pkt).state in [established, related]
   allow
@@ -38,4 +38,4 @@ test_packet:
 
 expected:
   compiles: false
-  compile_error_pattern: "and flow_records"
+  compile_error_pattern: "and flow_records; .*with blocks of its own .*its flows are recorded at the pods' zone"

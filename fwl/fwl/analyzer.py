@@ -1567,6 +1567,11 @@ def _bind_handoff(program: ast.Program, have: set | None = None) -> None:
   for e in program.endpoints:
     if not e.is_handoff:
       continue
+    # A zone with blocks of its own (§ L3 devices) runs rules, not the
+    # fixed program alone: each attribute is refused for the reason an
+    # L3 device's zone refuses it.
+    own = e.l3_rules or any(zp.zone_name == e.name and not zp.implied
+                            for zp in program.programs)
     for what, on in (("services", e.services is not None),
                      ("services6", e.services6 is not None),
                      ("masquerade", e.masquerade is not None),
@@ -1578,10 +1583,17 @@ def _bind_handoff(program: ast.Program, have: set | None = None) -> None:
                      ("drop_events", bool(e.drop_events)),
                      ("stats", e.stats),
                      ("flow_records", bool(e.flow_records))):
-      if on:
+      if not on:
+        continue
+      if own:
         raise _handoff_error(
-          e, f"and {what}; a handoff zone's endpoint is an L3 device and "
-          f"its program is fixed, so it does nothing else", e.span)
+          e, f"and {what}; a handoff zone's endpoint is an L3 device, "
+          f"and with blocks of its own it is refused as on any L3 "
+          f"device's zone: {_L3_WHY[what]}", e.span)
+      raise _handoff_error(
+        e, f"and {what}; a handoff zone's endpoint is an L3 device and, "
+        f"with no block of its own, its program is fixed, so it does "
+        f"nothing else", e.span)
     target = by_name.get(e.handoff)
     if target is None:
       raise _handoff_error(e, "which is not a declared endpoints zone")
@@ -1631,6 +1643,8 @@ _L3_REFUSED = (
   ("stats", "its verdicts are not counted yet"),
   ("flow_records", "its flows are recorded at the pods' zone"),
 )
+# The same, by attribute: a handoff zone with blocks of its own says it.
+_L3_WHY = dict(_L3_REFUSED)
 
 
 def _l3_error(e: ast.EndpointsDecl, message: str, span=None):

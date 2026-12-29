@@ -3500,7 +3500,7 @@ allow
 
 - `handoff = <endpoints zone>` names the zone the replies are handed to: another endpoints zone that translates addresses (`masquerade`, `masquerade6` or `snat_remote`) and is not a handoff zone itself.
 - The zone's endpoint is an **L3 device** (`fd` attaches it like any other (`endpoint attach f_wg 2 zone wg`, no address)) whose packets have no Ethernet header: at its tc ingress the skb's data starts at the IP header. A policy that writes no block for the zone gets its **fixed** program alone: the analyzer gives it one implied `@tc_ingress`, and it has no `@tc_egress`. A policy that writes one gets both hooks with its rules on them, read from the IP header (§ L3 devices), and the handoff runs first at its `@tc_ingress`, whatever the block says.
-- A handoff zone does nothing else: `services`, `services6`, `masquerade`, `masquerade6`, `snat_remote`, `tunnel`, `tunnel6`, `sockets` and `drop_events` are refused on it, and so is `source_check = on` (the default is off: the device records no address, and what arrives through it comes from other nodes).
+- A handoff zone does nothing else: `services`, `services6`, `masquerade`, `masquerade6`, `snat_remote`, `tunnel`, `tunnel6`, `sockets`, `drop_events`, `stats` and `flow_records` are refused on it, and so is `source_check = on` (the default is off: the device records no address, and what arrives through it comes from other nodes). The refusal says why: with no block of its own, its program is fixed; with blocks of its own, each for the reason an L3 device's zone refuses it (§ L3 devices: its flows are recorded at the pods' zone, its drops there too, and so on).
 
 ### Semantics
 

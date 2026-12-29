@@ -32,4 +32,4 @@ test_packet:
 
 expected:
   compiles: false
-  compile_error_pattern: "and services"
+  compile_error_pattern: "and services; .*with no block of its own, its program is fixed"

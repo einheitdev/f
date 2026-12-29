@@ -14,6 +14,7 @@ reads every input as an Ethernet frame.
 """
 import ipaddress
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -143,7 +144,9 @@ class TestTheLanguage:
     case = pkt.load(path)
     with pytest.raises(FwlException) as err:
       _analyze(case.source_fw)
-    assert case.expected["compile_error_pattern"] in err.value.error.message
+    # A Python regex, as the runner reads it.
+    assert re.search(case.expected["compile_error_pattern"],
+                     err.value.error.message), err.value.error.message
 
   def test_the_unknown_attribute_message_names_it(self):
     with pytest.raises(FwlException, match="handoff"):
