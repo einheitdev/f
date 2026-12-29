@@ -375,6 +375,21 @@
             }
           ]
         },
+        "maxTableEntries": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "seccompProfile": {
           "type": "object"
         },

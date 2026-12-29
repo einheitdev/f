@@ -135,6 +135,14 @@ l7:
   # ten thousand a second). null: one a CPU f-l7 may run on, at most 4.
   # `kubectl f install --l7-workers` is the same.
   workers: null
+  # The most entries f-l7 holds in all its tables together (the
+  # ipcache, every pod's address, among them): a ruleset or table
+  # update past it is refused, what f-l7 held stays in force, and the
+  # policies it carried are refused on that node, saying why, rather
+  # than f-l7 killed by its memory limit below on every handoff of the
+  # same tables. null: no bound. `kubectl f install
+  # --l7-max-table-entries` is the same.
+  maxTableEntries: null
   # The runtime's seccomp profile for f-l7. f-l7 installs a filter of
   # its own before it reads a byte (bpf(2) for map reads alone, and a
   # short list besides), narrower than any runtime's, and does not

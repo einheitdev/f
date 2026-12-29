@@ -46,6 +46,9 @@ class Settings:
   # f-l7's worker threads (the chart's l7.workers), 1 to 4; None: f-l7's
   # own default, one a CPU it may run on, at most 4.
   l7_workers: int = None
+  # The most entries f-l7 holds in all its tables (the chart's
+  # l7.maxTableEntries); None: no bound.
+  l7_max_table_entries: int = None
 
   def check(self):
     """Raise ValueError for a key that is not an f-cni-config key, or a
@@ -63,6 +66,13 @@ class Settings:
     if self.l7_workers is not None and not 1 <= self.l7_workers <= 4:
       raise ValueError(f"f-l7's workers are 1 to 4, not "
                        f"{self.l7_workers}")
+    if self.l7_max_table_entries is not None and not self.l7:
+      raise ValueError("f-l7's bound on table entries is set without "
+                       "f-l7 (--l7)")
+    if self.l7_max_table_entries is not None and (
+        self.l7_max_table_entries < 1):
+      raise ValueError(f"f-l7's bound on table entries is at least 1, "
+                       f"not {self.l7_max_table_entries}")
 
 def load(text=None):
   """The manifest's objects, in order."""
@@ -115,10 +125,13 @@ L7_HEALTH = "/run/f-l7/health.json"
 L7_PROBE = ["/usr/bin/f-l7", "--probe"]
 L7_VOLUME = "l7-run"
 
-def l7_container(image, pull_policy, workers=None):
+def l7_container(image, pull_policy, workers=None, max_entries=None):
   """f-l7's container, from the runtime image `image`; `workers`, its
-  worker threads (None: f-l7's default)."""
+  worker threads (None: f-l7's default); `max_entries`, the most
+  entries its tables hold together (None: no bound)."""
   more = ["--workers", str(workers)] if workers is not None else []
+  if max_entries is not None:
+    more += ["--max-table-entries", str(max_entries)]
   return {
     "name": L7_CONTAINER,
     "image": image,
@@ -157,13 +170,15 @@ def l7_container(image, pull_policy, workers=None):
     },
   }
 
-def with_l7(spec, data, workers=None):
+def with_l7(spec, data, workers=None, max_entries=None):
   """f-l7 in a pod `spec` and fd.yaml (in f-cni-config's `data`), with
-  `workers` worker threads (None: f-l7's default)."""
+  `workers` worker threads (None: f-l7's default) and at most
+  `max_entries` table entries (None: no bound)."""
   data["fd.yaml"] = data["fd.yaml"] + L7_FD_YAML
   fd = next(c for c in spec["containers"] if c["name"] == "fd")
   spec["containers"].append(l7_container(fd["image"],
-                                         fd["imagePullPolicy"], workers))
+                                         fd["imagePullPolicy"], workers,
+                                         max_entries))
   spec["volumes"].append({"name": L7_VOLUME, "emptyDir": {}})
 
 def _containers(spec):
@@ -211,7 +226,8 @@ def render(settings, objects=None):
     elif settings.image and not _is_compiler(c["image"]):
       c["image"] = settings.image
   if settings.l7:
-    with_l7(spec, data, settings.l7_workers)
+    with_l7(spec, data, settings.l7_workers,
+            settings.l7_max_table_entries)
   for v in spec["volumes"]:
     if v["name"] == "cni-bin":
       v["hostPath"]["path"] = settings.cni_bin_dir
@@ -262,6 +278,8 @@ def helm_values(settings):
     values["l7"] = {"enabled": True}
     if settings.l7_workers is not None:
       values["l7"]["workers"] = settings.l7_workers
+    if settings.l7_max_table_entries is not None:
+      values["l7"]["maxTableEntries"] = settings.l7_max_table_entries
   return values
 
 def _flatten(prefix, value, out):

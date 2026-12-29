@@ -302,6 +302,10 @@ def plans():
   l7w.settings.l7 = True
   l7w.settings.l7_workers = 4
   out.append(("kind-l7-workers", l7w))
+  l7b = platforms.plan("kind", kind, image="f:dev")
+  l7b.settings.l7 = True
+  l7b.settings.l7_max_table_entries = 200000
+  out.append(("kind-l7-max-table-entries", l7b))
   return out
 
 @needs_helm
@@ -649,6 +653,23 @@ def test_f_l7s_workers_are_its_own_default_or_the_value():
   rc, _out, err = template("--set", "l7.enabled=true", "--set",
                            "l7.workers=5", check=False)
   assert rc != 0 and "workers" in err
+
+@needs_helm
+def test_f_l7s_bound_on_table_entries_is_none_or_the_value():
+  def l7_args(*argv):
+    _rc, out, _err = template("--set", "l7.enabled=true", *argv)
+    objs = by_identity(yaml.safe_load_all(out))
+    ds = objs[("DaemonSet", "kube-system", "f")]["spec"]["template"]
+    return next(c for c in ds["spec"]["containers"]
+                if c["name"] == "l7")["args"]
+  assert "--max-table-entries" not in l7_args()
+  assert l7_args("--set", "l7.maxTableEntries=5000")[-2:] == [
+    "--max-table-entries", "5000"]
+  assert l7_args("--set-string", "l7.maxTableEntries=70")[-2:] == [
+    "--max-table-entries", "70"]
+  rc, _out, err = template("--set", "l7.enabled=true", "--set",
+                           "l7.maxTableEntries=0", check=False)
+  assert rc != 0 and "maxTableEntries" in err
 
 def test_f_l7_runs_with_nothing():
   """The l7 container: no root, no capability, no way to gain one, a

@@ -97,6 +97,33 @@ def test_l7_workers_without_l7_are_refused():
   assert rc != 0 and k.applied == []
   assert "--l7-workers sets f-l7's workers: it needs --l7" in out.getvalue()
 
+def test_l7s_bound_on_table_entries_is_its_argument_and_the_charts_value():
+  out = io.StringIO()
+  rc = install.run(FakeKube(), args(dry_run=True, l7=True,
+                                    l7_max_table_entries=200000,
+                                    image="f:dev"), out, gather=kind_facts())
+  assert rc == 0
+  text = out.getvalue()
+  assert "f-l7 table entries: at most 200000 (--l7-max-table-entries)" in text
+  assert "l7.maxTableEntries=200000" in text
+  assert "- --max-table-entries\n" in text and "- '200000'\n" in text
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True, l7=True, image="f:dev"), out,
+              gather=kind_facts())
+  assert "--max-table-entries" not in out.getvalue()
+
+@pytest.mark.parametrize("kw,said", [
+  ({"l7": True, "l7_max_table_entries": 0},
+   "--l7-max-table-entries is at least 1, not 0"),
+  ({"l7_max_table_entries": 10},
+   "--l7-max-table-entries bounds f-l7's tables: it needs --l7")])
+def test_l7s_bound_is_refused_without_l7_or_below_one(kw, said):
+  out = io.StringIO()
+  k = FakeKube()
+  rc = install.run(k, args(image="f:dev", **kw), out, gather=kind_facts())
+  assert rc != 0 and k.applied == []
+  assert said in out.getvalue()
+
 def test_the_dry_runs_helm_command_pins_this_release():
   out = io.StringIO()
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())

@@ -74,6 +74,13 @@ def build_parser():
                  "connections: a node's ceiling on new ones a second "
                  "(default: one a CPU f-l7 may run on, at most 4); with "
                  "--l7")
+  i.add_argument("--l7-max-table-entries", type=int, metavar="N",
+                 default=None,
+                 help="the most entries f-l7 holds in all its tables "
+                 "together (the ipcache's too): past it, a ruleset or "
+                 "table update is refused and the policies it carries "
+                 "are refused on that node, saying why (default: no "
+                 "bound); with --l7")
   i.add_argument("--set", action="append", metavar="KEY=VALUE",
                  help="an f-cni-config setting (repeatable), e.g. "
                  "--set drop-events=on")

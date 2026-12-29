@@ -78,6 +78,10 @@ def say_plan(p, out, given=()):
                                   if workers is not None else
                                   "one a CPU, at most 4 (f-l7's default)"),
           file=out)
+    bound = p.settings.l7_max_table_entries
+    if bound is not None:
+      print(f"    f-l7 table entries: at most {bound} "
+            f"(--l7-max-table-entries)", file=out)
   for n in p.notes:
     print(f"  note: {n}", file=out)
   for w in p.warnings:
@@ -192,6 +196,14 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
       1 <= p.settings.l7_workers <= 4):
     p.errors.append(f"--l7-workers is 1 to 4, not {p.settings.l7_workers}")
     p.settings.l7_workers = None
+  bound = getattr(args, "l7_max_table_entries", None)
+  if bound is not None and not p.settings.l7:
+    p.errors.append("--l7-max-table-entries bounds f-l7's tables: it "
+                    "needs --l7")
+  elif bound is not None and bound < 1:
+    p.errors.append(f"--l7-max-table-entries is at least 1, not {bound}")
+  else:
+    p.settings.l7_max_table_entries = bound
   check_images(p, VERSION)
   # Cilium's leftovers in the API: its nodes and its policies.
   p.warnings += cilium.install_warnings(
