@@ -479,6 +479,10 @@ def test_l27_samples_say_the_state_and_what_fd_said():
   assert kind_l7.bound_sample("n1", {}, time.time())["state"] == "unread"
   assert kind_l7.bound_state(l27_doc("enforced")) == "enforced"
   assert kind_l7.bound_state(l27_doc("none")) == "absent"
+  gone = l27_doc("none", up=False)
+  gone["firewall"]["refused"] = [{"name": "l7-bound", "state": "unknown",
+                                  "reason": "fd does not answer: ..."}]
+  assert kind_l7.bound_state(gone) == "unknown"
 
 def test_l27_judges_only_what_fd_and_f_l7_said():
   t = time.time()

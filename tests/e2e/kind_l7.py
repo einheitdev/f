@@ -218,7 +218,7 @@ Then rules by name timed (`--names-only` runs this alone):
       the bundle and tables with it and for f-l7 to say it holds the
       table generation fd sent it with them.
 
-Then f-l7 refusing (`--refusal-only` runs this alone):
+Then f-l7 refusing (`--refusal-only` runs L26 and L27 alone):
 
   L26. f-l7's `--max-table-entries` set (the l7 container's args, every
       f pod rolled) to 20 past the most entries any node's f-l7 holds
@@ -240,6 +240,22 @@ Then f-l7 refusing (`--refusal-only` runs this alone):
       handoff it refused again with the tables and took it, the rule
       and both names reset and another name answered. Then the policy
       deleted and f-l7's args put back.
+  L27. within L26: with the table past the bound and refused, fd
+      restarted on every node (its table sends count from 1 again, in
+      another epoch), then f-l7 (the new one refuses the handoff of
+      the tables whole, holding nothing, and beats no heartbeat); with
+      it back within the bound and in force, fd restarted, then f-l7.
+      After fd, refused saying f-l7 decides as before fd started
+      again (the table's first name reset, the second answered: the
+      same bundle's ruleset and tables, which the f-l7 holds); after
+      f-l7, refused saying each zone's fail mode decides (closed: both
+      reset).
+      Every node's /status sampled about once a second throughout:
+      never in force while refused, or refused while in force, where
+      fd answered and said f-l7 connected (the fail mode of an f-l7
+      gone, or fd gone, is not judged), each node on the state before
+      again within 180 s, fd saying another epoch once started again,
+      and both names reset after.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -2854,9 +2870,13 @@ def await_bound(run, doc, want, words="", timeout=300):
 
 def bound_state(doc):
   """L27: l7-bound's state in an agent's /status document: `refused`
-  when f-l7's refusal put it there, else as fact_state says it."""
+  when f-l7's refusal put it there, `unknown` while fd does not
+  answer, else as fact_state says it."""
   if l7_refused_row(doc, "l7-bound"):
     return "refused"
+  for r in (doc.get("firewall") or {}).get("refused") or ():
+    if r.get("name") == "l7-bound" and r.get("state") == "unknown":
+      return "unknown"
   return fact_state(doc, "firewall", "l7-bound")
 
 def bound_sample(node, doc, t0):
@@ -2981,19 +3001,39 @@ def refusal_scenario(run, results, nodes, web):
   def check(label, ok, detail=""):
     checks.append((label, bool(ok), detail))
 
-  def restarted(container, want, never):
+  def restarted(container, want, never, in_force="", after=None):
     """L27: `container` restarted on every node while l7-bound is
     `want`: never `never` while fd and f-l7 said otherwise, and `want`
-    again on every node."""
+    again on every node; then its refused row's in-force words holding
+    `in_force`, and the table's first two names answered as `after`
+    (("RST", "OK"): the first reset, the second answered) from every
+    node."""
     samples, took = watched_restart(run, container, want)
     bad, seen = judge_restart(samples, never)
-    detail = {"took": took, "seen": seen, "bad": bad[:3]}
+    last = {}
+    for x in samples:
+      last[x["node"]] = {k: v for k, v in x.items() if k != "node"}
+    detail = {"took": took, "seen": seen, "bad": bad[:3], "last": last}
+    path = run.kubeconfig.parent / f"l27-{len(restarts)}-{container}.json"
+    path.write_text(json.dumps(samples, indent=1))
     ok = not bad and took is not None
     if container == "fd":
       epochs = restart_epochs(samples)
       detail["epochs"] = {n: len(e) for n, e in epochs.items()}
       # An fd that says its epoch says another once started again.
       ok &= all(len(e) >= 2 for e in epochs.values())
+    # What decides after it, by the table's first two names.
+    first, second = plain(BOUND[0]), plain(BOUND[1])
+    detail["after"] = {"first": first, "second": second}
+    if after is not None:
+      ok &= all(w == after[0] for w in first) and all(
+        w == after[1] for w in second)
+    if in_force:
+      rows = {n: l7_refused_row(d, "l7-bound")
+              for n, d in agent_status(run).items()}
+      detail["in_force"] = {n: (r or {}).get("in_force")
+                            for n, r in rows.items()}
+      ok &= all(r and in_force in r["in_force"] for r in rows.values())
     restarts.append((f"{'fd' if container == 'fd' else 'f-l7'} "
                      f"restarted while {want}", ok, detail))
     return samples
@@ -3066,17 +3106,20 @@ def refusal_scenario(run, results, nodes, web):
       timeout=60, every=2)
     check("tables refused: a FirewallPolicyRefused Event from each node",
           True)
-    # L27: f-l7 started again while it refuses (the new one is handed
-    # the tables past the bound whole, and refuses the handoff, holding
-    # nothing), then fd (whose table sends count from 1 again, its
-    # handoff of the tables it kept refused the same): refused all the
-    # while, never in force by what fd or f-l7 said.
-    restarted("l7", "refused", "enforced")
-    restarted("fd", "refused", "enforced")
-    rows = {n: l7_refused_row(d, "l7-bound")
-            for n, d in agent_status(run).items()}
-    restarts[-1][2]["reasons"] = {
-      n: (r or {}).get("reason", "")[:70] for n, r in rows.items()}
+    # L27: fd started again while f-l7 refuses (its table sends count
+    # from 1 again, and f-l7 refuses its handoff of the tables it kept
+    # on disk), then f-l7 (the new one is handed the tables past the
+    # bound whole, and refuses the handoff, holding nothing): refused
+    # all the while, never in force by what fd or f-l7 said.
+    # After fd: f-l7 still decides by what the fd before handed it (the
+    # same bundle's ruleset, the table's first name); after f-l7, which
+    # holds nothing, each zone's fail mode (closed: both reset).
+    restarted("fd", "refused", "enforced",
+              in_force="as f-l7 had them before fd started again",
+              after=("RST", "OK"))
+    restarted("l7", "refused", "enforced",
+              in_force="each zone's fail mode decides",
+              after=("RST", "RST"))
     # Back within it: taken.
     steps["table back"] = await_bound(run, bound_policy(BOUND[:2]),
                                       "enforced")
@@ -3090,12 +3133,10 @@ def refusal_scenario(run, results, nodes, web):
           True)
     # L27: fd, then f-l7, started again while it is in force: never
     # refused, in force again, both names reset.
-    restarted("fd", "enforced", "refused")
-    restarted("l7", "enforced", "refused")
+    restarted("fd", "enforced", "refused", after=("RST", "RST"))
+    restarted("l7", "enforced", "refused", after=("RST", "RST"))
     base.wait("f-l7 ready again after its restart", lambda: all(
       l7_ready(run).values()), timeout=120, every=2)
-    check("restarted in force: both names reset", all(
-      w == "RST" for w in plain(BOUND[0]) + plain(BOUND[1])))
     # Past it with a rule changed: the reload's handoff refused.
     steps["handoff past it"] = await_bound(
       run, bound_policy(BOUND, rule=True), "refused",
@@ -3204,8 +3245,9 @@ def main():
                   help="run L22 alone (rules by name in force when "
                   "/status says so, timed), to look at it again")
   ap.add_argument("--refusal-only", action="store_true",
-                  help="run L26 alone (f-l7 refusing what fd sends it, "
-                  "and taking it after all), to look at it again")
+                  help="run L26 and L27 alone (f-l7 refusing what fd "
+                  "sends it, and taking it after all; fd and f-l7 "
+                  "started again meanwhile), to look at them again")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
