@@ -240,10 +240,15 @@ Then f-l7 refusing (`--refusal-only` runs L26 and L27 alone):
       handoff it refused again with the tables and took it, the rule
       and both names reset and another name answered. Then the policy
       deleted and f-l7's args put back.
-  L27. within L26: with the table past the bound and refused, fd
-      restarted on every node (its table sends count from 1 again, in
-      another epoch), then f-l7 (the new one refuses the handoff of
-      the tables whole, holding nothing, and beats no heartbeat); with
+  L27. within L26: with one name and a spare in force (a version the
+      agent put in force, waiting for f-l7's table generation), fd
+      restarted on every node (the first restart since the pods
+      rolled, back within a second or two: the agent's loop may never
+      see it gone), in force again with the table's name reset; with
+      the table past the bound and refused, fd restarted on every node
+      (its table sends count from 1 again, in another epoch), then
+      f-l7 (the new one refuses the handoff of the tables whole,
+      holding nothing, and beats no heartbeat); with
       it back within the bound and in force, fd restarted, then f-l7.
       After fd, refused saying f-l7 decides as before fd started
       again (the table's first name reset, the second answered: the
@@ -257,8 +262,9 @@ Then f-l7 refusing (`--refusal-only` runs L26 and L27 alone):
       again within 180 s, and within 3 s (DECIDE_BOUND) of the first
       sample in which fd answers and f-l7, connected, has said what it
       holds (the agent's share; the kubelet's gap between the old
-      container's exit and the new one's start, about 10 s from the
-      second restart on for its back-off, is said beside it), fd
+      container's exit and the new one's start, its back-off of 10 s
+      at the second restart within ten minutes and twice that at the
+      third, is said beside it), fd
       saying another epoch once started again, and both names reset
       after.
 
@@ -2757,6 +2763,8 @@ def seccomp_check(run, results):
 # drops. None another check's policies name.
 BOUND = [f"bound-{i}.allowed.test" for i in range(60)]
 BOUND_RULED = "bound-rule.allowed.test"
+# L27's: a name added beside BOUND's first, for a version of its own.
+BOUND_SPARE = "bound-spare.allowed.test"
 # What L26 adds to the most entries any node's f-l7 holds before it:
 # the bound it gives f-l7, which two of BOUND's names stay within and
 # all of them do not.
@@ -3144,6 +3152,14 @@ def refusal_scenario(run, results, nodes, web):
       v == bound for v in said.values()), said)
     check("in bounds: the table's name reset", all(
       w == "RST" for w in plain(BOUND[0])))
+    # L27: fd started again while it is in force, the first time since
+    # the pods rolled: back within a second or two, no back-off, so the
+    # agent's loop may never see it gone. A version of this agent's
+    # first (a spare name added, a table write) waits for its table
+    # generation, in fd's numbering before: in force again, by the new
+    # fd's, within DECIDE_BOUND of f-l7 holding it.
+    await_bound(run, bound_policy([BOUND[0], BOUND_SPARE]), "enforced")
+    restarted("fd", "enforced", "refused", after=("RST", "OK"))
     # The table past the bound: a table write f-l7 refuses.
     steps["table past it"] = await_bound(
       run, bound_policy(BOUND), "refused",
@@ -3277,7 +3293,7 @@ def refusal_scenario(run, results, nodes, web):
   results["L27. f-l7 and fd started again while f-l7 refuses, and while "
           "the version is in force: /status never says it in force, or "
           "refused, by what another f-l7 or fd said"] = (
-    len(restarts) == 4 and all(ok for _l, ok, _d in restarts),
+    len(restarts) == 5 and all(ok for _l, ok, _d in restarts),
     "; ".join(f"{label} {'ok' if ok else 'BAD'} {json.dumps(d)}"
               for label, ok, d in restarts))
 
