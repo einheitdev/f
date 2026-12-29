@@ -502,3 +502,59 @@ def test_l27_judges_only_what_fd_and_f_l7_said():
   samples.append(kind_l7.bound_sample("b", l27_doc("enforced"), t))
   bad, _seen = kind_l7.judge_restart(samples, "enforced")
   assert [x["node"] for x in bad] == ["b"]
+
+def l27_sample(node, t, state, up=True, connected=True, epoch="e1",
+               told=True, held=1):
+  """One L27 sample, as bound_sample makes them, at `t` seconds."""
+  return {"t": t, "node": node, "state": state, "fd_up": up,
+          "connected": connected if up else None, "state_l7": "up",
+          "epoch": epoch if up else None, "told": told if up else None,
+          "generation": 1, "held": held if up else None, "refused": None}
+
+def test_l27_times_the_agent_from_fd_and_f_l7_deciding_again():
+  samples = [
+    l27_sample("a", 0.3, "enforced", held=4),
+    l27_sample("a", 2.5, "unknown", up=False),
+    # fd back, f-l7 connected and not heard from yet: not deciding.
+    l27_sample("a", 13.8, "pending", epoch="e2", told=False, held=None),
+    l27_sample("a", 14.1, "pending", epoch="e2"),
+    l27_sample("a", 14.3, "enforced", epoch="e2"),
+    # f-l7 back within a round: the restart never seen.
+    l27_sample("b", 0.3, "enforced"),
+    l27_sample("b", 3.0, "enforced"),
+    # Never decided again.
+    l27_sample("c", 0.3, "enforced"),
+    l27_sample("c", 2.5, "unknown", up=False)]
+  got = kind_l7.decided_again(samples, "enforced")
+  assert got == {"a": {"down": 11.6, "lag": 0.2},
+                 "b": {"down": None, "lag": None},
+                 "c": {"down": None, "lag": None}}
+  assert kind_l7.lags_within({k: got[k] for k in "ab"})
+  # Decided again, but the agent 5 s behind: past the bound.
+  late = [l27_sample("d", 0.3, "enforced"),
+          l27_sample("d", 1.0, "pending", epoch="e2"),
+          l27_sample("d", 6.2, "enforced", epoch="e2")]
+  got = kind_l7.decided_again(late, "enforced")
+  assert got == {"d": {"down": 0.0, "lag": 5.2}}
+  assert not kind_l7.lags_within(got)
+  # Decided again and never there.
+  assert not kind_l7.lags_within(kind_l7.decided_again(late[:2],
+                                                       "enforced"))
+  # An f-l7 restarted: refused again once the new one said so.
+  refused = [l27_sample("e", 0.3, "refused", held=0),
+             l27_sample("e", 2.5, "enforced", connected=False),
+             l27_sample("e", 2.8, "refused", held=0)]
+  assert kind_l7.decided_again(refused, "refused") == {
+    "e": {"down": 0.3, "lag": 0.0}}
+
+def test_l27_says_the_kubelets_restart_gap():
+  pod = {"status": {"containerStatuses": [
+    {"name": "fd", "restartCount": 2,
+     "lastState": {"terminated": {"finishedAt": "2026-12-29T10:00:01Z"}},
+     "state": {"running": {"startedAt": "2026-12-29T10:00:12Z"}}},
+    {"name": "l7", "restartCount": 0, "lastState": {},
+     "state": {"running": {"startedAt": "2026-12-29T09:00:00Z"}}}]}}
+  assert kind_l7.container_restart(pod, "fd") == {
+    "exited": "2026-12-29T10:00:01Z", "started": "2026-12-29T10:00:12Z",
+    "gap": 11.0, "restarts": 2}
+  assert kind_l7.container_restart(pod, "l7")["gap"] is None

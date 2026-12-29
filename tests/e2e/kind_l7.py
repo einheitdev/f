@@ -254,8 +254,13 @@ Then f-l7 refusing (`--refusal-only` runs L26 and L27 alone):
       never in force while refused, or refused while in force, where
       fd answered and said f-l7 connected (the fail mode of an f-l7
       gone, or fd gone, is not judged), each node on the state before
-      again within 180 s, fd saying another epoch once started again,
-      and both names reset after.
+      again within 180 s, and within 3 s (DECIDE_BOUND) of the first
+      sample in which fd answers and f-l7, connected, has said what it
+      holds (the agent's share; the kubelet's gap between the old
+      container's exit and the new one's start, about 10 s from the
+      second restart on for its back-off, is said beside it), fd
+      saying another epoch once started again, and both names reset
+      after.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -2978,6 +2983,67 @@ def judge_restart(samples, never):
       run_.append(x["state"])
   return bad, seen
 
+# L27: the most seconds from the first sample, after a restart, in
+# which fd answers and f-l7, connected, has said what it holds of what
+# fd handed it (`told`), to the first in which l7-bound is in its state
+# again: the agent's share, past what fd and f-l7 take to decide again.
+DECIDE_BOUND = 3.0
+
+def decided_again(samples, want):
+  """L27: node -> {"down", "lag"}: seconds from the first sample that
+  shows the restart (fd not answering, f-l7 not connected or not yet
+  heard from, or fd in another epoch) to the first after it in which
+  fd answers, f-l7 is connected and has said what it holds (`down`:
+  what fd, f-l7 and the kubelet took), and from there to the first in
+  which l7-bound is `want` (`lag`: what the agent took). Both None for
+  a node whose samples never show the restart (an f-l7 back within a
+  round); `lag` None when it never decided again or never got there."""
+  by_node = {}
+  for x in samples:
+    by_node.setdefault(x["node"], []).append(x)
+  out = {}
+  for node, xs in by_node.items():
+    epoch = xs[0]["epoch"]
+    i0 = next((i for i, x in enumerate(xs) if not x["fd_up"]
+               or not x["connected"] or x["told"] is False
+               or (x["epoch"] and x["epoch"] != epoch)), None)
+    if i0 is None:
+      out[node] = {"down": None, "lag": None}
+      continue
+    j = next((i for i in range(i0, len(xs)) if xs[i]["fd_up"]
+              and xs[i]["connected"] and xs[i]["told"] is True
+              and xs[i]["held"] is not None), None)
+    k = None if j is None else next(
+      (i for i in range(j, len(xs)) if xs[i]["state"] == want), None)
+    out[node] = {
+      "down": None if j is None else round(xs[j]["t"] - xs[i0]["t"], 1),
+      "lag": None if k is None else round(xs[k]["t"] - xs[j]["t"], 1)}
+  return out
+
+def lags_within(decided, bound=DECIDE_BOUND):
+  """L27: whether every node that showed the restart got to its state
+  within `bound` seconds of fd and f-l7 deciding again."""
+  return all(d["lag"] is not None and d["lag"] <= bound
+             for d in decided.values() if d["down"] is not None
+             or d["lag"] is not None)
+
+def container_restart(pod, container):
+  """L27: what the kubelet says of `container`'s last restart in `pod`
+  (an f pod's object): when the one before exited, when this one
+  started, and the seconds between (the kubelet's back-off, a second
+  restart within ten minutes waiting about ten seconds)."""
+  st = {c["name"]: c for c in pod["status"]["containerStatuses"]}[container]
+  ended = ((st.get("lastState") or {}).get("terminated") or {}).get(
+    "finishedAt")
+  began = ((st.get("state") or {}).get("running") or {}).get("startedAt")
+  gap = None
+  if ended and began:
+    gap = (datetime.datetime.fromisoformat(began.replace("Z", "+00:00"))
+           - datetime.datetime.fromisoformat(
+             ended.replace("Z", "+00:00"))).total_seconds()
+  return {"exited": ended, "started": began, "gap": gap,
+          "restarts": st.get("restartCount")}
+
 def restart_epochs(samples):
   """node -> the epochs fd said, in order, None-less."""
   out = {}
@@ -3013,10 +3079,18 @@ def refusal_scenario(run, results, nodes, web):
     last = {}
     for x in samples:
       last[x["node"]] = {k: v for k, v in x.items() if k != "node"}
-    detail = {"took": took, "seen": seen, "bad": bad[:3], "last": last}
+    decided = decided_again(samples, want)
+    kubelet = {n: container_restart(p, container)
+               for n, p in f_pods(run).items()}
+    detail = {"took": took, "decided": decided,
+              "kubelet": {n: k["gap"] for n, k in kubelet.items()},
+              "seen": seen, "bad": bad[:3], "last": last}
     path = run.kubeconfig.parent / f"l27-{len(restarts)}-{container}.json"
-    path.write_text(json.dumps(samples, indent=1))
-    ok = not bad and took is not None
+    path.write_text(json.dumps({"samples": samples, "kubelet": kubelet},
+                               indent=1))
+    # Never early (bad), and there within DECIDE_BOUND of fd and f-l7
+    # deciding again.
+    ok = not bad and took is not None and lags_within(decided)
     if container == "fd":
       epochs = restart_epochs(samples)
       detail["epochs"] = {n: len(e) for n, e in epochs.items()}
