@@ -271,6 +271,13 @@ Scenarios, each with its control (`--only` picks):
             own `forwarding` (a dummy port with it off among them) are
             as they were throughout, and the next start puts `all`
             back.
+  detach6conf  the zones' `ipv6` stance changed and `f-sysconf apply`
+            run (`--f-sysconf`) while fwd is stopped under `on_stop:
+            detach`: set to `off`, fwd's next start leaves
+            all.forwarding at the configuration's 0 rather than the 1
+            it kept; set to `off` and then `ra`, IPv6 is not forwarded
+            (the dropped connection is refused in both families) until
+            fwd is started again, which raises all.forwarding to 1.
   gwflood  held Gateway connections beside a flood of new ones
             (tests/system/l7/gw_flood.py, open loop, both families,
             from the client's seven addresses, to an echo backend in
@@ -5969,6 +5976,167 @@ def scenario_detach6(b):
     b.server.run("ip route del 10.0.0.0/16")
   use_policy(b, POLICY, "bundle")
 
+# detach6conf: the configuration's IPv6 forwarding changed while fwd is
+# stopped. Both zones' `ipv6` stance is the one given; `off` makes
+# `all.forwarding` 0 in the configuration, `ra` makes it 1.
+DETACH6_MODEL = """\
+zones:
+  lan:
+    ipv6: {stance}
+  wan:
+    ipv6: {stance}
+interfaces:
+  lan0:
+    mac: "{lan0}"
+    address: 10.0.0.1/24
+    zone: lan{lan6}
+  wan0:
+    mac: "{wan0}"
+    address: 203.0.113.1/24
+    zone: wan{wan6}
+"""
+# What `ra` needs besides: each port's IPv6 prefix, and a dhcp service
+# in each zone, whose daemon sends the advertisements.
+DETACH6_RA = """\
+services:
+  dhcp:
+    - zone: lan
+      range: 10.0.0.100-10.0.0.200
+    - zone: wan
+      range: 203.0.113.100-203.0.113.200
+"""
+
+
+def detach6_apply(b, stance):
+  """`f-sysconf apply` of DETACH6_MODEL with `stance`: every artifact in
+  the work directory, the live push into this namespace's sysctls, fwd's
+  kept value where fwd keeps it. Its exit status and output."""
+  work = os.path.join(b.work, "sysconf")
+  os.makedirs(work, exist_ok=True)
+  macs = {i: json.loads(sh(f"ip -j link show {i}").stdout)[0]["address"]
+          for i in ("lan0", "wan0")}
+  ra = stance == "ra"
+  model = os.path.join(work, "system.yaml")
+  with open(model, "w", encoding="utf-8") as f:
+    f.write(DETACH6_MODEL.format(
+        stance=stance,
+        lan6="\n    address6: fd00:a::1/64" if ra else "",
+        wan6="\n    address6: fd00:b::1/64" if ra else "", **macs))
+    if ra:
+      f.write(DETACH6_RA)
+  # dnsmasq's own check of its configuration: there is no dnsmasq here,
+  # and the IPv6 stance is applied before it.
+  r = sh([b.args.f_sysconf, "-c", model,
+          "--ipv6-sysctl", os.path.join(work, "10-f-ipv6.conf"),
+          "--sysctl-dir", work,
+          "--networkd-dir", os.path.join(work, "networkd"),
+          "--journald-dropin", os.path.join(work, "journald.conf"),
+          "--dnsmasq-conf", os.path.join(work, "dnsmasq.conf"),
+          "--dnsmasq-bin", shutil.which("true"),
+          "--chrony-conf", os.path.join(work, "chrony.conf"),
+          "--features", os.path.join(work, "features.yaml"),
+          "--proc-sys", "/proc/sys", "--fwd-ipv6-saved", SAVED_V6,
+          "apply", "--force"])
+  return r.returncode, r.stdout + r.stderr
+
+
+def detach6_put_back(knobs):
+  """Every IPv6 forwarding knob as `knobs` (detach6_knobs) has it:
+  `all` first, which the kernel copies into the others."""
+  conf = "/proc/sys/net/ipv6/conf"
+  values = [("all", knobs["all"]), ("default", knobs["default"])]
+  values += sorted(knobs["ifaces"].items())
+  for entry, value in values:
+    try:
+      with open(f"{conf}/{entry}/forwarding", "w", encoding="ascii") as f:
+        f.write(value + "\n")
+    except OSError:
+      pass
+
+
+def scenario_detach6conf(b):
+  """The zones' IPv6 stance changed and `f-sysconf apply` run while fwd
+  is stopped with `on_stop: detach`: the configuration's
+  `all.forwarding` is what fwd's next start leaves, a 0 not raised to
+  the value fwd kept, and a 1 not forwarding IPv6 before fwd filters."""
+  print("detach6conf: the configuration's IPv6 forwarding changed while "
+        "fwd is stopped (on_stop: detach)")
+  b.server.run("ip route replace 10.0.0.0/16 via 203.0.113.1")
+  listeners = [b.client.popen([sys.executable, "-c", DETACH6_LISTENER, a,
+                               str(DETACH6_PORT)])
+               for a in DETACH6_TARGETS]
+  before = detach6_knobs()
+  try:
+    time.sleep(0.5)
+    check("fwd loads the bench's policy, on_stop: detach (the default)",
+          b.start_fwd(b.compile(POLICY, "bundle")), b.fwd_text()[-2000:])
+    check("fwd running: IPv6's all.forwarding is 1",
+          detach6_knobs()["all"] == "1", detach6_knobs())
+    # ipv6: off, applied while fwd is away.
+    b.fwd.send_signal(signal.SIGTERM)
+    b.fwd.wait(timeout=10)
+    check("fwd stopped: all.forwarding 0, and the 1 kept",
+          detach6_knobs()["all"] == "0" and os.path.exists(SAVED_V6),
+          detach6_knobs())
+    rc, out = detach6_apply(b, "off")
+    print("    " + "\n    ".join(out.strip().splitlines()[-6:]))
+    check("f-sysconf apply (ipv6: off) while fwd is stopped", rc == 0, out)
+    check("and what fwd keeps is the configuration's 0, not the 1",
+          os.path.exists(SAVED_V6) and
+          open(SAVED_V6, encoding="ascii").read().strip() == "0" and
+          detach6_knobs()["all"] == "0", detach6_knobs())
+    log_at = len(b.fwd_text())
+    check("fwd started again", b.run_fwd(), b.fwd_text()[-2000:])
+    knobs = detach6_knobs()
+    print(f"    fwd started again: {knobs}")
+    check("fwd started again: all.forwarding stays at the configuration's "
+          "0", knobs["all"] == "0" and
+          "all.forwarding 0 -> 1" not in b.fwd_text()[log_at:],
+          (knobs, b.fwd_text()[log_at:][-1000:]))
+    # ipv6: ra, applied while fwd is away: kept for fwd, not forwarded.
+    rc, out = detach6_apply(b, "ra")
+    check("f-sysconf apply (ipv6: ra) while fwd runs: all.forwarding 1",
+          rc == 0 and detach6_knobs()["all"] == "1", (rc, out))
+    b.fwd.send_signal(signal.SIGTERM)
+    b.fwd.wait(timeout=10)
+    rc, out = detach6_apply(b, "off")
+    rc2, out2 = detach6_apply(b, "ra")
+    print("    " + "\n    ".join(out2.strip().splitlines()[-6:]))
+    time.sleep(0.5)
+    reach = detach6_reach(b)
+    knobs = detach6_knobs()
+    print(f"    fwd stopped, ipv6: off then ra applied: {knobs}, reached "
+          f"{reach}")
+    check("f-sysconf apply (ipv6: off, then ra) while fwd is stopped",
+          rc == 0 and rc2 == 0, out + out2)
+    check("fwd stopped, ra applied: all.forwarding 0, the 1 kept for fwd",
+          knobs["all"] == "0" and os.path.exists(SAVED_V6) and
+          open(SAVED_V6, encoding="ascii").read().strip() == "1",
+          knobs)
+    check("fwd stopped, ra applied: the server reaches neither address, "
+          "IPv4 or IPv6", not any(reach.values()), reach)
+    check("fwd started again", b.run_fwd(), b.fwd_text()[-2000:])
+    knobs = detach6_knobs()
+    reach = detach6_reach(b)
+    print(f"    fwd started again: {knobs}, reached {reach}")
+    check("fwd started again: all.forwarding the configuration's 1, the "
+          "kept value gone", knobs["all"] == "1" and
+          not os.path.exists(SAVED_V6), knobs)
+    check("fwd started again: the server reaches neither address",
+          not any(reach.values()), reach)
+  finally:
+    for p in listeners:
+      p.kill()
+      p.wait()
+    b.server.run("ip route del 10.0.0.0/16")
+    if b.fwd is None or b.fwd.poll() is not None:
+      b.run_fwd()
+    detach6_put_back(before)
+    check("every IPv6 forwarding knob put back as the bench had it",
+          detach6_knobs() == before, (before, detach6_knobs()))
+  use_policy(b, POLICY, "bundle")
+
+
 # gwflood: a Gateway listener to gw_flood.py's backend in the DMZ.
 GW_FLOOD = os.path.join(HERE, "l7", "gw_flood.py")
 GW_FLOOD_PORT = 30450
@@ -6161,6 +6329,7 @@ SCENARIOS = {
     "gwapi": scenario_gwapi,
     "proxyrestart": scenario_proxyrestart,
     "detach6": scenario_detach6,
+    "detach6conf": scenario_detach6conf,
     "gwflood": scenario_gwflood,
 }
 EXTRA = {"debug": scenario_debug, "gwflood_kind": scenario_gwflood_kind}
@@ -6173,6 +6342,8 @@ def main():
   ap.add_argument("--f-l7", dest="f_l7",
                   default=os.path.join(HERE, "../../build/f-l7"))
   ap.add_argument("--fwl-root", default=os.path.join(HERE, "../../fwl"))
+  ap.add_argument("--f-sysconf", dest="f_sysconf",
+                  default=os.path.join(HERE, "../../build/f-sysconf"))
   ap.add_argument("--fwd-old", default=None,
                   help="proxyrestart: an fwd from before `proxy to` held "
                   "across its restart, run against this f-l7")
@@ -6239,7 +6410,8 @@ def main():
   if os.readlink("/proc/self") != str(os.getpid()):
     print("FAIL: /proc is not this pid namespace's (--mount-proc)")
     return 1
-  for name in ("fwd", "f_l7", "fwl_root", "fwd_old", "f_l7_old"):
+  for name in ("fwd", "f_l7", "fwl_root", "fwd_old", "f_l7_old",
+               "f_sysconf"):
     if getattr(args, name):
       setattr(args, name, os.path.abspath(getattr(args, name)))
   b = Bench(args)
