@@ -6,6 +6,12 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Security
+
+- **`proxy to` could be gone around while `fwd` was restarted with `on_stop: keep`** ([docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md#handing-a-connection-to-a-proxy-proxy-to)). Affected: 0.18.0 to 0.18.3, every Kubernetes node with a FirewallPolicy's `proxy to` (the chart and the manifest set `on_stop: keep`), and a box with `proxy to` whose `fd.yaml` says `on_stop: keep` (the default is `detach`). A clean stop of `fwd` (`systemctl restart fd`, an update by the updater, a DaemonSet update, a restart of the `fd` container) left the datapath marking terminated connections but took out the policy routes that make a marked segment the box's own, so a new connection that the policy hands to a proxy was forwarded straight to its destination, uninspected by the proxy, for as long as `fwd` was away: on a test gateway with `fwd` away 3.8 s, 305 TLS connections reached the server around HAProxy on each of 0.18.0, 0.18.2 and 0.18.3. `fwd` now leaves the routes in place at such a stop, as a kill always did, so a new connection to a proxied port waits for the next `fwd` or is refused, and connections f-l7 relays go on: none went around the proxy. The fix is in the `fwd` that stops, so the restart that installs 0.18.4 is still 0.18.3's.
+
+Full notes: [docs/RELEASE_v0.18.4.md](docs/RELEASE_v0.18.4.md)
+
 ## [0.18.3] - 2026-12-27
 
 ### Security
