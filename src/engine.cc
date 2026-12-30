@@ -2516,13 +2516,19 @@ auto EngineRun(Engine& e, std::stop_token stop)
 auto EngineStop(Engine& e) -> void {
   WatcherStop(e.watcher);
   e.links.Close();
-  e.l7.Stop();
   bool uninstall = false;
   if (!e.uninstall_marker_path.empty()) {
     std::error_code ec;
     uninstall = std::filesystem::exists(e.uninstall_marker_path, ec);
     std::filesystem::remove(e.uninstall_marker_path, ec);
   }
+  // `proxy to` with the datapath kept: its routes stay as a SIGKILL
+  // leaves them. Taken out, a flow the datapath still terminates would
+  // be forwarded around the proxy until the next fwd.
+  if (e.keep_datapath_on_stop && !uninstall) {
+    e.l7.ReleaseTerminate();
+  }
+  e.l7.Stop();
   if (e.keep_datapath_on_stop && !uninstall) {
     // `on_stop: keep`: leave the kernel exactly as a SIGKILL would. The
     // endpoints stay policed by this bundle, forwarding stays as it is,

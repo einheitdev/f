@@ -403,7 +403,19 @@ void L7Host::DropPeer() {
 
 void L7Host::StopTerminate() {
   lookup_.Close();
-  routes_.Remove();
+  // fwd exiting with its datapath kept: the routes stay, as a SIGKILL
+  // leaves them, so a terminated flow's packets stay the box's own and
+  // never go on to their destination around the proxy.
+  if (release_term_) {
+    if (routes_.Installed()) {
+      spdlog::info("f-l7: proxy to's routes left in place (on_stop: "
+                   "keep): a new connection to a proxied port finds "
+                   "no listener until the next fwd");
+    }
+    routes_.Leave();
+  } else {
+    routes_.Remove();
+  }
   listeners_.Close();
   terminating_ = false;
 }

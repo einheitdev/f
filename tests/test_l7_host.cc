@@ -5,11 +5,13 @@
 #include "f/l7_host.h"
 
 #include <gtest/gtest.h>
+#include <linux/netlink.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -199,6 +201,31 @@ TEST(L7HostTest, OffDoesNothing) {
   ZoneBundleHandles bundle;
   host.Offer(bundle, "/b");
   EXPECT_FALSE(host.Status()["offering"]);
+}
+
+TEST(L7HostTest, AKeptStopLeavesTheProxyRoutes) {
+  // What the host's routes sent the kernel: a stop takes out what a
+  // daemon before it left (the reply rules' first Remove), a kept one
+  // nothing.
+  auto run = [](bool keep) {
+    std::vector<uint16_t> types;
+    {
+      L7Host host;
+      host.SetRouteNetlink([&types](const NetlinkBytes& m) {
+        nlmsghdr h{};
+        std::memcpy(&h, m.data(), sizeof(h));
+        types.push_back(h.nlmsg_type);
+        return -ENOENT;
+      });
+      if (keep) {
+        host.ReleaseTerminate();
+      }
+      host.Stop();
+    }
+    return types;
+  };
+  EXPECT_FALSE(run(false).empty());
+  EXPECT_TRUE(run(true).empty());
 }
 
 auto Connect(const std::string& path) -> int {

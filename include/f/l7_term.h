@@ -150,6 +150,11 @@ class L7Routes {
       -> std::vector<std::string>;
   /// Taken out, where this daemon put them, the reply rules with them.
   void Remove();
+  /// Left in the kernel as they are, the reply rules with them, and
+  /// forgotten: a later `Remove` takes nothing out. What fwd's stop
+  /// with `on_stop: keep` does, as a SIGKILL leaves them; the next
+  /// fwd's `Ensure` finds them in place.
+  void Leave();
   [[nodiscard]] auto Installed() const -> bool { return installed_; }
   /// The upstreams whose reply rules are in place.
   [[nodiscard]] auto Proxies() const -> const std::vector<l7::ProxyAddr>& {

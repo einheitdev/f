@@ -123,6 +123,31 @@ TEST(L7TermRoutes, EnsureIsIdempotentAndRemoveTakesOutWhatItPut) {
   EXPECT_TRUE(types.empty());
 }
 
+TEST(L7TermRoutes, LeftTheyStayAndAreNotTakenOutLater) {
+  std::vector<uint16_t> types;
+  L7Routes routes([&](const NetlinkBytes& m) {
+    types.push_back(Header(m).nlmsg_type);
+    return 0;
+  });
+  ASSERT_TRUE(routes.Ensure(L7TermSettings{}));
+  types.clear();
+  // fwd's stop with on_stop: keep: nothing is sent, now or at a later
+  // Remove (its destructor's Stop), and the next fwd's Ensure puts
+  // them in again over what is there.
+  routes.Leave();
+  EXPECT_FALSE(routes.Installed());
+  EXPECT_TRUE(routes.Proxies().empty());
+  routes.Remove();
+  EXPECT_TRUE(types.empty());
+  L7Routes next([&](const NetlinkBytes& m) {
+    types.push_back(Header(m).nlmsg_type);
+    return Header(m).nlmsg_type == RTM_NEWRULE ? -EEXIST : 0;
+  });
+  ASSERT_TRUE(next.Ensure(L7TermSettings{}));
+  EXPECT_TRUE(next.Installed());
+  EXPECT_EQ(std::ranges::count(types, RTM_DELROUTE), 0);
+}
+
 TEST(L7TermRoutes, AnIpv4FailureIsSaid) {
   L7Routes routes([](const NetlinkBytes& m) {
     return Header(m).nlmsg_type == RTM_NEWROUTE ? -EPERM : 0;

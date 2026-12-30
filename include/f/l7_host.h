@@ -275,6 +275,18 @@ class L7Host {
   void SetRelabelLoader(RelabelLoader loader) {
     relabel_loader_ = std::move(loader);
   }
+  /// What `proxy to`'s routes are put in and taken out by (tests).
+  void SetRouteNetlink(NetlinkTalk talk) {
+    routes_ = L7Routes(std::move(talk));
+  }
+  /// fwd exiting with its datapath kept (`on_stop: keep`): `proxy to`'s
+  /// policy routes are left in place at `Stop`, as a SIGKILL leaves
+  /// them. The datapath stays attached and goes on marking terminated
+  /// flows; without the routes their packets would be forwarded to
+  /// their destination, around the proxy, until the next fwd. With
+  /// them a new connection finds no listener (no sk_lookup program
+  /// until the next fwd) and one f-l7 relays goes on. Before `Stop`.
+  void ReleaseTerminate() { release_term_ = true; }
 
  private:
   void SendOffer();
@@ -308,6 +320,8 @@ class L7Host {
   int peer_broker_fd_ = -1;
   bool terminating_ = false;
   uint64_t drained_ = 0;
+  /// `ReleaseTerminate` was called.
+  bool release_term_ = false;
   LinkWatch links_;
   GuardAttacherFactory guard_factory_ = MakeBpfGuardAttacher;
   RelabelLoader relabel_loader_ = LoadBpfRelabel;

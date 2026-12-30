@@ -399,6 +399,12 @@ auto L7Routes::SetProxies(const std::vector<l7::ProxyAddr>& transparent)
   return failed;
 }
 
+void L7Routes::Leave() {
+  installed_ = false;
+  cleared_ = true;
+  proxies_.clear();
+}
+
 void L7Routes::Remove() {
   if (!installed_) {
     // Reply rules a daemon before this one left, for upstreams no
