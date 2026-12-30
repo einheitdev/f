@@ -9,6 +9,7 @@
 #include <string>
 
 #include "f/component.h"
+#include "f/ipv6_forwarding.h"
 #include "f/types.h"
 
 namespace f {
@@ -141,7 +142,13 @@ struct RouteMgr : Component {
   /// box does not sit non-routing for long, long enough to be free.
   uint64_t forwarding_recheck_s = 5;
 
-  /// Decide the knob and write it. `why` is kept for reporting whether
+  /// IPv6's `all.forwarding`, lowered with this knob and given back
+  /// when it is raised (f/ipv6_forwarding.h). Does nothing until fwd
+  /// gives it its sysctls and its file.
+  Ipv6Forwarding ipv6;
+
+  /// Decide the knob and write it, and lower or give back IPv6's with
+  /// it. `why` is kept for reporting whether
   /// or not the write was needed, so the status line explains a state
   /// this daemon merely agrees with as well as one it just caused.
   auto SetForwarding(bool on, std::string_view why) -> void;

@@ -2587,6 +2587,13 @@ auto EngineStop(Engine& e) -> void {
   if (!e.zone_bundle.programs.empty()) {
     DetachZoneBundle(e.zone_bundle);
   }
+  if (uninstall) {
+    // f is going and nothing of it stays in the packet path: IPv6
+    // forwarding goes back to what it was before fd lowered it, the
+    // node's own configuration (f/ipv6_forwarding.h). Not before the
+    // detach, so no window forwards past programs still attached.
+    e.route.ipv6.Restore("f is being uninstalled");
+  }
   e.ctrl_socket.reset();
   e.zmq_ctx.reset();
   if (e.socket_addr.starts_with("ipc://")) {

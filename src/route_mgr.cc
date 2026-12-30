@@ -81,6 +81,16 @@ auto RouteMgr::WriteForwarding(bool on) const
 auto RouteMgr::SetForwarding(bool on, std::string_view why) -> void {
   desired_forwarding = on;
   forwarding_reason = std::string(why);
+  // IPv6 with it, and on the same occasions: closed while the datapath
+  // is not armed (a start, a refused bundle, an attach that left
+  // nothing, a stop, before anything is detached), given back once it
+  // is. Each family's switch gates only its own packets, so the order
+  // between the two does not matter.
+  if (on) {
+    ipv6.Restore(why);
+  } else {
+    ipv6.Lower(why);
+  }
   bool was = Forwarding();
   auto wrote = WriteForwarding(on);
   if (!wrote) {
@@ -193,6 +203,9 @@ auto RouteMgr::GetState() const -> nlohmann::json {
       {"forwarding_reason", forwarding_reason},
       {"forwarding_corrections", forwarding_corrections},
       {"forwarding_overridden", forwarding_overridden},
+      // IPv6's switch: `all` now, and the value fd lowered and will
+      // give back (null when it holds none).
+      {"ipv6_forwarding", ipv6.GetState()},
       // The two that matter, and they are reported together because
       // either one alone is unreadable: 1000 routed / 0 bridged is a
       // gateway, 0 routed / 1000 bridged is a bridge, and a
