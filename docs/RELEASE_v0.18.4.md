@@ -19,7 +19,7 @@ Every box and every Kubernetes node on 0.18.0 to 0.18.3 where a policy uses `pro
 
 A crash or a kill of `fwd` was never affected: the routes stayed, and a new connection was refused or waited.
 
-Measured with the gateway suite's `proxyrestart` (below), HAProxy as the proxy, a client opening TLS connections to a proxied name as fast as they are answered, both families, `fwd` stopped by `SIGTERM` and started 3 s later (away for 3.7 to 3.9 s): on Linux 6.12, 0.18.0 let 305 connections reach the server straight (152 IPv4, 153 IPv6), 0.18.2 305 (152, 153), 0.18.3 306 (153, 153) and again 305; 0.18.1 was not measured and has the same code. 0.18.4: none, in each of three runs. Killed by `SIGKILL` and started 1 s later, none on any release.
+Measured with the gateway suite's `proxyrestart` (below), HAProxy as the proxy, a client opening TLS connections to a proxied name as fast as they are answered, both families, `fwd` stopped by `SIGTERM` and started 3 s later (away for 3.7 to 3.9 s): on Linux 6.12, 0.18.0 let 305 connections reach the server straight (152 IPv4, 153 IPv6), 0.18.2 305 (152, 153), 0.18.3 306 (153, 153) and again 305; 0.18.1 was not measured and has the same code. 0.18.4: none, in each of four runs. Killed by `SIGKILL` and started 1 s later, none on any release.
 
 ## Upgrading from 0.18.3
 
@@ -38,7 +38,7 @@ The fix is in the `fwd` that stops, so **the restart that puts 0.18.4 in place i
 
 ### Compatibility
 
-- 0.18.3's and 0.18.4's `fwd`, `f-l7` and bundles run together in any mix. What decides is the `fwd` that stops: 0.18.4's with 0.18.3's f-l7 sent none around the proxy, and 0.18.3's with 0.18.4's f-l7 did (298 and 315 in two runs), since f-l7 has no part in it.
+- 0.18.3's and 0.18.4's `fwd`, `f-l7` and bundles run together in any mix. What decides is the `fwd` that stops: 0.18.4's with 0.18.3's f-l7 sent none around the proxy, and 0.18.3's with 0.18.4's f-l7 did (298, 315 and 312 in three runs), since f-l7 has no part in it.
 - A box or node stopped with `on_stop: keep` and then started on a policy without `proxy to` keeps the routes the last `fwd` left, as it already did after a kill. They make local only what the datapath marks, and a policy without `proxy to` marks nothing.
 
 ### Rolling back
@@ -49,7 +49,7 @@ Rolling back to 0.18.3 brings the way around the proxy back at its next clean st
 
 On this release's tree, which is 0.18.3 with the fix, its tests, and the gateway suite's `proxyrestart` from the next minor release, without what that release adds:
 
-- **`proxyrestart`** (`tests/system/test_l7_gateway.py --only proxyrestart`): HAProxy in the DMZ under steady load from the client, TLS by name to its `tls` frontend and HTTP in the clear to its `web` one, both families, two connections per target held open and carrying bytes the whole time; `fwd` stopped by `SIGTERM` with `on_stop: keep` and started 3 s later, killed and started 1 s later, stopped by `SIGTERM` with `on_stop: detach`, then each round again with 0.18.3's f-l7 and with 0.18.3's `fwd` (`--f-l7-old`, `--fwd-old`). It fails on any TLS connection the server sees from a client rather than from HAProxy, and on a held connection that stops carrying bytes across a kept restart. On Linux 6.12: 0.18.4 sent none around the proxy in any round of three runs, and the held connections carried their bytes throughout; 0.18.0, 0.18.2 and 0.18.3 the numbers above.
+- **`proxyrestart`** (`tests/system/test_l7_gateway.py --only proxyrestart`): HAProxy in the DMZ under steady load from the client, TLS by name to its `tls` frontend and HTTP in the clear to its `web` one, both families, two connections per target held open and carrying bytes the whole time; `fwd` stopped by `SIGTERM` with `on_stop: keep` and started 3 s later, killed and started 1 s later, stopped by `SIGTERM` with `on_stop: detach`, then each round again with 0.18.3's f-l7 and with 0.18.3's `fwd` (`--f-l7-old`, `--fwd-old`). It fails on any TLS connection the server sees from a client rather than from HAProxy, and on a held connection that stops carrying bytes across a kept restart. On Linux 6.12: 0.18.4 sent none around the proxy in any round of four runs, the last on this release's final build, and the held connections carried their bytes throughout; 0.18.0, 0.18.2 and 0.18.3 the numbers above.
 - **The gateway suite whole**, with HAProxy, Squid and Envoy for `proxy to`: 562 of 562 checks on Linux 6.12; on Linux 6.6.164, 562 of 562 (the proxy roots copied to the guest's memory). There, 0.18.4's `fwd` sent none around the proxy, and 0.18.3's `fwd` with 0.18.4's f-l7 sent 292 (146 IPv4, 146 IPv6).
 - **fwl's and the agent's suites as root** (the instruction and stack budgets among them), in namespaces of their own: on Linux 6.12, fwl 9,747 passed (9 skipped), the agent 1,811 (1 skipped); on Linux 6.6.164, the agent 1,811 passed (1 skipped), fwl 9,744 passed with 2 failed: two cases of `test_verdict_provenance.py` that age an entry 90,000 s skip their BPF run on a guest up for less than that (`bpf_ktime_get_ns` cannot read a time before boot), and the test counts the skip as a failure. fwl is 0.18.3's, unchanged.
 - **CI's test step** (`ci/build.py test`): 3,646 C++ tests and every Python suite passed.
