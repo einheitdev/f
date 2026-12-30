@@ -245,8 +245,9 @@ Scenarios, each with its control (`--only` picks):
             held open (keep-alive requests in the clear), across fwd
             stopped by SIGTERM with `on_stop: keep`, by SIGKILL, and by
             SIGTERM with `on_stop: detach`: not one connection reaches
-            the server around HAProxy, IPv4 or IPv6, and it is
-            served again after. A
+            the server around HAProxy, IPv4 or IPv6, a new one made
+            while fwd is away under `detach` connects to nothing, and
+            it is served again after. A
             new connection while fwd is away may be refused (the
             sk_lookup link goes with fwd); what failed is said. With
             --fwd-old and --f-l7-old each version mix is run as well.
@@ -5552,6 +5553,26 @@ def scenario_proxyrestart(b):
   check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
   proxy_restart_round(b, "detach, clean restart", signal.SIGTERM, 3.0,
                       around=not b.args.proxy_said)
+  # The load above is sequential, and on 0.18.4 its TLS connection in
+  # flight as fwd stops is not answered until the next fwd (its longest
+  # wait is the gap), so it opens none while fwd is away and the round
+  # above sees none go around HAProxy whatever forwarding does (0.18.0
+  # to 0.18.3: 90 to 96 IPv6 ones a round). So a new one, made
+  # while fwd is away: it reaches no server, in either family. Until
+  # fwd lowered IPv6 forwarding with ip_forward the IPv6 ones connected.
+  b.fwd.send_signal(signal.SIGTERM)
+  b.fwd.wait(timeout=10)
+  time.sleep(0.5)
+  away = {}
+  for host in (SERVER4, SERVER6):
+    for port in (443, 80):
+      r = b.client.run(f"timeout 2 bash -c 'exec 3<>/dev/tcp/{host}/{port}'"
+                       " && echo yes || echo no")
+      away[f"{host}:{port}"] = r.stdout.strip().endswith("yes")
+  print(f"    fwd away (detach), a new connection connected: {away}")
+  check("detach, fwd away: a new connection to a proxied port connects to "
+        "nothing, IPv4 or IPv6", not any(away.values()), away)
+  check("fwd started again", b.run_fwd(), b.fwd_text()[-2000:])
   check("fwd back on on_stop: keep",
         b.start_fwd(bundle, extra="on_stop: keep\n"), b.fwd_text()[-2000:])
   check("and f-l7 takes its handoff", b.start_l7(), b.l7_text()[-2000:])
