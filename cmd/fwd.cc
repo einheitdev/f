@@ -26,6 +26,7 @@
 #include "f/bundle_verify.h"
 #include "f/config.h"
 #include "f/engine.h"
+#include "f/ipv6_forwarding.h"
 #include "f/libbpf_log.h"
 #include "f/paths.h"
 #include "f/route_mgr.h"
@@ -71,6 +72,10 @@ auto RunEngine(const std::string& sock_addr,
   engine.keep_datapath_on_stop = cfg.on_stop_keep;
   engine.kept_marker_path = f::kDatapathKeptPath;
   engine.uninstall_marker_path = f::kUninstallMarkerPath;
+  // IPv6 forwarding is lowered and given back with ip_forward, and what
+  // it was kept across a restart (f/ipv6_forwarding.h).
+  engine.route.ipv6.conf = f::MakeProcIpv6Conf("/proc/sys");
+  engine.route.ipv6.saved_path = f::kIpv6ForwardingSavedPath;
   if (cfg.on_stop_keep) {
     spdlog::info("on_stop: keep -- a clean stop leaves the datapath "
                  "attached for the next start to adopt");

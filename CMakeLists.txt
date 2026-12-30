@@ -446,6 +446,7 @@ add_library(libf-engine STATIC
   src/nat_mgr.cc
   src/neigh_mgr.cc
   src/observe.cc
+  src/ipv6_forwarding.cc
   src/route_mgr.cc
   src/services.cc
   src/sockets.cc
