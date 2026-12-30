@@ -112,6 +112,10 @@ foreach(test_source ${test_sources})
   endif()
 endforeach()
 
+# fwd's kept IPv6 forwarding is updated by f-sysconf's apply; the test
+# of a stop, an apply and a start holds the two together.
+target_link_libraries(test_ipv6_forwarding PRIVATE libf-sysconfig)
+
 # A policy directory is assembled by fwl and by f::policy alike; both
 # are held to the same vectors.
 target_link_libraries(test_policy_files PRIVATE nlohmann_json::nlohmann_json)

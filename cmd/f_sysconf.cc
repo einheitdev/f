@@ -34,6 +34,7 @@
 
 #include <CLI/CLI.hpp>
 
+#include "f/ipv6_forwarding.h"
 #include "f/policy/files.h"
 #include "f/sysconfig/backup.h"
 #include "f/sysconfig/run.h"
@@ -395,6 +396,7 @@ auto main(int argc, char** argv) -> int {
   NetworkdOptions networkd_opts;
   SysctlOptions sysctl_opts;
   Ipv6Options ipv6_opts;
+  ipv6_opts.fwd_saved_path = f::kIpv6ForwardingSavedPath;
   Ipv6Source ipv6_src;
   ChronyOptions chrony_opts;
   TimeSource time_src;
@@ -430,6 +432,10 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--proc-sys", ipv6_opts.proc_sys_root,
                  "sysctl tree the stance is pushed into live "
                  "(empty to write the file only)");
+  app.add_option("--fwd-ipv6-saved", ipv6_opts.fwd_saved_path,
+                 "fwd's kept IPv6 all.forwarding, which the live push "
+                 "updates while fwd holds it lowered (empty to leave "
+                 "it alone)");
   app.add_option("--snmp6-dir", ipv6_src.snmp6_dir,
                  "Per-interface IPv6 counters to observe");
   app.add_option("--if-inet6", ipv6_src.if_inet6_path,
@@ -848,6 +854,9 @@ auto main(int argc, char** argv) -> int {
       return 1;
     }
     if (v6->changed) std::cout << "wrote " << v6->sysctl_path << "\n";
+    if (!v6->fwd_saved.empty()) {
+      std::cout << "ipv6 forwarding: " << v6->fwd_saved << "\n";
+    }
     for (const auto& i : v6->plan.interfaces) {
       std::cout << std::format(
           "ipv6 {}: {} accepts no router advertisement{}\n",

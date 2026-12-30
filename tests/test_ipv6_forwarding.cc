@@ -20,6 +20,9 @@
 
 #include "f/ipv6_forwarding.h"
 #include "f/route_mgr.h"
+#include "f/sysconfig/ipv6.h"
+#include "f/sysconfig/model.h"
+#include "f/sysconfig/parse.h"
 
 namespace f {
 namespace {
@@ -269,6 +272,100 @@ TEST_F(Ipv6ForwardingTest, RouteMgrMovesIpv6WithIpForward) {
   route.SetForwarding(true, "cold boot");
   EXPECT_EQ(conf_->values, before);
   EXPECT_TRUE(route.GetState()["ipv6_forwarding"]["saved"].is_null());
+}
+
+/// The configuration's zones, in f-sysconf's model: `lan`'s IPv6
+/// stance is `stance`, so `all.forwarding` is configured 1 for `ra`
+/// and 0 for `off`.
+auto Model(const std::string& stance) -> sysconfig::SystemConfig {
+  auto cfg = sysconfig::ParseSystemConfigString(
+      "zones:\n  lan:\n    ipv6: " + stance +
+      "\ninterfaces:\n  lan0:\n    mac: \"52:54:00:aa:bb:02\"\n"
+      "    address: 10.10.0.1/24\n    address6: fd00:10:10::1/64\n"
+      "    zone: lan\n");
+  EXPECT_TRUE(cfg.has_value());
+  return cfg.value_or(sysconfig::SystemConfig{});
+}
+
+/// fwd stopped under `on_stop: detach`, the configuration applied
+/// while it is away, fwd started again: the real accessor on a tree
+/// laid out as /proc/sys is, f-sysconf's live push into the same tree,
+/// and fwd's kept value where both look for it.
+class StopApplyStartTest : public Ipv6ForwardingTest {
+ protected:
+  void SetUp() override {
+    Ipv6ForwardingTest::SetUp();
+    conf_dir_ = root_ / "net" / "ipv6" / "conf";
+    for (const char* e : {"all", "default", "lan0"}) {
+      std::filesystem::create_directories(conf_dir_ / e);
+      std::ofstream(conf_dir_ / e / "forwarding") << "1\n";
+    }
+    fwd_.conf = MakeProcIpv6Conf(root_.string());
+    opts_.sysctl_path = (root_ / "10-f-ipv6.conf").string();
+    opts_.proc_sys_root = root_.string();
+    opts_.fwd_saved_path = fwd_.saved_path;
+  }
+
+  auto All() const -> std::string { return *fwd_.conf->Get("all"); }
+
+  std::filesystem::path conf_dir_;
+  sysconfig::Ipv6Options opts_;
+};
+
+/// The 0.18.4 defect: lan set to `ipv6: off` and applied while fwd was
+/// stopped, and fwd's start raised `all.forwarding` to the 1 it kept.
+TEST_F(StopApplyStartTest, AZeroConfiguredWhileFwdIsAwayStaysZero) {
+  fwd_.Lower("fd is stopping");
+  ASSERT_EQ(All(), "0");
+  ASSERT_EQ(fwd_.Saved(), "1");
+  auto applied = sysconfig::ApplyIpv6(Model("off"), opts_);
+  ASSERT_TRUE(applied.has_value());
+  EXPECT_EQ(fwd_.Saved(), "0");
+  fwd_.Lower("fd is starting");
+  fwd_.Restore("cold boot");
+  EXPECT_EQ(All(), "0");
+  EXPECT_EQ(*fwd_.conf->Get("lan0"), "0");
+  EXPECT_FALSE(fwd_.Saved().has_value());
+}
+
+/// `off` and then `ra` again before fwd is back: the second apply still
+/// finds fwd away, and IPv6 is not forwarded until fwd filters.
+TEST_F(StopApplyStartTest, OffThenRaWhileFwdIsAwayWaitsForFwd) {
+  fwd_.Lower("fd is stopping");
+  ASSERT_TRUE(sysconfig::ApplyIpv6(Model("off"), opts_).has_value());
+  ASSERT_TRUE(sysconfig::ApplyIpv6(Model("ra"), opts_).has_value());
+  EXPECT_EQ(All(), "0");
+  EXPECT_EQ(fwd_.Saved(), "1");
+  fwd_.Lower("fd is starting");
+  fwd_.Restore("cold boot");
+  EXPECT_EQ(All(), "1");
+}
+
+/// The other way: lan set to `ipv6: ra` while fwd is away. IPv6 is not
+/// forwarded until fwd filters again, and then it is.
+TEST_F(StopApplyStartTest, AOneConfiguredWhileFwdIsAwayWaitsForFwd) {
+  std::ofstream(conf_dir_ / "lan0" / "forwarding") << "0\n";
+  fwd_.Lower("fd is stopping");
+  ASSERT_EQ(fwd_.Saved(), "1");
+  auto applied = sysconfig::ApplyIpv6(Model("ra"), opts_);
+  ASSERT_TRUE(applied.has_value());
+  EXPECT_EQ(All(), "0");
+  EXPECT_EQ(fwd_.Saved(), "1");
+  EXPECT_EQ(*fwd_.conf->Get("lan0"), "1");
+  fwd_.Lower("fd is starting");
+  fwd_.Restore("cold boot");
+  EXPECT_EQ(All(), "1");
+  EXPECT_FALSE(fwd_.Saved().has_value());
+}
+
+/// What this cannot see: a 0 written by hand (`sysctl -w`) while fwd
+/// is away is the value fwd's own lowering left, and its next start
+/// gives back the one it kept. Removing the file is how to keep it.
+TEST_F(StopApplyStartTest, AHandWrittenZeroIsNotKnownFromFwdsOwn) {
+  fwd_.Lower("fd is stopping");
+  ASSERT_TRUE(fwd_.conf->Set("all", "0"));
+  fwd_.Restore("cold boot");
+  EXPECT_EQ(All(), "1");
 }
 
 }  // namespace
