@@ -50,9 +50,9 @@ Rolling back to 0.18.3 brings the way around the proxy back at its next clean st
 On this release's tree, which is 0.18.3 with the fix, its tests, and the gateway suite's `proxyrestart` from the next minor release, without what that release adds:
 
 - **`proxyrestart`** (`tests/system/test_l7_gateway.py --only proxyrestart`): HAProxy in the DMZ under steady load from the client, TLS by name to its `tls` frontend and HTTP in the clear to its `web` one, both families, two connections per target held open and carrying bytes the whole time; `fwd` stopped by `SIGTERM` with `on_stop: keep` and started 3 s later, killed and started 1 s later, stopped by `SIGTERM` with `on_stop: detach`, then each round again with 0.18.3's f-l7 and with 0.18.3's `fwd` (`--f-l7-old`, `--fwd-old`). It fails on any TLS connection the server sees from a client rather than from HAProxy, and on a held connection that stops carrying bytes across a kept restart. On Linux 6.12: 0.18.4 sent none around the proxy in any round of three runs, and the held connections carried their bytes throughout; 0.18.0, 0.18.2 and 0.18.3 the numbers above.
-- **The gateway suite whole**, with HAProxy, Squid and Envoy for `proxy to`: 562 of 562 checks on Linux 6.12; on Linux 6.6.164, GUEST66_GW.
-- **fwl's and the agent's suites as root** (the instruction and stack budgets among them), in namespaces of their own: on Linux 6.12, ROOTS612; on Linux 6.6.164, ROOTS66.
-- **CI's test step** (`ci/build.py test`): CI_RESULT.
+- **The gateway suite whole**, with HAProxy, Squid and Envoy for `proxy to`: 562 of 562 checks on Linux 6.12; on Linux 6.6.164, 562 of 562 (the proxy roots copied to the guest's memory). There, 0.18.4's `fwd` sent none around the proxy, and 0.18.3's `fwd` with 0.18.4's f-l7 sent 292 (146 IPv4, 146 IPv6).
+- **fwl's and the agent's suites as root** (the instruction and stack budgets among them), in namespaces of their own: on Linux 6.12, fwl 9,747 passed (9 skipped), the agent 1,811 (1 skipped); on Linux 6.6.164, the agent 1,811 passed (1 skipped), fwl 9,744 passed with 2 failed: two cases of `test_verdict_provenance.py` that age an entry 90,000 s skip their BPF run on a guest up for less than that (`bpf_ktime_get_ns` cannot read a time before boot), and the test counts the skip as a failure. fwl is 0.18.3's, unchanged.
+- **CI's test step** (`ci/build.py test`): 3,646 C++ tests and every Python suite passed.
 
 ## Install
 
