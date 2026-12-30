@@ -71,7 +71,7 @@ On this release's tree, which is 0.18.3 with the fix, its tests, and the gateway
 - **`fail_closed_netns.py`** (fwl's, `ip_forward` across a start, a refused bundle, an override and a kill): 19 of 19; **`test_endpoint_robust.py`** (`on_stop: keep` and `detach` on an endpoints-only node, and an uninstall): 6 of 6, `keep` with no gap and forwarding never lowered.
 - **The gateway suite whole**, with HAProxy, Squid and Envoy for `proxy to`, on the tree before the IPv6 fix (not run whole again since; `proxyrestart` and `detach6` above were): 562 of 562 checks on Linux 6.12; on Linux 6.6.164, 562 of 562 (the proxy roots copied to the guest's memory). There, 0.18.4's `fwd` sent none around the proxy, and 0.18.3's `fwd` with 0.18.4's f-l7 sent 292 (146 IPv4, 146 IPv6).
 - **fwl's and the agent's suites as root** (the instruction and stack budgets among them), in namespaces of their own, on the tree before the IPv6 fix, which changes neither: on Linux 6.12, fwl 9,747 passed (9 skipped), the agent 1,811 (1 skipped); on Linux 6.6.164, the agent 1,811 passed (1 skipped), fwl 9,744 passed with 2 failed: two cases of `test_verdict_provenance.py` that age an entry 90,000 s skip their BPF run on a guest up for less than that (`bpf_ktime_get_ns` cannot read a time before boot), and the test counts the skip as a failure. fwl is 0.18.3's, unchanged.
-- **CI's test step** (`ci/build.py test`): 3,646 C++ tests and every Python suite passed.
+- **CI's test step** (`ci/build.py test`): 3,664 C++ tests (the 18 new ones of the IPv6 fix among them) and every Python suite passed.
 
 ## Install
 
