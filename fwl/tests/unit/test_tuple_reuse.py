@@ -843,8 +843,8 @@ class TestTheUplinkKeepsATupleHeldHere:
     TestTheCorpusIsNotVacuous._plant(
       monkeypatch, "_SVC_HOLD_SERVICE",
       "               : (fwl_svc_ct_held(&t) &&\n"
-      "                  (fresh || fwl_svc_ct_opened(&t))) ||\n",
-      "               : (fresh && fwl_svc_ct_held(&t)) ||\n")
+      "                  (fresh || fwl_svc_ct_opened(&t))){sk_held}",
+      "               : (fresh && fwl_svc_ct_held(&t)){sk_held}")
     TestTheCorpusIsNotVacuous._red_on_bpf(_UPLINK_KEPT[0])
 
 
@@ -961,14 +961,16 @@ class TestTheUplinkAsksTheNodesSockets:
   # The emitted program, under BPF_PROG_TEST_RUN.
 
   @_SKIP_NO_BPF
+  # The lookups' clauses are the tc objects' alone (`_SVC_SK_CLAUSE`,
+  # beside the templates they are put in).
   @pytest.mark.parametrize("which,cut,paths", [
-    ("_SVC_HOLD_SERVICE", "fwl_svc_sk_held(ctx, &t, fresh)",
+    ("_SVC_SK_CLAUSE", "fwl_svc_sk_held(ctx, &t, fresh)",
      [p for p in _SK_DROPPED + _SK_KEPT if "uplink6" not in p.stem]),
-    ("_SVC6_HOLD_SERVICE",
+    ("_SVC6_SK_CLAUSE",
      "fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port,\n"
      "                                    fresh)",
      [p for p in _SK_DROPPED + _SK_KEPT if "uplink6" in p.stem]),
-    ("_DSR_IN_TEMPLATE", "fwl_svc_sk_held(ctx, &t, 1)", [_DSR_SOCKET]),
+    ("_DSR_SK_CLAUSE", "fwl_svc_sk_held(ctx, &t, 1)", [_DSR_SOCKET]),
   ])
   def test_a_program_that_asks_no_socket_fails_on_bpf(
       self, monkeypatch, which, cut, paths):
@@ -980,7 +982,7 @@ class TestTheUplinkAsksTheNodesSockets:
   def test_a_program_asking_for_every_local_address_fails_on_bpf(
       self, monkeypatch):
     TestTheCorpusIsNotVacuous._plant(
-      monkeypatch, "_SVC_HOLD_SERVICE",
+      monkeypatch, "_SVC_SK_CLAUSE",
       "hep->zone == 0x{zone_id:08X}u &&", "")
     TestTheCorpusIsNotVacuous._red_on_bpf(_SK_POD[0])
 
@@ -1002,7 +1004,7 @@ class TestTheUplinkAsksTheNodesSockets:
     # A TCP lookup made for a UDP flow finds the TCP socket on its
     # addresses and ports.
     TestTheCorpusIsNotVacuous._plant(
-      monkeypatch, "_SVC_HOLD_SERVICE",
+      monkeypatch, "_SVC_SK_CLAUSE",
       "(proto == IPPROTO_TCP && hep->zone", "(hep->zone")
     TestTheCorpusIsNotVacuous._red_on_bpf(
       next(p for p in _SK_UDP if "uplink6" not in p.stem))
@@ -1010,10 +1012,11 @@ class TestTheUplinkAsksTheNodesSockets:
   @_SKIP_NO_BPF
   @pytest.mark.parametrize("cut,paste,path", [
     ("    if (have ? !ours && fwl_svc_held(proto, hl, now)\n"
-     "             : fwl_svc_ct_held(&t) ||",
-     "    if (have ? 0\n             : fwl_svc_ct_held(&t) ||", _DSR_OTHER),
-    ("             : fwl_svc_ct_held(&t) ||\n",
-     "             : 0 ||\n", _DSR_CT),
+     "             : fwl_svc_ct_held(&t){dsr_sk_held}",
+     "    if (have ? 0\n             : fwl_svc_ct_held(&t){dsr_sk_held}",
+     _DSR_OTHER),
+    ("             : fwl_svc_ct_held(&t){dsr_sk_held}",
+     "             : 0{dsr_sk_held}", _DSR_CT),
   ], ids=["another_frontend", "conntrack"])
   def test_a_dsr_program_that_takes_a_held_tuple_fails_on_bpf(
       self, monkeypatch, cut, paste, path):

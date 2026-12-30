@@ -4336,9 +4336,11 @@ SVC6_XLATE_CALL = (
 
 
 def _svc6_format(e: ast.EndpointsDecl,
-                 decls: dict[str, ast.TableDecl], ct: bool = False) -> dict:
+                 decls: dict[str, ast.TableDecl], ct: bool = False,
+                 accel: bool = False) -> dict:
   """The substitutions of the IPv6 Services templates for zone `e`;
-  `ct`, the object keeps IPv6 conntrack (`conntrack6`)."""
+  `ct`, the object keeps IPv6 conntrack (`conntrack6`); `accel`, as
+  `_svc_format`'s."""
   svc_decl = decls[e.services6.resolved]
   be_decl = decls[e.backends6.resolved]
   names = MapNames()
@@ -4354,7 +4356,7 @@ def _svc6_format(e: ast.EndpointsDecl,
     "rev_map": SVC6_REV_MAP,
     "life_map": SVC6_LIFE_MAP,
     "port_map": SVC6_PORT_MAP,
-    **_svc_move_format(e, ct, v6=True),
+    **_svc_move_format(e, ct, v6=True, accel=accel),
     "remote_guard": SVC6_REMOTE_MARK if e.snat_remote else "",
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc6_reject(ctx, f)"),
@@ -4369,12 +4371,12 @@ def _svc6_format(e: ast.EndpointsDecl,
 
 def _emit_services6(
   e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
-  pinned: bool, ct: bool = False,
+  pinned: bool, ct: bool = False, accel: bool = False,
 ) -> tuple[str, str]:
   """(map declarations, helpers) of the IPv6 translation, for a tc
   object of a zone with `services6`; appended after the IPv4 ones.
-  `ct`: the object keeps `conntrack6`."""
-  fmt = _svc6_format(e, decls, ct)
+  `ct`: the object keeps `conntrack6`; `accel`: as `_svc_format`'s."""
+  fmt = _svc6_format(e, decls, ct, accel)
   decl = _maybe_pin(_SVC6_DECL_TEMPLATE.format(**fmt), pinned)
   helpers = _SVC6_HELPERS_TEMPLATE.format(**fmt)
   if hook == ast.HOOK_TC_INGRESS:
@@ -4401,11 +4403,12 @@ def service_stat_names(c_source: str) -> dict[int, str]:
 
 def _emit_services(
   e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
-  pinned: bool, ct: bool = False,
+  pinned: bool, ct: bool = False, accel: bool = False,
 ) -> tuple[str, str]:
   """(map declarations, helpers) for a tc object of a Services zone.
-  `ct`: the object keeps IPv4 conntrack."""
-  fmt = _svc_format(e, decls, ct)
+  `ct`: the object keeps IPv4 conntrack; `accel`: the source is the XDP
+  NodePort object's (`_svc_format`)."""
+  fmt = _svc_format(e, decls, ct, accel)
   decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
   if e.dsr is not None and hook == ast.HOOK_TC_INGRESS:
     decl += _maybe_pin(_DSR_DECL, pinned)
@@ -4664,9 +4667,7 @@ _SVC_HOLD_SERVICE = """\
       t.proto = proto;
       if (have ? !ours && fwl_svc_held(proto, hl, now)
                : (fwl_svc_ct_held(&t) &&
-                  (fresh || fwl_svc_ct_opened(&t))) ||
-                 (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
-                  fwl_svc_sk_held(ctx, &t, fresh))) {{
+                  (fresh || fwl_svc_ct_opened(&t))){sk_held}) {{
         fwl_svc_stat(FWL_SVC_STAT_CLASH);
         return XDP_DROP;
       }}
@@ -4695,10 +4696,7 @@ _SVC6_HOLD_SERVICE = """\
           (have ? !ours && fwl_svc_held(proto, hl, now)
                 : (fwl_svc6_ct_held(f->saddr, be.ip, out, be.port, proto) &&
                    (fresh || fwl_svc6_ct_opened(f->saddr, be.ip, out,
-                                                be.port, proto))) ||
-                  (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
-                   fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port,
-                                    fresh)))) {{
+                                                be.port, proto))){sk_held})) {{
         fwl_svc_stat(FWL_SVC_STAT_CLASH);
         return XDP_DROP;
       }}
@@ -4775,6 +4773,22 @@ static __always_inline int fwl_svc6_sk_held(struct __sk_buff *ctx,
 }}
 """
 
+# The socket lookup's clause of the three tests above, for a backend at
+# the node's own address: the tc objects' alone. The XDP NodePort object
+# (`accel`) takes no flow to a local backend -- it leaves every one to
+# tc -- so it would carry the lookup and never run it.
+_SVC_SK_CLAUSE = """ ||
+                 (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
+                  fwl_svc_sk_held(ctx, &t, fresh))"""
+_SVC6_SK_CLAUSE = """ ||
+                  (proto == IPPROTO_TCP && hep->zone == 0x{zone_id:08X}u &&
+                   fwl_svc6_sk_held(ctx, f->saddr, be.ip, out, be.port,
+                                    fresh))"""
+_DSR_SK_CLAUSE = """ ||
+               (proto == IPPROTO_TCP && dep &&
+                dep->zone == 0x{zone_id:08X}u &&
+                fwl_svc_sk_held(ctx, &t, 1))"""
+
 _SVC6_CT_NONE = """\
 // This object keeps no IPv6 conntrack: no direct flow is known.
 static __always_inline int fwl_svc6_ct_held(const __be32 *c, const __be32 *b,
@@ -4791,16 +4805,21 @@ static __always_inline int fwl_svc6_ct_opened(const __be32 *c,
 """
 
 
-def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
+def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool,
+                     accel: bool = False) -> dict:
   """`ct_held`, `move_kept`, `move_new` and `move_service` for zone
   `e`'s IPv4 templates (`v6` False) or IPv6 ones: empty moves in a
   `snat_remote` zone; the conntrack read only where `ct`, the object
-  keeping the family's conntrack."""
+  keeping the family's conntrack; the node's sockets looked up except
+  in the XDP NodePort object (`accel`, `_SVC_SK_CLAUSE`)."""
+  zone_id = log_abi.zone_id(e.name)
+  clause = _SVC6_SK_CLAUSE if v6 else _SVC_SK_CLAUSE
   names = {
     "port_map": SVC6_PORT_MAP if v6 else SVC_PORT_MAP,
     "rev_map": SVC6_REV_MAP if v6 else SVC_REV_MAP,
     "life_map": SVC6_LIFE_MAP if v6 else SVC_LIFE_MAP,
-    "zone_id": log_abi.zone_id(e.name),
+    "zone_id": zone_id,
+    "sk_held": "" if accel else clause.format(zone_id=zone_id),
   }
   fins = CT_FIN_FORWARD | CT_FIN_REVERSE
   if v6:
@@ -4816,7 +4835,8 @@ def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
   if e.snat_remote:
     hold_new, hold_service = ((_SVC6_HOLD_NEW, _SVC6_HOLD_SERVICE) if v6
                               else (_SVC_HOLD_NEW, _SVC_HOLD_SERVICE))
-    held += (_SVC6_SK_HELD if v6 else _SVC_SK_HELD).format()
+    if not accel:
+      held += (_SVC6_SK_HELD if v6 else _SVC_SK_HELD).format()
     return {"ct_held": held, "move_kept": "",
             "move_new": hold_new.format(**names),
             "move_service": hold_service.format(**names)}
@@ -4826,9 +4846,11 @@ def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
 
 
 def _svc_format(e: ast.EndpointsDecl,
-                decls: dict[str, ast.TableDecl], ct: bool = False) -> dict:
+                decls: dict[str, ast.TableDecl], ct: bool = False,
+                accel: bool = False) -> dict:
   """The substitutions of the Services templates for zone `e`; `ct`, the
-  object keeps IPv4 conntrack, which a flow's move reads."""
+  object keeps IPv4 conntrack, which a flow's move reads; `accel`, the
+  zone's XDP NodePort object, which looks no socket up."""
   svc_decl = decls[e.services.resolved]
   be_decl = decls[e.backends.resolved]
   names = MapNames()
@@ -4845,7 +4867,7 @@ def _svc_format(e: ast.EndpointsDecl,
     "life_map": SVC_LIFE_MAP,
     "port_map": SVC_PORT_MAP,
     "stats_map": SVC_STATS_MAP,
-    **_svc_move_format(e, ct, v6=False),
+    **_svc_move_format(e, ct, v6=False, accel=accel),
     "remote_reset": SVC_CB_RESET if e.snat_remote else "",
     "remote_mark": (SVC_REMOTE_MARK + (SVC_DSR_MARK if e.dsr else "")
                     if e.snat_remote else ""),
@@ -4853,6 +4875,8 @@ def _svc_format(e: ast.EndpointsDecl,
     # The zone's own addresses are the node's: `fwl_dsr_in` looks a
     # socket up there only.
     "zone_id": log_abi.zone_id(e.name),
+    "dsr_sk_held": ("" if accel else
+                    _DSR_SK_CLAUSE.format(zone_id=log_abi.zone_id(e.name))),
     # A pod is refused with ICMP, handed back into it. The uplink (a
     # NodePort, `snat_remote`) still drops: there is no peer to hand a
     # frame to, and sending one out would meet the uplink's egress.
@@ -6731,10 +6755,7 @@ static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
     t.dport = f.dport;
     t.proto = proto;
     if (have ? !ours && fwl_svc_held(proto, hl, now)
-             : fwl_svc_ct_held(&t) ||
-               (proto == IPPROTO_TCP && dep &&
-                dep->zone == 0x{zone_id:08X}u &&
-                fwl_svc_sk_held(ctx, &t, 1))) {{
+             : fwl_svc_ct_held(&t){dsr_sk_held}) {{
       fwl_svc_stat(FWL_SVC_STAT_CLASH);
       return XDP_DROP;
     }}
@@ -14483,7 +14504,7 @@ def _emit_zone_source(
     tc_pull += _L3_HANDOFF_CALL
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
-      svc_zone, tables or {}, zp.hook.kind, pinned_shared, uses_ct)
+      svc_zone, tables or {}, zp.hook.kind, pinned_shared, uses_ct, accel)
     route_helpers += svc_helpers
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
       tc_pull += (DSR_XLATE_CALL if svc_zone.dsr is not None
@@ -14492,7 +14513,7 @@ def _emit_zone_source(
     # helpers they use), only when the zone names `services6`.
     if svc6:
       decl6, helpers6 = _emit_services6(
-        svc_zone, tables or {}, zp.hook.kind, pinned_shared, ct6)
+        svc_zone, tables or {}, zp.hook.kind, pinned_shared, ct6, accel)
       svc_decl += decl6
       route_helpers += helpers6
       if zp.hook.kind == ast.HOOK_TC_INGRESS:
@@ -14506,7 +14527,7 @@ def _emit_zone_source(
     # egress hook a tc redirect passes through would.
     if svc_zone is not None:
       route_helpers += _SVC_OUT_TEMPLATE.format(
-        **_svc_format(svc_zone, tables or {}, uses_ct))
+        **_svc_format(svc_zone, tables or {}, uses_ct, accel=True))
     if masq_zone is not None and masq_zone.masquerade is not None:
       route_helpers += _MASQ_OUT_TEMPLATE.format(
         zone_id=log_abi.zone_id(masq_zone.name),

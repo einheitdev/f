@@ -628,7 +628,7 @@ def emit_object(program: ast.Program, e: ast.EndpointsDecl,
   except FwlException as exc:
     raise Refused(str(exc.error.message)) from exc
   src = _transform(src, e.name, pinned)
-  fmt = emitter._svc_format(e, tables)
+  fmt = emitter._svc_format(e, tables, accel=True)
   dsr = (_PEEK_DSR.format(table_id=e.dsr.table_id)
          if e.dsr is not None else "")
   zone_out = "  int r = fwl_svc_out(ctx);\n  if (r != XDP_PASS) return r;\n"

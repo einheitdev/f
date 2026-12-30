@@ -168,6 +168,24 @@ class TestEmitter:
                "fwl_svc_out", "fwl_masq_out", "fwl_xa_peek"):
       assert f"int {fn}(" in code, fn
 
+  @pytest.mark.parametrize("dsr", [False, True])
+  def test_the_object_asks_no_socket_where_tc_does(self, dsr):
+    # The uplink's tc ingress asks the node's sockets for a 4-tuple at a
+    # backend at the node's own address (fwl_svc_sk_held, and in
+    # fwl_dsr_in); the XDP object takes no flow to a local backend, so
+    # it carries no lookup it would never run.
+    files = emitter.emit_bundle(_analyze(_policy(dsr=dsr)))
+    tc = emitter._COMMENT_RE.sub("", files["uplink.tc_ingress.bpf.c"])
+    xdp = emitter._COMMENT_RE.sub("", files["uplink.xdp.bpf.c"])
+    assert "bpf_skc_lookup_tcp(" in tc
+    assert "fwl_svc_sk_held(ctx, &t, fresh)" in tc
+    assert ("fwl_svc_sk_held(ctx, &t, 1)" in tc) == dsr
+    assert "bpf_skc_lookup_tcp(" not in xdp
+    assert "fwl_svc_sk_held" not in xdp
+    assert "fwl_svc6_sk_held" not in xdp
+    # The rest of the clash test stands: conntrack's and the live entry.
+    assert "fwl_svc_ct_held(&t)" in xdp
+
   def test_the_bundle_pins_the_ingress_objects_own_maps(self):
     files = emitter.emit_bundle(_analyze(_policy(
       ingress="count seen\nallow")))
