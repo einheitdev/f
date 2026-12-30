@@ -257,8 +257,20 @@ Scenarios, each with its control (`--only` picks):
             (SIGTERM with `on_stop: keep`, then SIGKILL) drops not one
             connection, new ones waiting for the next fwd's broker; a
             held one carries bytes both ways throughout; served again
-            after. The gap and the longest a connection waited are
-            said.
+            after. Stopped by SIGTERM with `on_stop: detach`, not one
+            connection reaches the server around HAProxy, IPv4 or IPv6,
+            a new one made while fwd is away connects to nothing, and
+            it is served again after. The gap and the longest a
+            connection waited are said.
+  detach6  a new connection from the server to the client, which the
+            policy drops, in both families, with fwd running, stopped
+            by SIGTERM under `on_stop: detach`, started again and
+            killed: refused every time. The stop lowers IPv6's
+            all.forwarding with ip_forward and keeps what it was in
+            /run/f/ipv6-forwarding; `default` and every interface's
+            own `forwarding` (a dummy port with it off among them) are
+            as they were throughout, and the next start puts `all`
+            back.
   gwflood  held Gateway connections beside a flood of new ones
             (tests/system/l7/gw_flood.py, open loop, both families,
             from the client's seven addresses, to an echo backend in
@@ -5678,8 +5690,10 @@ def proxy_restart_round(b, label, sig, gap, strict=True, around=True,
   recs = [x for x in b.server_records()[n_srv:]
           if x.get("sni") == PROXY_TLS_NAME]
   straight = [x for x in recs if x.get("peer") != DMZ_SERVER]
+  fam = {"v4": sum(1 for x in straight if ":" not in str(x.get("peer"))),
+         "v6": sum(1 for x in straight if ":" in str(x.get("peer")))}
   print(f"    the server: {len(recs)} by HAProxy's TLS frontend, "
-        f"{len(straight)} of them from a client straight")
+        f"{len(straight)} of them from a client straight {fam}")
   if around:
     check(f"{label}: not one connection went around the proxy", recs and
           not straight, straight[:5])
@@ -5801,11 +5815,159 @@ def scenario_proxyrestart(b):
         grew.get("term_held", 0) >= grew.get("term_hold_expired", 0), grew)
   check("f-l7 back to holding for the default bound", b.start_l7(),
         b.l7_text()[-2000:])
+  # `on_stop: detach`, the appliance's default: the datapath and the
+  # routes come off as fwd exits, and the box forwards neither family
+  # until the next fwd is armed. What failed, and the connections
+  # relayed, are said.
+  check("fwd loads the proxy policy, on_stop: detach",
+        b.start_fwd(bundle, extra="on_stop: detach\n"),
+        b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  proxy_restart_round(b, "detach, clean restart", signal.SIGTERM, 3.0,
+                      strict=False, relayed=False)
+  # The load above is sequential, and the connection f-l7 holds across
+  # the gap holds it up, so it opens none while fwd is away: in 0.18.0
+  # to 0.18.3, which held nothing, 90 to 96 IPv6 connections a round
+  # went around HAProxy, and since then none could. So a new one, made
+  # while fwd is away: it reaches no server, in either family. Until fwd
+  # lowered IPv6 forwarding with ip_forward the IPv6 ones connected.
+  b.fwd.send_signal(signal.SIGTERM)
+  b.fwd.wait(timeout=10)
+  time.sleep(0.5)
+  away = {}
+  for host in (SERVER4, SERVER6):
+    for port in (443, 80):
+      r = b.client.run(f"timeout 2 bash -c 'exec 3<>/dev/tcp/{host}/{port}'"
+                       " && echo yes || echo no")
+      away[f"{host}:{port}"] = r.stdout.strip().endswith("yes")
+  print(f"    fwd away (detach), a new connection connected: {away}")
+  check("detach, fwd away: a new connection to a proxied port connects to "
+        "nothing, IPv4 or IPv6", not any(away.values()), away)
+  check("fwd started again", b.run_fwd(), b.fwd_text()[-2000:])
+  check("fwd back on on_stop: keep",
+        b.start_fwd(bundle, extra="on_stop: keep\n"), b.fwd_text()[-2000:])
+  check("and f-l7 takes its handoff", b.start_l7(), b.l7_text()[-2000:])
   proxy_mixed(b, bundle)
   b.server.run("ip route del 10.0.0.0/16")
   # Back to the bench's own policy for the scenarios after.
   use_policy(b, POLICY, "bundle")
 
+
+# detach6: a listener on the client the box's policy drops from the WAN.
+DETACH6_PORT = 9999
+DETACH6_LISTENER = (
+    "import socket,sys\n"
+    "s=socket.socket(socket.AF_INET6 if ':' in sys.argv[1] else "
+    "socket.AF_INET)\n"
+    "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+    "s.bind((sys.argv[1],int(sys.argv[2]))); s.listen(64)\n"
+    "while True:\n  c,_=s.accept(); c.close()\n")
+DETACH6_TARGETS = ("10.0.0.2", "fd00:a::2")
+# A port of the box's that f does not own, with IPv6 forwarding off on
+# it: what a stop and a start must leave as they found it.
+DETACH6_DUMMY = "v6keep0"
+SAVED_V6 = "/run/f/ipv6-forwarding"
+
+
+def detach6_reach(b):
+  """Per client address: whether the server connects to it, within
+  two seconds, on DETACH6_PORT."""
+  out = {}
+  for addr in DETACH6_TARGETS:
+    r = b.server.run(f"timeout 2 bash -c 'exec 3<>/dev/tcp/{addr}/"
+                     f"{DETACH6_PORT}' && echo yes || echo no")
+    out[addr] = r.stdout.strip().endswith("yes")
+  return out
+
+
+def detach6_knobs():
+  """The box's forwarding sysctls: ip_forward, IPv6's `all` and
+  `default`, and every interface's own IPv6 `forwarding`."""
+  def read(path):
+    with open(f"/proc/sys/{path}", encoding="ascii") as f:
+      return f.read().strip()
+  conf = "net/ipv6/conf"
+  return {"ip_forward": read("net/ipv4/ip_forward"),
+          "all": read(f"{conf}/all/forwarding"),
+          "default": read(f"{conf}/default/forwarding"),
+          "ifaces": {i: read(f"{conf}/{i}/forwarding")
+                     for i in sorted(os.listdir(f"/proc/sys/{conf}"))
+                     if i not in ("all", "default")}}
+
+
+def scenario_detach6(b):
+  """`on_stop: detach` stops IPv6 forwarding with IPv4's: a flow the
+  policy drops is not forwarded while fwd is away, and the next fwd
+  puts every IPv6 forwarding knob back as it found it."""
+  print("detach6: a flow the policy drops, while fwd is stopped "
+        "(on_stop: detach)")
+  b.server.run("ip route replace 10.0.0.0/16 via 203.0.113.1")
+  sh(f"ip link add {DETACH6_DUMMY} type dummy", check_rc=True)
+  with open(f"/proc/sys/net/ipv6/conf/{DETACH6_DUMMY}/forwarding", "w",
+            encoding="ascii") as f:
+    f.write("0\n")
+  listeners = [b.client.popen([sys.executable, "-c", DETACH6_LISTENER, a,
+                               str(DETACH6_PORT)])
+               for a in DETACH6_TARGETS]
+  try:
+    time.sleep(0.5)
+    check("fwd loads the bench's policy, on_stop: detach (the default)",
+          b.start_fwd(b.compile(POLICY, "bundle")), b.fwd_text()[-2000:])
+    before = detach6_knobs()
+    print(f"    fwd running: {before}")
+    reach = detach6_reach(b)
+    check("fwd running: the server reaches neither client address",
+          not any(reach.values()), reach)
+    b.fwd.send_signal(signal.SIGTERM)
+    b.fwd.wait(timeout=10)
+    time.sleep(0.5)
+    stopped = detach6_knobs()
+    reach = detach6_reach(b)
+    print(f"    fwd stopped: {stopped}, reached {reach}")
+    check("fwd stopped (detach): the server reaches neither address, "
+          "IPv4 or IPv6", not any(reach.values()), reach)
+    check("fwd stopped: ip_forward and IPv6's all.forwarding are 0",
+          stopped["ip_forward"] == "0" and stopped["all"] == "0", stopped)
+    check("fwd stopped: IPv6 default and every interface's forwarding as "
+          "they were", stopped["default"] == before["default"] and
+          stopped["ifaces"] == before["ifaces"],
+          (before, stopped))
+    check("fwd stopped: what IPv6's all.forwarding was is kept",
+          os.path.exists(SAVED_V6) and
+          open(SAVED_V6, encoding="ascii").read().strip() == before["all"],
+          before["all"])
+    check("fwd started again", b.run_fwd(), b.fwd_text()[-2000:])
+    again = detach6_knobs()
+    print(f"    fwd started again: {again}")
+    check("fwd started again: every forwarding knob as before the stop",
+          again == before and not os.path.exists(SAVED_V6),
+          (before, again))
+    reach = detach6_reach(b)
+    check("fwd started again: the server reaches neither address",
+          not any(reach.values()), reach)
+    # A kill runs no stop: the programs stay attached and filtering,
+    # and every knob stays where it was (fd.service's ExecStopPost
+    # lowers ip_forward after it; nothing here runs one).
+    b.fwd.send_signal(signal.SIGKILL)
+    b.fwd.wait(timeout=10)
+    time.sleep(0.5)
+    killed = detach6_knobs()
+    reach = detach6_reach(b)
+    print(f"    fwd killed: {killed}, reached {reach}")
+    check("fwd killed: the programs it left still drop it, both families",
+          not any(reach.values()), reach)
+    check("fwd killed: no knob moved", killed == before, (before, killed))
+    check("fwd started again after the kill", b.run_fwd(),
+          b.fwd_text()[-2000:])
+    check("and every forwarding knob is as before",
+          detach6_knobs() == before, detach6_knobs())
+  finally:
+    for p in listeners:
+      p.kill()
+      p.wait()
+    sh(f"ip link del {DETACH6_DUMMY}")
+    b.server.run("ip route del 10.0.0.0/16")
+  use_policy(b, POLICY, "bundle")
 
 # gwflood: a Gateway listener to gw_flood.py's backend in the DMZ.
 GW_FLOOD = os.path.join(HERE, "l7", "gw_flood.py")
@@ -5998,6 +6160,7 @@ SCENARIOS = {
     "orphan": scenario_orphan,
     "gwapi": scenario_gwapi,
     "proxyrestart": scenario_proxyrestart,
+    "detach6": scenario_detach6,
     "gwflood": scenario_gwflood,
 }
 EXTRA = {"debug": scenario_debug, "gwflood_kind": scenario_gwflood_kind}
