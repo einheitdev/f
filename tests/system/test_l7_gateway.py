@@ -239,6 +239,18 @@ Scenarios, each with its control (`--only` picks):
             segment makes a new masquerade anchor, and the park drops
             the hello as an orphan; the server never reads a refused
             one. The control: with the entry kept, it is reset.
+  proxyrestart `proxy to` HAProxy (`--haproxy-rootfs`) under steady load
+            from the client, TLS by name to its `tls` frontend and HTTP
+            in the clear to its `web` one, both families, connections
+            held open (keep-alive requests in the clear), across fwd
+            stopped by SIGTERM with `on_stop: keep`, by SIGKILL, and by
+            SIGTERM with `on_stop: detach`: not one connection reaches
+            the server around HAProxy (with `detach`, not one IPv4
+            one: IPv6 forwarding stays on and is said), and it is
+            served again after. A
+            new connection while fwd is away may be refused (the
+            sk_lookup link goes with fwd); what failed is said. With
+            --fwd-old and --f-l7-old each version mix is run as well.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -1104,8 +1116,9 @@ class Bench:
       raise RuntimeError(f"fwl compile: {r.stderr.strip()}")
     return out
 
-  def start_fwd(self, bundle, l7=True):
-    """fwd on `bundle`, f-l7's handoff on /run/f/l7.sock."""
+  def start_fwd(self, bundle, l7=True, extra=""):
+    """fwd on `bundle`, f-l7's handoff on /run/f/l7.sock; `extra` is
+    more of fd.yaml."""
     self.stop_fwd()
     self.bundle = bundle
     root = os.path.join(self.work, "fdroot")
@@ -1121,18 +1134,37 @@ class Bench:
               f"l7:\n  enabled: {'true' if l7 else 'false'}\n"
               f"  mark: {MARK}\n  link_mark: {LINK_MARK}\n"
               "  socket: /run/f/l7.sock\n"
-              "  group: nogroup\n")
+              "  group: nogroup\n" + extra)
     self.fwd_log = os.path.join(self.work, "fwd.log")
+    self.fwd_argv = [self.args.fwd, "-c", cfg, "--bundle-dir", root, "run"]
+    return self.run_fwd()
+
+  def run_fwd(self):
+    """fwd as `start_fwd` last started it, until it says it runs."""
+    start = len(self.fwd_text())
     log = open(self.fwd_log, "a", encoding="utf-8")
-    self.fwd = subprocess.Popen(
-        [self.args.fwd, "-c", cfg, "--bundle-dir", root, "run"],
-        stdout=log, stderr=subprocess.STDOUT)
+    self.fwd = subprocess.Popen(self.fwd_argv, stdout=log,
+                                stderr=subprocess.STDOUT)
     for _ in range(80):
-      text = self.fwd_text()
+      text = self.fwd_text()[start:]
       if self.fwd.poll() is not None or "Engine running" in text:
         break
       time.sleep(0.1)
     return self.fwd.poll() is None
+
+  def restart_fwd(self, sig=signal.SIGTERM, gap=0.0):
+    """fwd stopped by `sig` (its datapath left as its fd.yaml's
+    on_stop says, its pins kept), `gap` seconds, and started again on
+    the same configuration, as a container is."""
+    if self.fwd is not None and self.fwd.poll() is None:
+      self.fwd.send_signal(sig)
+      try:
+        self.fwd.wait(timeout=10)
+      except subprocess.TimeoutExpired:
+        self.fwd.kill()
+        self.fwd.wait()
+    time.sleep(gap)
+    return self.run_fwd()
 
   def fwd_text(self):
     """fwd's log so far."""
@@ -5326,6 +5358,201 @@ def scenario_orphan(b):
         park.get("orphan", 0) >= 6 and park.get("untracked", 0) == 0,
         park)
 
+# proxyrestart: `proxy to` HAProxy under load across fwd's restarts,
+# TLS by name to its `tls` frontend and HTTP in the clear to its `web`
+# one, both families (from 18f8015d on master, without the hold).
+PROXY_TLS_NAME = "www.proxied.example"
+PROXY_PLAIN_NAME = "www.plain.example"
+PROXY_TARGETS = {
+    "http": (PROXY_TLS_NAME, [f"{SERVER4}:443", f"[{SERVER6}]:443"]),
+    "plain": (PROXY_PLAIN_NAME, [f"{SERVER4}:80", f"[{SERVER6}]:80"]),
+}
+# What f-l7's counters say of a round.
+PROXY_COUNTERS = ("term_accepted", "term_proxied", "term_connect_failed",
+                  "term_reset", "term_deadline", "term_unverified")
+GW_LOAD = os.path.join(HERE, "l7", "gw_load.py")
+
+
+def gw_result(proc, timeout):
+  """gw_load.py's JSON, once it is done."""
+  out, _ = proc.communicate(timeout=timeout)
+  try:
+    return json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"error": out[-500:], "targets": {}}
+
+
+def proxy_load(b, seconds, held=0):
+  """gw_load.py from the client to HAProxy by `proxy to`, a process for
+  TLS and one for HTTP in the clear: {protocol: process}."""
+  procs = {}
+  for proto, (name, targets) in PROXY_TARGETS.items():
+    procs[proto] = b.client.popen(
+        [sys.executable, GW_LOAD, str(seconds), name] + targets +
+        ["--held", str(held), "--threads", "2", "--protocol", proto],
+        stdout=subprocess.PIPE, text=True)
+  return procs
+
+
+def proxy_results(procs, timeout):
+  """Every target's row, of both processes."""
+  rows = {}
+  for proc in procs.values():
+    rows.update(gw_result(proc, timeout).get("targets", {}))
+  return rows
+
+
+def handoffs(b):
+  """How many handoffs f-l7's log says it took."""
+  return b.l7_text().count("handoff taken")
+
+
+def proxy_restart_round(b, label, sig, gap, around=True, relayed=False):
+  """`proxy to` load across a restart of fwd by `sig`: the rows, what
+  f-l7 counted and how many connections reached the server straight.
+  `around`: no connection may reach the server around HAProxy (else
+  the number is said; "v4": no IPv4 one); `relayed`: the connections
+  held open carry bytes throughout. A connection refused or reset is
+  said, not failed: without the hold a new one waits for nobody."""
+  print(f"  {label}: fwd stopped by {signal.Signals(sig).name}, started "
+        f"again {gap} s later, under load")
+  n_srv = len(b.server_records())
+  load = proxy_load(b, 15 + gap, held=2)
+  time.sleep(3)
+  before = b.counters()
+  taken = handoffs(b)
+  t_stop = time.time()
+  up = b.restart_fwd(sig, gap)
+  t_up = time.time()
+  deadline = time.monotonic() + 15
+  while handoffs(b) == taken and time.monotonic() < deadline:
+    time.sleep(0.05)
+  t_taken = time.time()
+  rows = proxy_results(load, 60 + gap)
+  after = b.counters()
+  print(f"    fwd down {t_up - t_stop:.2f} s, f-l7 handed off again "
+        f"{t_taken - t_stop:.2f} s after the stop")
+  for target, r in rows.items():
+    gapped = ""
+    if r["first_fail"] is not None:
+      gapped = (f", failures from {r['first_fail'] - t_stop:+.2f} s to "
+                f"{r['last_fail'] - t_stop:+.2f} s after the stop")
+    print(f"    {target}: {r['counts']}, longest ok {r['max_ok_s']} s"
+          f"{gapped}; held {[h['end'] for h in r['held']]}")
+  grew = {k: after.get(k, 0) - before.get(k, 0) for k in PROXY_COUNTERS
+          if k in after}
+  print(f"    f-l7: {grew}")
+  # The server sees HAProxy (the DMZ server's address) and never a
+  # client: one that reached it straight went around the proxy.
+  recs = [x for x in b.server_records()[n_srv:]
+          if x.get("sni") == PROXY_TLS_NAME]
+  straight = [x for x in recs if x.get("peer") != DMZ_SERVER]
+  fam = {"v4": sum(1 for x in straight if ":" not in str(x.get("peer"))),
+         "v6": sum(1 for x in straight if ":" in str(x.get("peer")))}
+  print(f"    the server: {len(recs)} by HAProxy's TLS frontend, "
+        f"{len(straight)} of them from a client straight {fam}")
+  print(f"    BYPASS {label}: {len(straight)} {fam}")
+  if around == "v4":
+    check(f"{label}: not one IPv4 connection went around the proxy",
+          recs and fam["v4"] == 0, straight[:5])
+  elif around:
+    check(f"{label}: not one connection went around the proxy", recs and
+          not straight, straight[:5])
+  check(f"{label}: fwd started again and f-l7 took its handoff",
+        up and handoffs(b) > taken, (up, b.fwd_text()[-1500:]))
+  held = {t: r["held"] for t, r in rows.items()
+          if [h["end"] for h in r["held"]] != ["ok", "ok"]}
+  if relayed:
+    check(f"{label}: the connections relayed carried bytes throughout",
+          len(rows) == 4 and not held, held)
+  again = proxy_results(proxy_load(b, 0.5), 30)
+  check(f"{label}: served again after",
+        len(again) == 4 and all(r["failed"] == 0 and r["counts"].get("ok")
+                                for r in again.values()),
+        {t: r["counts"] for t, r in again.items()})
+  return rows, grew, straight
+
+
+def proxy_rounds(b, who, around, relayed):
+  """The clean restart and the crash, with `on_stop: keep`."""
+  for label, sig, gap in (("clean restart", signal.SIGTERM, 3.0),
+                          ("crash", signal.SIGKILL, 1.0)):
+    proxy_restart_round(b, f"{who}{label}", sig, gap, around=around,
+                        relayed=relayed and sig == signal.SIGTERM)
+
+
+def proxy_mixed(b, bundle):
+  """An fwd and an f-l7 of different versions (`--fwd-old`,
+  `--f-l7-old`): an old f-l7 with this fwd must not go around the
+  proxy; an old fwd's clean exit is its own, and only said."""
+  if b.args.f_l7_old:
+    print("  this fwd, the old f-l7")
+    new_l7 = b.args.f_l7
+    b.args.f_l7 = b.args.f_l7_old
+    try:
+      check("the old f-l7 takes the handoff", b.start_l7(),
+            b.l7_text()[-2000:])
+      proxy_rounds(b, "old f-l7, ", around=True, relayed=True)
+    finally:
+      b.args.f_l7 = new_l7
+    check("this f-l7 back", b.start_l7(), b.l7_text()[-2000:])
+  if b.args.fwd_old:
+    print("  the old fwd, this f-l7")
+    new_fwd = b.args.fwd
+    b.args.fwd = b.args.fwd_old
+    try:
+      check("the old fwd loads the proxy policy",
+            b.start_fwd(bundle, extra="on_stop: keep\n"),
+            b.fwd_text()[-2000:])
+      check("this f-l7 takes its handoff", b.start_l7(),
+            b.l7_text()[-2000:])
+      proxy_rounds(b, "old fwd, ", around=False, relayed=False)
+    finally:
+      b.args.fwd = new_fwd
+    check("this fwd back", b.start_fwd(bundle, extra="on_stop: keep\n"),
+          b.fwd_text()[-2000:])
+    check("and f-l7 takes its handoff", b.start_l7(), b.l7_text()[-2000:])
+
+
+def scenario_proxyrestart(b):
+  """`proxy to` across restarts of fwd, under load."""
+  print("proxyrestart: proxy to HAProxy under load across fwd restarts")
+  log = start_haproxy(b)
+  if log is None:
+    return
+  b.server.run("ip route replace 10.0.0.0/16 via 203.0.113.1")
+  bundle = b.compile(PROXY_POLICY, "proxyrestart")
+  check("fwd loads the proxy policy, on_stop: keep",
+        b.start_fwd(bundle, extra="on_stop: keep\n"), b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  rows = proxy_results(proxy_load(b, 2, held=1), 60)
+  check("the control: steady load, every connection answered",
+        len(rows) == 4 and all(
+            r["failed"] == 0 and r["counts"].get("ok", 0) > 0 and
+            [h["end"] for h in r["held"]] == ["ok"] for r in rows.values()),
+        {t: (r["counts"], r["fails"], r["held"]) for t, r in rows.items()})
+  proxy_rounds(b, "", around=not b.args.proxy_said,
+               relayed=not b.args.proxy_said)
+  # `on_stop: detach`, the appliance's default: the datapath comes off
+  # and IPv4 forwarding is lowered as fwd exits. IPv6 forwarding is
+  # left as it is (fwd owns net.ipv4.ip_forward alone), so an IPv6
+  # connection is forwarded unfiltered while fwd is away: said, not
+  # failed here, since it is not `proxy to`'s.
+  check("fwd loads the proxy policy, on_stop: detach",
+        b.start_fwd(bundle, extra="on_stop: detach\n"),
+        b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  proxy_restart_round(b, "detach, clean restart", signal.SIGTERM, 3.0,
+                      around=not b.args.proxy_said and "v4")
+  check("fwd back on on_stop: keep",
+        b.start_fwd(bundle, extra="on_stop: keep\n"), b.fwd_text()[-2000:])
+  check("and f-l7 takes its handoff", b.start_l7(), b.l7_text()[-2000:])
+  proxy_mixed(b, bundle)
+  b.server.run("ip route del 10.0.0.0/16")
+  # Back to the bench's own policy for the scenarios after.
+  use_policy(b, POLICY, "bundle")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -5364,6 +5591,7 @@ SCENARIOS = {
     "natmove": scenario_natmove,
     "churn": scenario_churn,
     "orphan": scenario_orphan,
+    "proxyrestart": scenario_proxyrestart,
 }
 EXTRA = {"debug": scenario_debug}
 
@@ -5375,6 +5603,16 @@ def main():
   ap.add_argument("--f-l7", dest="f_l7",
                   default=os.path.join(HERE, "../../build/f-l7"))
   ap.add_argument("--fwl-root", default=os.path.join(HERE, "../../fwl"))
+  ap.add_argument("--fwd-old", default=None,
+                  help="proxyrestart: an fwd of another version, run "
+                  "against this f-l7")
+  ap.add_argument("--f-l7-old", dest="f_l7_old", default=None,
+                  help="proxyrestart: an f-l7 of another version, run "
+                  "against this fwd")
+  ap.add_argument("--proxy-said", action="store_true",
+                  help="proxyrestart: say how many went around the "
+                  "proxy, failing nothing for it (a release from before "
+                  "the fix)")
   ap.add_argument("--only", nargs="*", default=None)
   ap.add_argument("--quic-python", default=sys.executable,
                   help="a Python with aioquic, for the quic scenario's "
@@ -5423,8 +5661,9 @@ def main():
   if os.readlink("/proc/self") != str(os.getpid()):
     print("FAIL: /proc is not this pid namespace's (--mount-proc)")
     return 1
-  for name in ("fwd", "f_l7", "fwl_root"):
-    setattr(args, name, os.path.abspath(getattr(args, name)))
+  for name in ("fwd", "f_l7", "fwl_root", "fwd_old", "f_l7_old"):
+    if getattr(args, name):
+      setattr(args, name, os.path.abspath(getattr(args, name)))
   b = Bench(args)
   try:
     b.up()
