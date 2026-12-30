@@ -158,6 +158,15 @@ struct Ipv6Options {
   /// so it takes effect without waiting for a reboot or a udev event.
   /// Empty disables the live push (what the unit tests want).
   std::string proc_sys_root = "/proc/sys";
+  /// fwd's kept `all.forwarding` (f/ipv6_forwarding.h,
+  /// `kIpv6ForwardingSavedPath`), there while fwd holds IPv6 forwarding
+  /// lowered because it is not filtering. While it is there, the live
+  /// push writes the configured `all.forwarding` into it, which is what
+  /// fwd gives back once it filters again: a configured 0 is not raised
+  /// to the value fwd kept, and a configured 1 is not written into the
+  /// kernel, where it would forward IPv6 with nothing filtering it.
+  /// Empty: fwd's file is not looked at (the unit tests).
+  std::string fwd_saved_path;
 };
 
 /// What an apply did.
@@ -170,6 +179,9 @@ struct Ipv6ApplyReport {
   /// Settings that could not be pushed live, with the reason. A
   /// stance that only half-applied says which half.
   std::vector<std::string> failed_live;
+  /// What was kept for fwd in `fwd_saved_path`, in words; empty when
+  /// fwd was not holding IPv6 forwarding lowered.
+  std::string fwd_saved;
 };
 
 /// generate -> write -> push live. Never silently partial: anything

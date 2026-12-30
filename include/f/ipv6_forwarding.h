@@ -107,7 +107,11 @@ struct Ipv6Forwarding {
 
   /// Give back the saved value and forget it. Only while `all` is
   /// still 0: something else that raised it since has said what it
-  /// wants, and fd does not undo that.
+  /// wants, and fd does not undo that. A 0 written since cannot be
+  /// told from fd's own lowering, so the configuration's value comes
+  /// by the file: `f-sysconf apply` writes it there while the file is
+  /// there (f/sysconfig/ipv6.h, `Ipv6Options::fwd_saved_path`), and a
+  /// saved 0 gives back nothing.
   auto Restore(std::string_view why) -> void;
 
   /// The value kept in `saved_path`, if any.

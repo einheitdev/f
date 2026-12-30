@@ -241,7 +241,9 @@ def main():
            "--ipv6-sysctl", sysctl_path,
            "--dnsmasq-conf", os.path.join(work, "dnsmasq.conf"),
            "--networkd-dir", os.path.join(work, "networkd"),
-           "--proc-sys", "/proc/sys"]
+           "--proc-sys", "/proc/sys",
+           # Not the host's: /run is not this namespace's own.
+           "--fwd-ipv6-saved", os.path.join(work, "ipv6-forwarding")]
     return run("ip netns exec %s %s"
                % (APPLIANCE_NS, " ".join(cmd + list(extra))))
 

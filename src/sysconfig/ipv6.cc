@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -321,7 +322,44 @@ auto ApplyIpv6(const SystemConfig& cfg, const Ipv6Options& opts)
         std::format("{}={}", dotted, value));
   };
 
-  poke("net.ipv6.conf.all.forwarding", plan.forwarding ? "1" : "0");
+  // While fwd holds IPv6 forwarding lowered (its file is there), what
+  // it gives back once it filters again is the configuration's value,
+  // so that value goes into the file: fwd cannot tell a configured 0
+  // from its own lowering, and would raise it again at its next start.
+  // A 1 does not go into the kernel, where it would forward IPv6 with
+  // nothing filtering it; a 0 does, being safe whatever raised it.
+  const std::string all = plan.forwarding ? "1" : "0";
+  std::error_code ec;
+  if (!opts.fwd_saved_path.empty() &&
+      std::filesystem::exists(opts.fwd_saved_path, ec)) {
+    std::string tmp = opts.fwd_saved_path + ".tmp";
+    bool kept = false;
+    {
+      std::ofstream out(tmp, std::ios::trunc);
+      out << all << "\n";
+      out.close();
+      kept = static_cast<bool>(out);
+    }
+    if (kept) {
+      std::filesystem::rename(tmp, opts.fwd_saved_path, ec);
+      kept = !ec;
+    }
+    if (kept) {
+      report.fwd_saved = std::format(
+          "net.ipv6.conf.all.forwarding={} kept in {}: fwd is not "
+          "filtering, and gives it back once it is",
+          all, opts.fwd_saved_path);
+    } else {
+      std::filesystem::remove(tmp, ec);
+      report.failed_live.push_back(std::format(
+          "net.ipv6.conf.all.forwarding={} (could not be kept in {}, "
+          "which fwd gives back once it filters again)",
+          all, opts.fwd_saved_path));
+    }
+    if (!plan.forwarding) poke("net.ipv6.conf.all.forwarding", all);
+  } else {
+    poke("net.ipv6.conf.all.forwarding", all);
+  }
   if (plan.host_wide_defaults) {
     poke("net.ipv6.conf.default.accept_ra", "0");
     poke("net.ipv6.conf.default.autoconf", "0");

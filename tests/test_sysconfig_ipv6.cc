@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -565,6 +566,133 @@ TEST(Ipv6ApplyTest, ASettingThatCouldNotBePushedIsNamed) {
     }
   }
   EXPECT_TRUE(names_wan0);
+}
+
+// -- fwd's kept IPv6 forwarding ----------------------------------------
+
+// A zone that asks for IPv6, so that the configuration's
+// `all.forwarding` is 1.
+constexpr const char* kRaShape = R"YAML(
+zones:
+  testnet:
+    ipv6: ra
+interfaces:
+  lan0:
+    mac: "52:54:00:aa:bb:02"
+    address: 10.10.0.1/24
+    address6: fd00:10:10::1/64
+    zone: testnet
+services:
+  dhcp:
+    - zone: testnet
+      range: 10.10.0.100-10.10.0.200
+)YAML";
+
+auto ReadAll(const std::string& path) -> std::string {
+  std::ifstream in(path);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+auto Contains(const std::vector<std::string>& v, const std::string& s)
+    -> bool {
+  return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+// The 0.18.4 defect: fwd stopped with `on_stop: detach` lowered
+// `all.forwarding` from 1 and kept the 1; the zone is then set to
+// `ipv6: off` and applied. The configuration's 0 is what fwd's next
+// start gives back, not the 1 it kept.
+TEST(Ipv6ApplyFwdSavedTest, AConfiguredZeroReplacesFwdsKeptValue) {
+  TempDir dir;
+  Ipv6Options opts;
+  opts.sysctl_path = dir.File("10-f-ipv6.conf");
+  opts.proc_sys_root = dir.File("fakeproc");
+  auto all = dir.Write("fakeproc/net/ipv6/conf/all/forwarding", "0\n");
+  opts.fwd_saved_path = dir.Write("run/ipv6-forwarding", "1\n");
+
+  auto report = ApplyIpv6(MustParse(kOfficeShape), opts);
+  ASSERT_TRUE(report.has_value()) << (report ? "" : report.error());
+  EXPECT_EQ(ReadAll(opts.fwd_saved_path), "0\n");
+  EXPECT_FALSE(std::filesystem::exists(opts.fwd_saved_path + ".tmp"));
+  // A 0 is written live as well: it is safe whatever raised `all`.
+  EXPECT_EQ(ReadAll(all), "0");
+  EXPECT_TRUE(Contains(report->applied_live,
+                       "net.ipv6.conf.all.forwarding=0"));
+  EXPECT_NE(report->fwd_saved.find("forwarding=0 kept in"),
+            std::string::npos)
+      << report->fwd_saved;
+}
+
+// While fwd holds IPv6 forwarding lowered, a configured 1 is not
+// written into the kernel, where it would forward IPv6 with nothing
+// filtering it: it is what fwd gives back once it filters again.
+TEST(Ipv6ApplyFwdSavedTest, AConfiguredOneGoesToFwdNotTheKernel) {
+  TempDir dir;
+  Ipv6Options opts;
+  opts.sysctl_path = dir.File("10-f-ipv6.conf");
+  opts.proc_sys_root = dir.File("fakeproc");
+  auto all = dir.Write("fakeproc/net/ipv6/conf/all/forwarding", "0\n");
+  auto lan0 =
+      dir.Write("fakeproc/net/ipv6/conf/lan0/forwarding", "0\n");
+  opts.fwd_saved_path = dir.Write("run/ipv6-forwarding", "1\n");
+
+  auto report = ApplyIpv6(MustParse(kRaShape), opts);
+  ASSERT_TRUE(report.has_value()) << (report ? "" : report.error());
+  EXPECT_EQ(ReadAll(all), "0\n");
+  EXPECT_EQ(ReadAll(opts.fwd_saved_path), "1\n");
+  EXPECT_FALSE(std::filesystem::exists(opts.fwd_saved_path + ".tmp"));
+  for (const auto& a : report->applied_live) {
+    EXPECT_EQ(a.find("all.forwarding"), std::string::npos) << a;
+  }
+  // The port's own value is the configuration's as before: it does not
+  // gate forwarding, `all` does.
+  EXPECT_EQ(ReadAll(lan0), "1");
+  EXPECT_NE(report->fwd_saved.find("kept in"), std::string::npos)
+      << report->fwd_saved;
+}
+
+// With no kept value fwd is filtering (or not there at all), and the
+// configured value goes into the kernel as it always did.
+TEST(Ipv6ApplyFwdSavedTest, NoKeptValueIsTheLivePushAsBefore) {
+  TempDir dir;
+  Ipv6Options opts;
+  opts.sysctl_path = dir.File("10-f-ipv6.conf");
+  opts.proc_sys_root = dir.File("fakeproc");
+  auto all = dir.Write("fakeproc/net/ipv6/conf/all/forwarding", "0\n");
+  opts.fwd_saved_path = dir.File("run/ipv6-forwarding");
+
+  auto report = ApplyIpv6(MustParse(kRaShape), opts);
+  ASSERT_TRUE(report.has_value()) << (report ? "" : report.error());
+  EXPECT_EQ(ReadAll(all), "1");
+  EXPECT_FALSE(std::filesystem::exists(opts.fwd_saved_path));
+  EXPECT_TRUE(report->fwd_saved.empty()) << report->fwd_saved;
+}
+
+// A value that cannot be kept for fwd is said, and the apply is not
+// reported as whole: fwd's next start would give back the old one.
+TEST(Ipv6ApplyFwdSavedTest, AValueThatCannotBeKeptIsNamed) {
+  TempDir dir;
+  Ipv6Options opts;
+  opts.sysctl_path = dir.File("10-f-ipv6.conf");
+  opts.proc_sys_root = dir.File("fakeproc");
+  dir.Write("fakeproc/net/ipv6/conf/all/forwarding", "0\n");
+  // A non-empty directory where the file is: nothing can be renamed
+  // over it, as nothing can be written in a directory that is not
+  // writable.
+  opts.fwd_saved_path = dir.File("run/ipv6-forwarding");
+  dir.Write("run/ipv6-forwarding/x", "");
+
+  auto report = ApplyIpv6(MustParse(kOfficeShape), opts);
+  ASSERT_TRUE(report.has_value()) << (report ? "" : report.error());
+  bool named = false;
+  for (const auto& f : report->failed_live) {
+    if (f.find("could not be kept in") != std::string::npos) named = true;
+  }
+  EXPECT_TRUE(named);
+  EXPECT_TRUE(report->fwd_saved.empty());
+  EXPECT_FALSE(std::filesystem::exists(opts.fwd_saved_path + ".tmp"));
 }
 
 }  // namespace
