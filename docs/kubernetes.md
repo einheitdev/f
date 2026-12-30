@@ -996,6 +996,7 @@ Deleting the CRDs, which `kubectl f uninstall` without `--keep-crds` and `kubect
 After the removal:
 
 - `net.ipv4.ip_forward` is lowered. The next CNI or the node's own configuration raises it; on a bare node, `sysctl -w net.ipv4.ip_forward=1`.
+- `net.ipv6.conf.all.forwarding` is as it was before `fd` lowered it (`fd` lowers it while it is not filtering and gives it back, at an uninstall once everything is detached).
 - Running pods keep f's veths and addresses, now unpoliced, until they are recreated. Recreate them (`kubectl rollout restart`, or drain each node) once the next CNI is installed.
 - **Without kube-proxy, Services stop at once**, and the cluster's DNS with them (it is a Service): f was what translated them, and nothing does until the next CNI or a kube-proxy runs. A pod that resolves a name gets `bad address` from the moment f's pods go. `kubectl f uninstall` says so when it finds no kube-proxy (*since 0.14*). Install the next CNI right after, or keep kube-proxy running through the switch.
 - f's pins under `/sys/fs/bpf/f` go at the next reboot (`rm -rf /sys/fs/bpf/f` removes them now). `/var/lib/f` (identities, the policy history) is left.

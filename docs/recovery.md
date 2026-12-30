@@ -489,6 +489,8 @@ $ einheit-f show status | grep -i forwarding
 
 **This box fails closed: it routes only while it is filtering.** `fd` owns `net.ipv4.ip_forward`: it lowers it on the way in, raises it once a compiled bundle is attached to at least one interface, and lowers it again when it stops, when an attach leaves nothing in the packet path, and when it is killed. The generated `/etc/sysctl.d/10-f-forwarding.conf` sets it to `0` and is only the boot-time floor.
 
+IPv6 goes with it. `net.ipv6.conf.all.forwarding` is the system configuration's, and `fd` lowers it wherever it lowers `ip_forward` (not after a kill: the XDP programs a killed `fd` leaves go on filtering), keeps what it was in `/run/f/ipv6-forwarding`, and gives it back once it is filtering again. Each port's own `forwarding` stays as the configuration set it, so a stopped `fd` changes no port's router behaviour. A stopped box with `all.forwarding` at 0 and `/run/f/ipv6-forwarding` present is this, not a fault: `systemctl start fd` gives it back. `fctl status` shows both under `route.ipv6_forwarding`.
+
 That is a deliberate reversal of an earlier decision, and knowing why saves you the wrong fix. A box whose bundle had been removed used to refuse to start `fd` (correctly and loudly) and go on routing anyway, unfiltered and un-NATed, because the sysctl had been written once at provisioning time and reapplied every boot. An unsolicited inbound connection the healthy box refused with zero frames on the inside wire completed end to end. **A box that does not forward is a fault you can see; a box that forwards unfiltered is one you cannot.**
 
 **So do not set the sysctl by hand.** What each row means:
