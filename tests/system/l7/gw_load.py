@@ -2,12 +2,13 @@
 """Steady TLS load on Gateway listeners, for `test_l7_gateway.py gwapi`.
 
   gw_load.py <seconds> <sni> <target>... [--threads N] [--held N]
-             [--timeout S] [--protocol http|echo] [--pause S]
+             [--timeout S] [--protocol http|echo|plain] [--pause S]
 
 Each target (`addr:port`, `[addr6]:port`) gets N threads that open one
 connection after another for <seconds> (--pause seconds between
-them, none by default): a TLS handshake naming <sni>, a
-request, the whole answer read; `ok` is an answer that names the SNI.
+them, none by default): a TLS handshake naming <sni> (no TLS with
+`plain`), a request, the whole answer read; `ok` is an answer that
+names the SNI.
 Beside them, --held connections per target are opened first and kept
 for the whole run, carrying bytes both ways across whatever happens
 meanwhile, and answered at its end. The servers it speaks to:
@@ -18,6 +19,11 @@ meanwhile, and answered at its end. The servers it speaks to:
   echo  kind_gateway.py's backends: `ping`, the answer's second word
         the name. Held: `hold`, then a byte every quarter second, each
         echoed.
+  plain HTTP in the clear to HAProxy's `web` frontend
+        (test_l7_gateway.py's `proxy to`): a request whose Host is
+        <sni>, the answer says `authority=<sni>`. Held: a keep-alive
+        request every quarter second, each answered, the last one
+        closing.
 
 Prints JSON: per target, how many connections ended how, the first and
 last failures with their times (time.time(), so the caller can set
@@ -65,8 +71,9 @@ def context():
   ctx.verify_mode = ssl.CERT_NONE
   return ctx
 
-def connect(target, sni, timeout):
-  """A TLS connection to `target` naming `sni`."""
+def connect(target, sni, timeout, tls=True):
+  """A TLS connection to `target` naming `sni` (a TCP one without
+  `tls`)."""
   fam, addr, port = split(target)
   s = socket.socket(fam, socket.SOCK_STREAM)
   s.settimeout(timeout)
@@ -76,6 +83,8 @@ def connect(target, sni, timeout):
     except (socket.timeout, TimeoutError) as exc:
       # No handshake at all, told apart from an answer that never came.
       raise ConnectTimeout() from exc
+    if not tls:
+      return s
     return context().wrap_socket(s, server_hostname=sni)
   except BaseException:
     s.close()
@@ -94,13 +103,50 @@ def answered(protocol, sni, got):
   if protocol == "echo":
     words = got.decode(errors="replace").split()
     return len(words) > 1 and words[1] == sni
+  if protocol == "plain":
+    return f"authority={sni}".encode() in got
   return f"sni={sni}".encode() in got
+
+def request(protocol, sni, held=None):
+  """A connection's one request; for a held `plain` one, `held` is
+  "next" (kept alive) or "last" (closing)."""
+  if protocol == "echo":
+    return b"ping"
+  if protocol == "plain":
+    version, close = "1.0", ""
+    if held is not None:
+      version = "1.1"
+      close = "Connection: close\r\n" if held == "last" else ""
+    return (f"GET / HTTP/{version}\r\nHost: {sni}\r\n{close}\r\n"
+            .encode())
+  return b"GET / HTTP/1.0\r\n\r\n"
+
+def read_response(t):
+  """One HTTP response of a keep-alive connection: head and body."""
+  got = b""
+  while b"\r\n\r\n" not in got:
+    chunk = t.recv(4096)
+    if not chunk:
+      raise EOFError
+    got += chunk
+  head, _, body = got.partition(b"\r\n\r\n")
+  length = 0
+  for line in head.split(b"\r\n")[1:]:
+    name, _, value = line.partition(b":")
+    if name.strip().lower() == b"content-length":
+      length = int(value.strip())
+  while len(body) < length:
+    chunk = t.recv(4096)
+    if not chunk:
+      raise EOFError
+    body += chunk
+  return head + b"\r\n\r\n" + body
 
 def one(target, sni, timeout, protocol="http"):
   """One connection: its outcome."""
-  t = connect(target, sni, timeout)
+  t = connect(target, sni, timeout, tls=protocol != "plain")
   try:
-    t.sendall(b"ping" if protocol == "echo" else b"GET / HTTP/1.0\r\n\r\n")
+    t.sendall(request(protocol, sni))
     got = read_all(t)
   finally:
     t.close()
@@ -137,13 +183,20 @@ class Load:
     word = "ok"
     when = None
     echo = self.args.protocol == "echo"
+    plain = self.args.protocol == "plain"
+    sni = self.args.sni
     try:
-      t.sendall(b"hold" if echo else b"GET / HTTP/1.0\r\n")
+      if not plain:
+        t.sendall(b"hold" if echo else b"GET / HTTP/1.0\r\n")
       n = 0
       while time.time() < self.end:
         if echo:
           t.sendall(b"x")
           if t.recv(1) != b"x":
+            raise EOFError
+        elif plain:
+          t.sendall(request("plain", sni, "next"))
+          if not answered("plain", sni, read_response(t)):
             raise EOFError
         else:
           t.sendall(f"X-Held: {n}\r\n".encode())
@@ -151,6 +204,8 @@ class Load:
         time.sleep(TICK)
       if echo:
         t.sendall(b"end")
+      elif plain:
+        t.sendall(request("plain", sni, "last"))
       else:
         t.sendall(b"\r\n")
       got = read_all(t)
@@ -168,8 +223,9 @@ class Load:
     for target in self.args.targets:
       for _ in range(self.args.held):
         try:
-          keep.append((target, connect(target, self.args.sni,
-                                       self.args.timeout)))
+          keep.append((target, connect(
+              target, self.args.sni, self.args.timeout,
+              tls=self.args.protocol != "plain")))
         except Exception as exc:  # noqa: BLE001
           self.held[target].append({"end": "open:" + outcome(exc),
                                     "at": time.time()})
@@ -212,7 +268,8 @@ def main():
   ap.add_argument("--threads", type=int, default=2)
   ap.add_argument("--held", type=int, default=0)
   ap.add_argument("--timeout", type=float, default=30.0)
-  ap.add_argument("--protocol", choices=("http", "echo"), default="http")
+  ap.add_argument("--protocol", choices=("http", "echo", "plain"),
+                  default="http")
   ap.add_argument("--pause", type=float, default=0.0)
   args = ap.parse_args()
   load = Load(args)
