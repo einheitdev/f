@@ -397,15 +397,63 @@ void L7Host::DropPeer() {
   // `proxy to`: a connection the listeners took and f-l7 never
   // accepted would wait for an f-l7 that may not come; reset it now.
   // One that comes later queues for the next f-l7, until the heartbeat
-  // goes stale and the datapath drops the SYN (fail closed).
+  // goes stale and the datapath drops the SYN (fail closed). Not as fwd
+  // exits with an f-l7 that holds them, which accepts what they queued
+  // once the next fwd's handoff comes.
+  bool left = release_term_ && peer_holds_ && hold_sent_link_;
+  peer_holds_ = false;
+  hold_sent_ = false;
+  hold_sent_link_ = false;
+  if (left) {
+    spdlog::info("f-l7: the proxy listeners left to f-l7, which holds "
+                 "them until the next fwd");
+    return;
+  }
   for (const auto* v : {&listeners_.v4, &listeners_.v6}) {
     drained_ += DrainListeners(*v);
   }
 }
 
+void L7Host::SendProxyHold() {
+  if (peer_fd_ < 0 || !peer_holds_) {
+    return;
+  }
+  int link = lookup_.LinkFd();
+  if (hold_sent_ && hold_sent_gen_ == lookup_.Generation()) {
+    return;
+  }
+  std::vector<l7::NamedFd> fds;
+  if (link >= 0) {
+    fds.push_back({std::string(l7::kFdLookupLink), link});
+  }
+  nlohmann::json doc = {{"update", std::string(l7::kUpdateProxyHold)},
+                        {"v", l7::kProxyHoldVersion}};
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
+  int flags = ::fcntl(peer_fd_, F_GETFL);
+  ::fcntl(peer_fd_, F_SETFL, flags & ~O_NONBLOCK);
+  auto sent = l7::SendHandoff(peer_fd_, std::move(doc), fds);
+  ::fcntl(peer_fd_, F_SETFL, flags);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+  if (!sent) {
+    spdlog::warn("f-l7: the proxy hold not sent: {}", sent.error());
+    return;
+  }
+  hold_sent_ = true;
+  hold_sent_link_ = link >= 0;
+  hold_sent_gen_ = lookup_.Generation();
+  spdlog::info("f-l7: {}", link >= 0
+                               ? "handed the sk_lookup link, to hold the "
+                                 "proxy listeners while fwd is away"
+                               : "no sk_lookup link to hold");
+}
+
 void L7Host::StopTerminate() {
   lookup_.Close();
-  routes_.Remove();
+  // fwd exiting with its datapath kept: the routes stay, as a SIGKILL
+  // leaves them, so a terminated flow's packets stay the box's own.
+  if (!release_term_) {
+    routes_.Remove();
+  }
   listeners_.Close();
   terminating_ = false;
 }
@@ -607,6 +655,7 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   }
   OfferTerminate(bundle, bundle_dir);
   SendOffer();
+  SendProxyHold();
 }
 
 void L7Host::OfferRelabel(const ZoneBundleHandles& bundle,
@@ -886,7 +935,9 @@ void L7Host::OnPeer() {
       return;
     }
     if (l7::IsHello(h->doc)) {
+      peer_holds_ = l7::HelloHoldsProxy(h->doc);
       gateway_.Hello(std::move(*h), MonoNs());
+      SendProxyHold();
       return;
     }
     h->CloseAll();
@@ -1093,7 +1144,8 @@ auto L7Host::Status() const -> nlohmann::json {
             {"broker_refused_transparent", broker_.RefusedProxy()},
             {"transparent_rules", routes_.Proxies().size()},
             {"broker_refused", broker_.Refused()},
-            {"drained", drained_}}},
+            {"drained", drained_},
+            {"held_by_l7", peer_holds_ && hold_sent_link_}}},
           {"gateway", gateway_.Status()},
           {"socket", settings_.socket},
           {"last_error", last_error_}};

@@ -43,6 +43,17 @@
 /// passed on as a reset of the other. Every socket f-l7 holds dies with
 /// it: a restart resets (or closes) every terminated connection; new
 /// ones queue in fwd's listeners meanwhile.
+///
+/// fwd's restart is not f-l7's: where the fwd that went handed f-l7 its
+/// sk_lookup link (so the kernel goes on sending terminated SYNs to the
+/// listeners while no fwd runs), the terminator holds (`Hold`): the
+/// listeners accepted on by none, the kernel queueing what comes, and a
+/// connection whose far leg is due, or was being asked as the broker
+/// went, waiting with its bytes for the next fwd's broker. That one's
+/// handoff decides it again by the ruleset then in force (`Rebind`),
+/// and its new listeners replace the old, which are accepted on for a
+/// while yet (`Drain`) for what they queued. The relay goes on
+/// throughout.
 #ifndef INCLUDE_F_L7_TERMINATE_H_
 #define INCLUDE_F_L7_TERMINATE_H_
 
@@ -151,6 +162,13 @@ struct TermLimits {
   /// reset after): what an fwd started again, the kubelet's back-off
   /// included, may take.
   uint64_t gateway_hold_ns = 60'000'000'000;
+  /// How long a terminated connection whose far leg is due waits for
+  /// the next fwd's broker while fwd is away (`Hold`; reset after).
+  uint64_t proxy_hold_ns = 60'000'000'000;
+  /// How long the listeners of an fwd that went are accepted on after
+  /// the next one's handoff (`Drain`): a handshake the kernel had begun
+  /// on one completes into its queue for a while yet.
+  uint64_t drain_ns = 5'000'000'000;
 };
 
 class Terminator {
@@ -175,10 +193,36 @@ class Terminator {
 
   /// The listeners to accept on (-1: none of that family), borrowed,
   /// and what the connections are checked and dialled by. The
-  /// connections held are kept. Only while nothing else calls this
-  /// terminator.
+  /// connections held are kept; with a dialer, those that waited for
+  /// one (`Hold`) are decided again by the ruleset in force now, from
+  /// the bytes they sent, and their legs asked of it. Only while
+  /// nothing else calls this terminator.
   void Rebind(int listen4, int listen6, CtMaps maps, Dialer* dialer,
               DropSink* drops);
+
+  /// Whether a far leg asked as the broker went (`BrokerGone`) waits
+  /// for the next fwd's (`Hold`) rather than being reset: true once the
+  /// fwd in force handed f-l7 what keeps its listeners served while it
+  /// is away. False (the default) is the terminator as before it.
+  void SetHoldable(bool holdable) { holdable_ = holdable; }
+  /// fwd went, and `SetHoldable`: the listeners are kept and accepted
+  /// on by none (the kernel queues new connections), and a connection
+  /// whose far leg is due waits, its bytes kept and nothing more read,
+  /// for the next `Rebind` with a dialer, or for `proxy_hold_ns`, when
+  /// it is reset. The connections relayed go on.
+  void Hold();
+  /// No fwd came back in time: what waits is reset, and the listeners
+  /// are accepted on again with no broker, so a new connection's leg
+  /// fails as it did before `Hold`.
+  void Unhold();
+  /// The listeners of an fwd that went, owned from here: accepted on
+  /// (their connections admitted as any other's) for `drain_ns`, then
+  /// closed.
+  void Drain(const std::vector<int>& listeners);
+  /// Terminated connections waiting for a broker now (`Hold`).
+  [[nodiscard]] auto ProxyWaiting() const -> size_t;
+  /// Listeners of an fwd that went still accepted on (`Drain`).
+  [[nodiscard]] auto Draining() const -> size_t { return drain_.size(); }
 
   /// Gateway API passthrough (f/l7/gateway.h): the Gateway listeners
   /// to accept on (replacing those before), the routes their
@@ -215,8 +259,15 @@ class Terminator {
   [[nodiscard]] auto Connections() const -> size_t { return conns_.size(); }
 
  private:
-  /// kAwait: a Gateway connection read and waiting for a dialer (above).
+  /// kAwait: a Gateway connection read and waiting for a dialer, or a
+  /// terminated one waiting for a broker (above).
   enum class Phase : uint8_t { kPeek, kConnecting, kRelay, kAwait };
+
+  /// A listener of an fwd that went (`Drain`), and until when.
+  struct Drained {
+    int fd = -1;
+    uint64_t until_ns = 0;
+  };
 
   struct Conn {
     uint64_t id = 0;
@@ -256,6 +307,21 @@ class Terminator {
   void DecideGateway(Conn& c, bool deadline, uint64_t now);
   /// A Gateway connection to wait for a dialer (above).
   void AwaitDialer(Conn& c, uint64_t now);
+  /// A terminated connection to wait for a broker (`Hold`).
+  void AwaitLeg(Conn& c, uint64_t now);
+  /// A terminated connection that waited, decided again by the ruleset
+  /// in force now (`Rebind`).
+  void Redecide(Conn& c, uint64_t now);
+  /// Whether `early` is acted on before any byte (`Admit`): a decision
+  /// by the tuple alone, or to a transparent proxy, which takes no
+  /// header to wait for a name for.
+  [[nodiscard]] static auto ActsAtOnce(const Decision& early,
+                                       const ZoneRules& zone,
+                                       const Policy& policy) -> bool;
+  /// The listeners `listen4_` and `listen6_` in the epoll set, or out.
+  void Listening(bool on);
+  /// `drain_` in the epoll set again, by their index now.
+  void WatchDrains();
   void OnClient(Conn& c, uint32_t events, uint64_t now);
   void OnUp(Conn& c, uint32_t events, uint64_t now);
   void ReadHead(Conn& c, uint64_t now);
@@ -294,6 +360,10 @@ class Terminator {
   CtMaps maps_;
   Dialer* dialer_ = nullptr;
   DropSink* drops_ = nullptr;
+  bool listening_ = false;
+  bool holdable_ = false;
+  bool holding_ = false;
+  std::vector<Drained> drain_;
   std::vector<GatewayListen> gw_listen_;
   std::shared_ptr<const GatewayConfig> gw_;
   Dialer* gw_dialer_ = nullptr;

@@ -201,6 +201,14 @@ class L7Host {
   /// what they queued, for the f-l7 that holds them and the next fwd
   /// (`L7Gateway::Release`). Before `Stop`.
   void ReleaseGateway() { gateway_.Release(); }
+  /// fwd exiting with its datapath kept (`on_stop: keep`): `proxy to`'s
+  /// policy routes are left in place, as a SIGKILL leaves them (a
+  /// terminated flow's packets otherwise go on as forwarded ones,
+  /// around the proxy), and where the connected f-l7 holds the
+  /// listeners across fwd's restart (it was handed the sk_lookup link,
+  /// f/l7/handoff.h's `kUpdateProxyHold`) what they queued is left for
+  /// it, not reset. Before `Stop`.
+  void ReleaseTerminate() { release_term_ = true; }
   /// Every datagram waiting (f/l7/report.h): drop events decoded into
   /// `out`, f-l7's report and the names of decided flows kept here.
   /// `now_ns` (CLOCK_MONOTONIC) is when a report counts as received.
@@ -286,6 +294,9 @@ class L7Host {
 
  private:
   void SendOffer();
+  /// To an f-l7 whose hello said it holds (`HelloHoldsProxy`): the
+  /// sk_lookup link, or none, whenever it is not the one sent last.
+  void SendProxyHold();
   void DropPeer();
   /// What f-l7 says it refused, from `before` to `now` (its "FL7T"
   /// `refused`, f/l7/refusal.h): logged once, and kept as the last
@@ -321,6 +332,15 @@ class L7Host {
   int peer_broker_fd_ = -1;
   bool terminating_ = false;
   uint64_t drained_ = 0;
+  /// The connected f-l7's hello said it holds (`SendProxyHold`); the
+  /// link generation sent it (`L7Lookup::Generation`), whether that
+  /// carried a link, and whether one was sent at all.
+  bool peer_holds_ = false;
+  bool hold_sent_ = false;
+  bool hold_sent_link_ = false;
+  uint64_t hold_sent_gen_ = 0;
+  /// `ReleaseTerminate` was called.
+  bool release_term_ = false;
   LinkWatch links_;
   GuardAttacherFactory guard_factory_ = MakeBpfGuardAttacher;
   RelabelLoader relabel_loader_ = LoadBpfRelabel;

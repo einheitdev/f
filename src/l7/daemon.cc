@@ -209,6 +209,9 @@ auto CounterValues(const Counters& c)
       {"gw_deadline", v(c.gw_deadline)},
       {"gw_held", v(c.gw_held)},
       {"gw_hold_expired", v(c.gw_hold_expired)},
+      {"term_held", v(c.term_held)},
+      {"term_hold_expired", v(c.term_hold_expired)},
+      {"term_drained", v(c.term_drained)},
   };
 }
 

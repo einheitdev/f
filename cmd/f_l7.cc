@@ -152,6 +152,28 @@ auto ListenersOf(const f::l7::Handoff& h) -> std::vector<ListenPair> {
   }
 }
 
+/// Every worker's listeners `h` carries, taken out of it (owned by the
+/// caller, `h` closing none of them), by worker.
+auto TakeListeners(f::l7::Handoff* h) -> std::vector<std::vector<int>> {
+  std::vector<std::vector<int>> out;
+  for (const auto& p : ListenersOf(*h)) {
+    std::vector<int> fds;
+    for (int fd : {p.v4, p.v6}) {
+      if (fd >= 0) {
+        fds.push_back(fd);
+      }
+    }
+    out.push_back(std::move(fds));
+  }
+  for (auto& f : h->fds) {
+    if (f.name.starts_with(f::l7::kFdListen4) ||
+        f.name.starts_with(f::l7::kFdListen6)) {
+      f.fd = -1;
+    }
+  }
+  return out;
+}
+
 class Service : public f::l7::Intake::Host {
  public:
   Service(f::l7::Limits limits, f::l7::TermLimits term_limits,
@@ -176,6 +198,11 @@ class Service : public f::l7::Intake::Host {
     StopWorkers();
     StopTerms();
     StopGateway();
+    for (int fd : {proxy_link_, held_link_}) {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
   }
 
   /// Takes a handoff: the policy, and the maps and sockets.
@@ -254,6 +281,12 @@ class Service : public f::l7::Intake::Host {
     // `proxy to`: the terminators keep the connections they hold, and
     // take this handoff's listeners and broker.
     StopTerms();
+    // Held across fwd's restart: the listeners of the fwd that went
+    // are drained of what they queued, by these terminators.
+    std::vector<std::vector<int>> drains;
+    if (held_link_ >= 0 && held_) {
+      drains = TakeListeners(&held_->handoff);
+    }
     auto pairs = ListenersOf(h);
     next->broker = std::make_unique<f::l7::FdBroker>(h.Fd(f::l7::kFdBroker));
     next->dialer = std::make_unique<f::l7::KernelDialer>(
@@ -261,9 +294,18 @@ class Service : public f::l7::Intake::Host {
     while (terms_.size() < pairs.size()) {
       terms_.push_back(std::make_unique<TermSlot>(&shared_, term_limits_));
     }
+    while (terms_.size() < drains.size()) {
+      terms_.push_back(std::make_unique<TermSlot>(&shared_, term_limits_));
+    }
     for (size_t i = 0; i < terms_.size(); ++i) {
       ListenPair p = i < pairs.size() ? pairs[i] : ListenPair{};
+      terms_[i]->term.SetHoldable(proxy_link_ >= 0);
+      // What waited for a broker is decided again by the ruleset just
+      // taken, its legs asked of this one.
       terms_[i]->term.Rebind(p.v4, p.v6, maps, next->dialer.get(), &drops_);
+      if (i < drains.size()) {
+        terms_[i]->term.Drain(drains[i]);
+      }
     }
     {
       std::lock_guard lock(cfg_mu_);
@@ -273,6 +315,17 @@ class Service : public f::l7::Intake::Host {
     held_ = std::move(next);
     if (old) {
       old->handoff.CloseAll();
+    }
+    if (held_link_ >= 0) {
+      // The program of the fwd that went off: new connections go to
+      // this one's listeners.
+      ::close(held_link_);
+      held_link_ = -1;
+      spdlog::info("proxy to: the next fwd's handoff {} ms after the one "
+                   "before went; the listeners held drained for {} ms",
+                   (NowNs() - proxy_hold_since_) / kNsPerMs,
+                   term_limits_.drain_ns / kNsPerMs);
+      proxy_hold_since_ = 0;
     }
     if (!StartWorkers()) {
       taken_.store(false);
@@ -352,6 +405,94 @@ class Service : public f::l7::Intake::Host {
     }
   }
 
+  /// A proxy-hold update (f/l7/handoff.h's `kUpdateProxyHold`): the
+  /// sk_lookup link of the fwd in force, kept so that its program goes
+  /// on sending terminated SYNs to the listeners if fwd goes (or none:
+  /// nothing kept, and fwd's going is as before).
+  void ProxyHold(f::l7::Handoff h) {
+    int link = -1;
+    for (auto& f : h.fds) {
+      if (f.name == f::l7::kFdLookupLink && link < 0) {
+        link = f.fd;
+        f.fd = -1;
+      }
+    }
+    h.CloseAll();
+    if (proxy_link_ >= 0) {
+      ::close(proxy_link_);
+    }
+    proxy_link_ = link;
+    StopTerms();
+    for (auto& t : terms_) {
+      t->term.SetHoldable(link >= 0);
+    }
+    StartTerms();
+    spdlog::info("proxy to: {}",
+                 link >= 0 ? "fwd's sk_lookup link held: its listeners are "
+                             "held across its restart"
+                           : "no sk_lookup link from fwd");
+  }
+
+  /// fwd is gone. With its sk_lookup link (`ProxyHold`), the `proxy to`
+  /// listeners are held until the next fwd's handoff or
+  /// `proxy_hold_ns`: accepted on by none, the kernel queueing what the
+  /// program still sends them, and a connection whose leg is due waits
+  /// (f/l7/terminate.h's `Hold`). Without, as before: they are accepted
+  /// on, and a connection's leg fails for want of a broker. The
+  /// connections relayed go on either way.
+  void HoldProxy() {
+    if (held_link_ >= 0) {
+      // A second fwd went before its handoff: the first one's link is
+      // the one whose program selects, and stays held.
+      if (proxy_link_ >= 0) {
+        ::close(proxy_link_);
+        proxy_link_ = -1;
+      }
+      return;
+    }
+    if (proxy_link_ < 0 || !held_) {
+      return;
+    }
+    held_link_ = proxy_link_;
+    proxy_link_ = -1;
+    proxy_hold_since_ = NowNs();
+    StopTerms();
+    for (auto& t : terms_) {
+      t->term.Hold();
+    }
+    StartTerms();
+    spdlog::info("proxy to: fwd is gone; its listeners held, accepted on "
+                 "by none, and a connection's leg waits for the next fwd "
+                 "(at most {} s)",
+                 term_limits_.proxy_hold_ns / kNsPerSec);
+  }
+
+  /// Whether `proxy to`'s listeners are held for an fwd that went.
+  [[nodiscard]] auto HoldingProxy() const -> bool {
+    return held_link_ >= 0;
+  }
+
+  /// No fwd handed off in time: the link let go (the kernel no longer
+  /// sends terminated SYNs to the listeners), what waited reset, and
+  /// the listeners accepted on as before the hold.
+  void CheckProxyHold() {
+    if (held_link_ < 0 ||
+        NowNs() - proxy_hold_since_ < term_limits_.proxy_hold_ns) {
+      return;
+    }
+    spdlog::warn("proxy to: no fwd handed off within {} s; the listeners "
+                 "are no longer held, and what waited is reset",
+                 term_limits_.proxy_hold_ns / kNsPerSec);
+    ::close(held_link_);
+    held_link_ = -1;
+    proxy_hold_since_ = 0;
+    StopTerms();
+    for (auto& t : terms_) {
+      t->term.Unhold();
+    }
+    StartTerms();
+  }
+
   /// fwd is gone. With an fwd that takes the listeners back (the last
   /// update's `adopt`), they are held, accepted on by none, until the
   /// next fwd hands them again or `gateway_hold_ns` passes: the kernel
@@ -419,8 +560,10 @@ class Service : public f::l7::Intake::Host {
         ports.push_back(l.port);
       }
     }
-    nlohmann::json doc = {{std::string(f::l7::kHello), f::l7::kHelloVersion},
-                          {"gateway", ports}};
+    nlohmann::json doc = {
+        {std::string(f::l7::kHello), f::l7::kHelloVersion},
+        {"gateway", ports},
+        {std::string(f::l7::kHelloProxyHold), f::l7::kProxyHoldVersion}};
     if (auto sent = f::l7::SendHandoff(sock, std::move(doc), fds); !sent) {
       spdlog::warn("hello to fwd failed: {}", sent.error());
       return;
@@ -827,6 +970,12 @@ class Service : public f::l7::Intake::Host {
   uint64_t gw_hold_since_ = 0;
   std::unique_ptr<TermSlot> gw_slot_;
   std::atomic<bool> gw_stopping_{false};
+  /// `proxy to` across fwd's restart: the sk_lookup link of the fwd in
+  /// force (`ProxyHold`), and of the one that went while its listeners
+  /// are held (`HoldProxy`), and since when; -1 and 0 otherwise.
+  int proxy_link_ = -1;
+  int held_link_ = -1;
+  uint64_t proxy_hold_since_ = 0;
   std::string stats_path_;
   std::string health_path_;
   std::vector<std::unique_ptr<Slot>> workers_;
@@ -913,6 +1062,7 @@ auto main(int argc, char** argv) -> int {
       term_limits.authority_wait_ns / kNsPerMs);
   size_t max_relayed = term_limits.max_conns;
   uint64_t gateway_hold_ms = term_limits.gateway_hold_ns / kNsPerMs;
+  uint64_t proxy_hold_ms = term_limits.proxy_hold_ns / kNsPerMs;
   std::string stats_path;
   std::string health_path;
   std::string log_level = "info";
@@ -947,6 +1097,11 @@ auto main(int argc, char** argv) -> int {
                  "for an fwd that went, accepted on by none, and a "
                  "connection read waits for it, before they are closed "
                  "and it reset");
+  app.add_option("--proxy-hold-ms", proxy_hold_ms,
+                 "proxy to: how long the listeners are held for an fwd "
+                 "that went (one that handed its sk_lookup link), "
+                 "accepted on by none, and a connection whose leg is due "
+                 "waits for the next one's broker, before it is reset");
   app.add_flag("--no-offers-ahead", no_offers_ahead,
                "do not take a reload's ruleset before its programs are "
                "attached (as an f-l7 from before that): their copies "
@@ -1019,6 +1174,7 @@ auto main(int argc, char** argv) -> int {
   term_limits.authority_wait_ns = uint64_t{authority_wait_ms} * kNsPerMs;
   term_limits.max_conns = max_relayed;
   term_limits.gateway_hold_ns = gateway_hold_ms * kNsPerMs;
+  term_limits.proxy_hold_ns = proxy_hold_ms * kNsPerMs;
   Service service(limits, term_limits, workers, stats_path, health_path,
                   !no_offers_ahead, max_table_entries);
 
@@ -1045,9 +1201,10 @@ auto main(int argc, char** argv) -> int {
         said_waiting = true;
       }
       service.CheckGatewayHold();
-      // Sooner while Gateway connections queue for the next fwd.
-      std::this_thread::sleep_for(service.HoldingGateway() ? kReconnectHeld
-                                                           : kReconnect);
+      service.CheckProxyHold();
+      // Sooner while connections queue for the next fwd.
+      bool holding = service.HoldingGateway() || service.HoldingProxy();
+      std::this_thread::sleep_for(holding ? kReconnectHeld : kReconnect);
       continue;
     }
     said_waiting = false;
@@ -1056,9 +1213,10 @@ auto main(int argc, char** argv) -> int {
     service.Hello(sock);
     while (!g_stop.load()) {
       service.CheckGatewayHold();
+      service.CheckProxyHold();
       pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
-      if (::poll(&pfd, 1, service.HoldingGateway() ? kPollHeldMs : kPollMs) <=
-          0) {
+      bool holding = service.HoldingGateway() || service.HoldingProxy();
+      if (::poll(&pfd, 1, holding ? kPollHeldMs : kPollMs) <= 0) {
         continue;
       }
       auto h = f::l7::RecvHandoff(sock);
@@ -1080,6 +1238,10 @@ auto main(int argc, char** argv) -> int {
         service.Gateway(std::move(*h));
         continue;
       }
+      if (f::l7::IsProxyHoldUpdate(h->doc)) {
+        service.ProxyHold(std::move(*h));
+        continue;
+      }
       service.Take(std::move(*h));
     }
     service.SetConnected(false);
@@ -1087,6 +1249,9 @@ auto main(int argc, char** argv) -> int {
     // is routed by what fwd may since have taken away. They are held
     // for the next fwd, which takes them back from the hello.
     service.HoldGateway();
+    // `proxy to`'s, where fwd handed its sk_lookup link, until the next
+    // fwd's handoff.
+    service.HoldProxy();
     ::close(sock);
   }
   heartbeat.join();

@@ -180,17 +180,28 @@ class L7Lookup {
 
   /// Loads `object_path` with the bundle's pins under `pin_root`, puts
   /// `listen4` and `listen6` (-1: none) into its listener map, and
-  /// attaches it, replacing one this daemon attached before.
+  /// attaches it, replacing one this daemon attached before: in the
+  /// same link where the kernel updates it (so a descriptor of the link
+  /// f-l7 holds goes on naming the program in force), else by a new
+  /// link attached before the old one is destroyed.
   auto Load(const std::string& object_path, const std::string& program,
             const std::string& pin_root, int listen4, int listen6)
       -> std::expected<void, std::string>;
   /// Detached and closed.
   void Close();
   [[nodiscard]] auto Attached() const -> bool { return link_ != nullptr; }
+  /// The link's descriptor (fwd's; -1 with none): what f-l7 is handed
+  /// to keep the program attached while fwd is away (f/l7/handoff.h's
+  /// `kUpdateProxyHold`).
+  [[nodiscard]] auto LinkFd() const -> int;
+  /// Counts the links this daemon attached or closed: changed whenever
+  /// `LinkFd` names another link, or none.
+  [[nodiscard]] auto Generation() const -> uint64_t { return generation_; }
 
  private:
   bpf_object* obj_ = nullptr;
   bpf_link* link_ = nullptr;
+  uint64_t generation_ = 0;
 };
 
 /// A TERMINATE entry's onward source (`fwl_l7_term_up`): the IPv4

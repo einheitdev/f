@@ -164,6 +164,27 @@ inline constexpr int kHelloVersion = 1;
 /// Whether `doc` is f-l7's hello.
 auto IsHello(const nlohmann::json& doc) -> bool;
 
+/// `proxy to` across fwd's restart (f/l7/terminate.h's `Hold`): the
+/// hello's `"proxy_hold": 1` says f-l7 holds the listeners of the
+/// connections it terminates while fwd is away, and asks of the next
+/// fwd's broker the legs that came due meanwhile. To such an f-l7 fwd
+/// sends `{"update": "proxy_hold"}` with its sk_lookup link
+/// (`kFdLookupLink`), whose descriptor keeps the program attached, and
+/// so the kernel sending terminated SYNs to those listeners, while no
+/// fwd runs; and the same with none once it terminates nothing. f-l7
+/// holds only where it has the link of the fwd that went: an fwd from
+/// before sends none, and an f-l7 from before says nothing and is sent
+/// nothing, each going on as before.
+inline constexpr std::string_view kHelloProxyHold = "proxy_hold";
+inline constexpr int kProxyHoldVersion = 1;
+inline constexpr std::string_view kUpdateProxyHold = "proxy_hold";
+inline constexpr std::string_view kFdLookupLink = "lookup_link";
+
+/// Whether `doc`, f-l7's hello, says it holds (above).
+auto HelloHoldsProxy(const nlohmann::json& doc) -> bool;
+/// Whether `doc` is a proxy-hold update (above).
+auto IsProxyHoldUpdate(const nlohmann::json& doc) -> bool;
+
 /// Whether a whole handoff, or something that is none, waits on stream
 /// socket `sock`: false while only part of one has come (read it once
 /// the rest has, never half of it from a socket that does not block).

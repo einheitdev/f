@@ -294,6 +294,20 @@ auto IsGatewayUpdate(const nlohmann::json& doc) -> bool {
          doc["update"].get<std::string>() == kUpdateGateway;
 }
 
+auto HelloHoldsProxy(const nlohmann::json& doc) -> bool {
+  if (!IsHello(doc) || !doc.contains(kHelloProxyHold)) {
+    return false;
+  }
+  const auto& v = doc[kHelloProxyHold];
+  return v.is_number_integer() && v.get<int>() >= kProxyHoldVersion;
+}
+
+auto IsProxyHoldUpdate(const nlohmann::json& doc) -> bool {
+  return doc.is_object() && doc.contains("update") &&
+         doc["update"].is_string() &&
+         doc["update"].get<std::string>() == kUpdateProxyHold;
+}
+
 auto IsHello(const nlohmann::json& doc) -> bool {
   return doc.is_object() && doc.contains(kHello) &&
          doc[kHello].is_number_integer();

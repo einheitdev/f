@@ -765,6 +765,257 @@ TEST_F(TerminatorTest, NoPickAtTheTailIsAReset) {
       [&] { return Count(shared_->counters.term_denied) == 1; }));
 }
 
+/// `proxy to` across fwd's restart (`Hold`, `Rebind`, `Drain`): the
+/// terminator's thread paused for each call, as f-l7 pauses it.
+class ProxyHoldTest : public TerminatorTest {
+ protected:
+  void Pause() {
+    stop_.store(true);
+    thread_.join();
+    stop_.store(false);
+  }
+
+  void Resume() {
+    thread_ = std::thread([this] {
+      while (!stop_.load()) {
+        term_->Turn(10);
+      }
+    });
+  }
+
+  /// fwd went, having handed its link: held.
+  void Away() {
+    Pause();
+    term_->SetHoldable(true);
+    term_->Hold();
+    Resume();
+  }
+
+  /// The next fwd's handoff: `listener` (the test's own by default) and
+  /// the dialer.
+  void Back(int listener = -1) {
+    Pause();
+    term_->Rebind(listener < 0 ? listener_ : listener, -1,
+                  CtMaps{.ct4 = &ct_, .ct6 = &ct_}, &dialer_, &drops_);
+    Resume();
+  }
+
+  /// The ruleset in force from now on, as the next handoff puts it.
+  void Reload(const json& ruleset) {
+    auto rs = LoadRuleset(ruleset.dump());
+    ASSERT_TRUE(rs.has_value()) << rs.error();
+    auto policy = std::make_shared<Policy>();
+    policy->ruleset = std::move(*rs);
+    shared_->SetPolicy(policy);
+  }
+
+  auto Proxied() -> std::vector<std::string> {
+    std::lock_guard lock(dialer_.mu);
+    return dialer_.proxied;
+  }
+};
+
+TEST_F(ProxyHoldTest, HeldListenersQueueUntilTheNextFwdsHandoff) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  Away();
+  // The kernel completes the handshake and queues it: no reset.
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(Count(shared_->counters.term_accepted), 0U)
+      << "nothing is accepted on a held listener";
+  Back();
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0) << "the queued connection was not served";
+  auto got = ReadN(p, kProxyV2Fixed + 12 + 3 + 15 + request.size());
+  auto h = DecodeProxyV2(got);
+  ASSERT_TRUE(h);
+  EXPECT_EQ(h->authority, "www.example.com");
+  EXPECT_EQ(Bytes(got.begin() + static_cast<std::ptrdiff_t>(h->size),
+                  got.end()),
+            request);
+  SendAll(p, Text("late"));
+  EXPECT_EQ(ReadN(c, 4), Text("late"));
+  ::close(p);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.term_reset), 0U);
+}
+
+TEST_F(ProxyHoldTest, ALegDueWhileHeldIsDecidedByTheNextRuleset) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_accepted) == 1; }));
+  Away();
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.term_held) == 1; }));
+  Pause();
+  EXPECT_EQ(term_->ProxyWaiting(), 1U);
+  Resume();
+  EXPECT_TRUE(Proxied().empty())
+      << "no leg is asked while no fwd is there to open it";
+  // The next fwd's ruleset hands that port to no proxy: the default
+  // (`redirect to wan`) connects it onward, its bytes kept.
+  Pause();
+  Reload(Retarget(Compiled(), {{80, 1}}));
+  Resume();
+  Back();
+  int o = AcceptFrom(origin_);
+  ASSERT_GE(o, 0) << "not decided by the ruleset in force after";
+  EXPECT_EQ(ReadN(o, request.size()), request);
+  EXPECT_EQ(dialer_.onward_to.load(), port_);
+  EXPECT_TRUE(Proxied().empty());
+  SendAll(o, Text("onward"));
+  EXPECT_EQ(ReadN(c, 6), Text("onward"));
+  ::close(o);
+  ::close(c);
+  EXPECT_EQ(Count(shared_->counters.term_hold_expired), 0U);
+}
+
+TEST_F(ProxyHoldTest, ALegAskedAsTheBrokerWentWaitsForTheNext) {
+  dialer_.fail_proxy = true;
+  dialer_.proxy_error = ENOTCONN;
+  Start(Retarget(Compiled(), {{80, port_}}));
+  Pause();
+  term_->SetHoldable(true);
+  Resume();
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.term_held) == 1; }));
+  EXPECT_EQ(Count(shared_->counters.term_connect_failed), 0U);
+  Pause();
+  dialer_.fail_proxy = false;
+  Resume();
+  Back();
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  ::close(p);
+  ::close(c);
+}
+
+TEST_F(ProxyHoldTest, NotHoldableABrokerThatWentIsAResetAsBefore) {
+  // An fwd that handed no link (one from before): nothing keeps its
+  // listeners served while it is away, so nothing waits for the next.
+  dialer_.fail_proxy = true;
+  dialer_.proxy_error = ENOTCONN;
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_connect_failed) == 1; }));
+  EXPECT_EQ(Count(shared_->counters.term_held), 0U);
+}
+
+TEST_F(ProxyHoldTest, NoFwdBackInTimeIsAReset) {
+  TermLimits tl;
+  tl.proxy_hold_ns = 200'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), {}, tl);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_accepted) == 1; }));
+  Away();
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_hold_expired) == 1; }));
+}
+
+TEST_F(ProxyHoldTest, UnheldWhatWaitedIsResetAndTheListenersAsBefore) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_accepted) == 1; }));
+  Away();
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.term_held) == 1; }));
+  // One more queues while held.
+  int q = ConnectTo(port_);
+  ASSERT_GE(q, 0);
+  Pause();
+  term_->Unhold();
+  Resume();
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  EXPECT_EQ(Count(shared_->counters.term_hold_expired), 1U);
+  // The queued one is accepted again, and with no broker its leg fails
+  // as it did before the hold.
+  SendAll(q, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(q), ECONNRESET);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_connect_failed) == 1; }));
+  ::close(c);
+  ::close(q);
+}
+
+TEST_F(ProxyHoldTest, ARelayedConnectionGoesOnWhileHeld) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  ReadN(p, kProxyV2Fixed + 12 + 3 + 15 + request.size());
+  Away();
+  SendAll(p, Text("while away"));
+  EXPECT_EQ(ReadN(c, 10), Text("while away"));
+  SendAll(c, Text("still here"));
+  EXPECT_EQ(ReadN(p, 10), Text("still here"));
+  Back();
+  SendAll(p, Text("back"));
+  EXPECT_EQ(ReadN(c, 4), Text("back"));
+  ::close(p);
+  ::close(c);
+}
+
+TEST_F(ProxyHoldTest, TheListenersOfTheFwdThatWentAreDrainedThenClosed) {
+  TermLimits tl;
+  tl.drain_ns = 300'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), {}, tl);
+  Away();
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  // The next fwd's listener, on another port; the one that queued is
+  // the terminator's to drain.
+  uint16_t next_port = 0;
+  int next = Listen(&next_port);
+  Pause();
+  Reload(Retarget(Compiled(), {{80, port_}}));
+  term_->Rebind(next, -1, CtMaps{.ct4 = &ct_, .ct6 = &ct_}, &dialer_,
+                &drops_);
+  term_->Drain({::dup(listener_)});
+  EXPECT_EQ(term_->Draining(), 1U);
+  Resume();
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0) << "what the old listener queued was not served";
+  ::close(p);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_drained) == 1; }));
+  EXPECT_TRUE(Eventually([&] {
+    Pause();
+    bool done = term_->Draining() == 0;
+    Resume();
+    return done;
+  })) << "the old listener was not let go of";
+  ::close(next);
+}
+
 TEST(L7KernelDialer, BothLegsComeFromFwd) {
   // f-l7 connects nothing itself: the onward leg and the proxy leg are
   // fwd's, and a TIME_WAIT fwd destroyed on the way is counted.

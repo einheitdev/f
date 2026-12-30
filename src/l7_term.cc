@@ -457,6 +457,14 @@ auto L7Lookup::Load(const std::string& object_path, const std::string& program,
       return std::unexpected(e);
     }
   }
+  // The program in force swapped in the link that is attached: no
+  // moment without one, and a descriptor of the link held elsewhere
+  // (f-l7's) names the new program.
+  if (link_ != nullptr && bpf_link__update_program(link_, prog) == 0) {
+    bpf_object__close(obj_);
+    obj_ = obj;
+    return {};
+  }
   int ns = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
   if (ns < 0) {
     bpf_object__close(obj);
@@ -473,13 +481,19 @@ auto L7Lookup::Load(const std::string& object_path, const std::string& program,
   Close();
   obj_ = obj;
   link_ = link;
+  ++generation_;
   return {};
+}
+
+auto L7Lookup::LinkFd() const -> int {
+  return link_ != nullptr ? bpf_link__fd(link_) : -1;
 }
 
 void L7Lookup::Close() {
   if (link_ != nullptr) {
     bpf_link__destroy(link_);
     link_ = nullptr;
+    ++generation_;
   }
   if (obj_ != nullptr) {
     bpf_object__close(obj_);

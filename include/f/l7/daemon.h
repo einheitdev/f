@@ -328,6 +328,13 @@ struct Counters {
   /// because none came in time.
   std::atomic<uint64_t> gw_held{0};
   std::atomic<uint64_t> gw_hold_expired{0};
+  /// `proxy to` connections that waited for an fwd started again to
+  /// ask their leg of (f/l7/terminate.h's `Hold`), those of them reset
+  /// because none came in time, and those accepted from the listeners
+  /// of an fwd that went after the next one's handoff (`Drain`).
+  std::atomic<uint64_t> term_held{0};
+  std::atomic<uint64_t> term_hold_expired{0};
+  std::atomic<uint64_t> term_drained{0};
   std::atomic<int64_t> term_open{0};
 };
 

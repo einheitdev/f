@@ -212,6 +212,44 @@ TEST(L7HandoffTest, FL7sHelloIsToldApartAndCarriesItsListeners) {
   ::close(held[1]);
 }
 
+TEST(L7HandoffTest, AHelloSaysWhetherFL7HoldsTheProxyListeners) {
+  nlohmann::json hello = {{"hello", kHelloVersion},
+                          {"gateway", nlohmann::json::array()},
+                          {"proxy_hold", kProxyHoldVersion}};
+  EXPECT_TRUE(HelloHoldsProxy(hello));
+  // An f-l7 from before says nothing of it.
+  hello.erase("proxy_hold");
+  EXPECT_TRUE(IsHello(hello));
+  EXPECT_FALSE(HelloHoldsProxy(hello));
+  EXPECT_FALSE(HelloHoldsProxy({{"hello", 1}, {"proxy_hold", "yes"}}));
+  EXPECT_FALSE(HelloHoldsProxy({{"hello", 1}, {"proxy_hold", 0}}));
+  EXPECT_FALSE(HelloHoldsProxy({{"update", "proxy_hold"}}));
+}
+
+TEST(L7HandoffTest, AProxyHoldUpdateIsToldApartAndCarriesTheLink) {
+  nlohmann::json doc = {{"update", "proxy_hold"}, {"v", kProxyHoldVersion}};
+  EXPECT_TRUE(IsProxyHoldUpdate(doc));
+  EXPECT_FALSE(IsGatewayUpdate(doc));
+  EXPECT_FALSE(IsTableUpdate(doc));
+  EXPECT_FALSE(IsRulesetOffer(doc));
+  EXPECT_FALSE(IsHello(doc));
+  EXPECT_FALSE(IsProxyHoldUpdate({{"update", "gateway"}}));
+  EXPECT_FALSE(IsProxyHoldUpdate({{"hello", 1}}));
+  Pair p;
+  std::array<int, 2> link{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, link.data()), 0);
+  std::array<NamedFd, 1> fds{
+      {{.name = std::string(kFdLookupLink), .fd = link[0]}}};
+  ASSERT_TRUE(SendHandoff(p.A(), doc, fds));
+  auto h = RecvHandoff(p.B());
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_TRUE(IsProxyHoldUpdate(h->doc));
+  EXPECT_EQ(Inode(h->Fd(kFdLookupLink)), Inode(link[0]));
+  h->CloseAll();
+  ::close(link[0]);
+  ::close(link[1]);
+}
+
 TEST(L7HandoffTest, AHandoffIsWholeOnlyOnceAllOfItCame) {
   Pair p;
   EXPECT_FALSE(HandoffWhole(p.B())) << "nothing yet";

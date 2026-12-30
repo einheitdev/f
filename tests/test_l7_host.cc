@@ -405,6 +405,26 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   EXPECT_TRUE(ahead->fds.empty());
   EXPECT_EQ(ahead->doc["ruleset"], R"({"tables": {}})");
   EXPECT_EQ(host.Status()["offers_ahead"], 1);
+  // A hello from an f-l7 from before the proxy hold: nothing more is
+  // sent it.
+  nlohmann::json old_hello = {{"hello", 1},
+                              {"gateway", nlohmann::json::array()}};
+  ASSERT_TRUE(l7::SendHandoff(client, old_hello, {}));
+  host.OnPeer();
+  std::array<uint8_t, 16> none{};
+  EXPECT_EQ(::recv(client, none.data(), none.size(), MSG_DONTWAIT), -1);
+  // One that holds the proxy listeners is sent what keeps them served
+  // while fwd is away: with no bundle terminating, no link.
+  nlohmann::json hello = old_hello;
+  hello["proxy_hold"] = 1;
+  ASSERT_TRUE(l7::SendHandoff(client, hello, {}));
+  host.OnPeer();
+  auto hold = l7::RecvHandoff(client);
+  ASSERT_TRUE(hold.has_value()) << hold.error();
+  EXPECT_TRUE(l7::IsProxyHoldUpdate(hold->doc));
+  EXPECT_EQ(hold->Fd(l7::kFdLookupLink), -1);
+  EXPECT_FALSE(host.Status()["proxy"]["held_by_l7"]);
+  hold->CloseAll();
   // f-l7 goes: the peer is dropped, the next connection is handed the
   // same offer.
   h->CloseAll();

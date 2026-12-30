@@ -36,6 +36,8 @@ constexpr uint64_t kSideUp = 1;
 // A Gateway listener's tag: this bit and its index. Connections never
 // number this high.
 constexpr uint64_t kTagGateway = uint64_t{1} << 63;
+// A listener of an fwd that went (`Drain`): this bit and its index.
+constexpr uint64_t kTagDrain = uint64_t{1} << 62;
 constexpr int kMaxEvents = 64;
 // Connections taken from one listener per turn at most.
 constexpr int kAcceptBurst = 64;
@@ -202,6 +204,9 @@ Terminator::~Terminator() {
     shared_->counters.term_open.fetch_sub(1, std::memory_order_relaxed);
   }
   conns_.clear();
+  for (const auto& d : drain_) {
+    ::close(d.fd);
+  }
   if (epfd_ >= 0) {
     ::close(epfd_);
   }
@@ -213,29 +218,165 @@ auto Terminator::Now() const -> uint64_t {
 
 void Terminator::Rebind(int listen4, int listen6, CtMaps maps,
                         Dialer* dialer, DropSink* drops) {
-  auto swap = [this](int* have, int want, uint64_t tag) {
-    if (*have == want) {
-      return;
-    }
-    if (*have >= 0) {
-      ::epoll_ctl(epfd_, EPOLL_CTL_DEL, *have, nullptr);
-    }
-    *have = want;
-    if (want >= 0) {
-      // Accept takes a burst, which a blocking listener would hang on.
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
-      ::fcntl(want, F_SETFL, ::fcntl(want, F_GETFL) | O_NONBLOCK);
-      epoll_event ev{};
-      ev.events = EPOLLIN;
-      ev.data.u64 = tag;
-      ::epoll_ctl(epfd_, EPOLL_CTL_ADD, want, &ev);
-    }
-  };
-  swap(&listen4_, listen4, kTagListen4);
-  swap(&listen6_, listen6, kTagListen6);
+  Listening(false);
+  listen4_ = listen4;
+  listen6_ = listen6;
   maps_ = maps;
   dialer_ = dialer;
   drops_ = drops;
+  holding_ = false;
+  Listening(true);
+  if (dialer == nullptr) {
+    return;
+  }
+  // What waited for a broker is decided now, by the ruleset in force
+  // and this one's.
+  uint64_t now = Now();
+  std::vector<uint64_t> waiting;
+  for (const auto& [id, c] : conns_) {
+    if (c.phase == Phase::kAwait && c.gw_port == 0) {
+      waiting.push_back(id);
+    }
+  }
+  for (uint64_t id : waiting) {
+    if (Conn* c = Find(id); c != nullptr) {
+      Redecide(*c, now);
+    }
+  }
+}
+
+void Terminator::Listening(bool on) {
+  if (on == listening_) {
+    return;
+  }
+  for (auto [fd, tag] : {std::pair{listen4_, kTagListen4},
+                         std::pair{listen6_, kTagListen6}}) {
+    if (fd < 0) {
+      continue;
+    }
+    if (!on) {
+      ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+      continue;
+    }
+    // Accept takes a burst, which a blocking listener would hang on.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.u64 = tag;
+    ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev);
+  }
+  listening_ = on;
+}
+
+void Terminator::Hold() {
+  // The kernel queues what comes until a broker is there to serve it.
+  Listening(false);
+  dialer_ = nullptr;
+  holding_ = true;
+}
+
+void Terminator::Unhold() {
+  holding_ = false;
+  std::vector<uint64_t> waiting;
+  for (const auto& [id, c] : conns_) {
+    if (c.phase == Phase::kAwait && c.gw_port == 0) {
+      waiting.push_back(id);
+    }
+  }
+  for (uint64_t id : waiting) {
+    if (Conn* c = Find(id); c != nullptr) {
+      Bump(shared_->counters.term_hold_expired);
+      End(*c, true);
+    }
+  }
+  Listening(true);
+}
+
+void Terminator::Drain(const std::vector<int>& listeners) {
+  uint64_t until = Now() + limits_.drain_ns;
+  for (int fd : listeners) {
+    if (fd >= 0) {
+      drain_.push_back({.fd = fd, .until_ns = until});
+    }
+  }
+  WatchDrains();
+}
+
+void Terminator::WatchDrains() {
+  for (size_t i = 0; i < drain_.size(); ++i) {
+    int fd = drain_[i].fd;
+    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.u64 = kTagDrain | i;
+    ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev);
+  }
+}
+
+auto Terminator::ProxyWaiting() const -> size_t {
+  return static_cast<size_t>(
+      std::ranges::count_if(conns_, [](const auto& kv) {
+        return kv.second.phase == Phase::kAwait && kv.second.gw_port == 0;
+      }));
+}
+
+void Terminator::AwaitLeg(Conn& c, uint64_t now) {
+  if (c.phase != Phase::kAwait) {
+    Bump(shared_->counters.term_held);
+  }
+  c.phase = Phase::kAwait;
+  c.deadline_ns = now + limits_.proxy_hold_ns;
+  Update(c);
+}
+
+auto Terminator::ActsAtOnce(const Decision& early, const ZoneRules& zone,
+                            const Policy& policy) -> bool {
+  if (early.state != State::kTerminate) {
+    return true;
+  }
+  const Rule& rule = zone.rules.at(early.position);
+  auto up = policy.ruleset.upstreams.find(rule.upstream);
+  return up != policy.ruleset.upstreams.end() && up->second.transparent;
+}
+
+void Terminator::Redecide(Conn& c, uint64_t now) {
+  c.phase = Phase::kPeek;
+  auto policy = shared_->GetPolicy();
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    auto z = policy->ruleset.zones.find(c.zone_id);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone == nullptr) {
+    // The zone is no longer held for Layer 7: nothing to decide it by.
+    Bump(shared_->counters.term_unverified);
+    End(c, true);
+    return;
+  }
+  FlowView view;
+  view.wire = c.flow;
+  view.tail = c.tail;
+  c.early = DecideEarly(*zone, view, policy->tables);
+  auto r = ExtractFacts(c.head);
+  if (r.status == Extraction::kDone || c.client_eof ||
+      c.head.size() >= kHeadMax) {
+    Decide(c, false, now);
+    return;
+  }
+  if (c.early && ActsAtOnce(*c.early, *zone, *policy)) {
+    Act(c, *c.early, FinalFacts(c.head).facts, *zone, now);
+    return;
+  }
+  // The bytes the rules now need, or the name for a header, are read
+  // from here as from a connection just accepted.
+  c.deadline_ns = now + (c.early ? limits_.authority_wait_ns
+                                 : shared_->GetLimits().hello_timeout_ns);
+  Update(c);
 }
 
 void Terminator::SetGateway(std::vector<GatewayListen> listeners,
@@ -273,7 +414,7 @@ void Terminator::SetGateway(std::vector<GatewayListen> listeners,
   uint64_t now = Now();
   std::vector<uint64_t> waiting;
   for (const auto& [id, c] : conns_) {
-    if (c.phase == Phase::kAwait) {
+    if (c.phase == Phase::kAwait && c.gw_port != 0) {
       waiting.push_back(id);
     }
   }
@@ -295,7 +436,7 @@ void Terminator::SetGateway(std::vector<GatewayListen> listeners,
 auto Terminator::GatewayWaiting() const -> size_t {
   return static_cast<size_t>(
       std::ranges::count_if(conns_, [](const auto& kv) {
-        return kv.second.phase == Phase::kAwait;
+        return kv.second.phase == Phase::kAwait && kv.second.gw_port != 0;
       }));
 }
 
@@ -323,6 +464,17 @@ void Terminator::Turn(int timeout_ms) {
       size_t i = tag & ~kTagGateway;
       if (i < gw_listen_.size()) {
         Accept(gw_listen_[i].fd, gw_listen_[i].port);
+      }
+      continue;
+    }
+    if ((tag & kTagDrain) != 0) {
+      size_t i = tag & ~kTagDrain;
+      if (i < drain_.size()) {
+        uint64_t before = shared_->counters.term_accepted.load();
+        Accept(drain_[i].fd);
+        shared_->counters.term_drained.fetch_add(
+            shared_->counters.term_accepted.load() - before,
+            std::memory_order_relaxed);
       }
       continue;
     }
@@ -435,16 +587,10 @@ void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
   view.tail = c.tail;
   c.early = DecideEarly(*zone, view, policy->tables);
   if (c.early) {
-    if (c.early->state != State::kTerminate) {
-      // Decided by the tuple alone: dropped or connected onward now,
-      // its bytes read when they come.
-      Act(c, *c.early, Facts{}, *zone, now);
-      return;
-    }
-    // To a transparent proxy: no header, so no name to wait for.
-    const Rule& rule = zone->rules.at(c.early->position);
-    auto up = policy->ruleset.upstreams.find(rule.upstream);
-    if (up != policy->ruleset.upstreams.end() && up->second.transparent) {
+    // Decided by the tuple alone (dropped or connected onward now, its
+    // bytes read when they come), or to a transparent proxy (no header,
+    // so no name to wait for).
+    if (ActsAtOnce(*c.early, *zone, *policy)) {
       Act(c, *c.early, Facts{}, *zone, now);
       return;
     }
@@ -681,6 +827,13 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
                      const ZoneRules& zone, uint64_t now) {
   Counters& cnt = shared_->counters;
   Unpend(c);
+  if ((d.state == State::kAllow || d.state == State::kTerminate) &&
+      dialer_ == nullptr && holding_) {
+    // fwd is away: the leg is asked of the next one's broker, once its
+    // handoff decides the connection again.
+    AwaitLeg(c, now);
+    return;
+  }
   if (d.state == State::kAllow || d.state == State::kTerminate) {
     std::expected<int, int> up = std::unexpected(EINVAL);
     std::vector<uint8_t> preamble;
@@ -738,6 +891,12 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
       Bump(cnt.term_proxy_refused);
       Refused(c, d, facts, now);
       End(c, true);
+      return;
+    }
+    if (!up && holdable_ && dialer_ != nullptr &&
+        BrokerGone(up.error())) {
+      // fwd went as the leg was asked: as above.
+      AwaitLeg(c, now);
       return;
     }
     if (!up) {
@@ -969,6 +1128,28 @@ void Terminator::Update(Conn& c) {
 }
 
 void Terminator::Sweep(uint64_t now) {
+  // The listeners of an fwd that went, past their while: what they
+  // queued is taken a last time, then they are closed.
+  if (std::ranges::any_of(drain_, [now](const Drained& d) {
+        return now >= d.until_ns;
+      })) {
+    std::vector<Drained> keep;
+    for (const auto& d : drain_) {
+      ::epoll_ctl(epfd_, EPOLL_CTL_DEL, d.fd, nullptr);
+      if (now < d.until_ns) {
+        keep.push_back(d);
+        continue;
+      }
+      uint64_t before = shared_->counters.term_accepted.load();
+      Accept(d.fd);
+      shared_->counters.term_drained.fetch_add(
+          shared_->counters.term_accepted.load() - before,
+          std::memory_order_relaxed);
+      ::close(d.fd);
+    }
+    drain_ = std::move(keep);
+    WatchDrains();
+  }
   std::vector<uint64_t> due;
   for (const auto& [id, c] : conns_) {
     if (c.phase != Phase::kRelay && now >= c.deadline_ns) {
@@ -983,8 +1164,9 @@ void Terminator::Sweep(uint64_t now) {
     if (c->phase == Phase::kPeek) {
       Decide(*c, true, now);
     } else if (c->phase == Phase::kAwait) {
-      // No fwd came back in time to route it.
-      Bump(shared_->counters.gw_hold_expired);
+      // No fwd came back in time to route it, or to ask its leg of.
+      Bump(c->gw_port != 0 ? shared_->counters.gw_hold_expired
+                           : shared_->counters.term_hold_expired);
       End(*c, true);
     } else {
       Bump(shared_->counters.term_connect_failed);

@@ -2517,16 +2517,21 @@ auto EngineRun(Engine& e, std::stop_token stop)
 auto EngineStop(Engine& e) -> void {
   WatcherStop(e.watcher);
   e.links.Close();
-  // A Gateway connection queued as fwd exits is f-l7's to serve once
-  // the next fwd takes the listeners back, not reset here.
-  e.l7.ReleaseGateway();
-  e.l7.Stop();
   bool uninstall = false;
   if (!e.uninstall_marker_path.empty()) {
     std::error_code ec;
     uninstall = std::filesystem::exists(e.uninstall_marker_path, ec);
     std::filesystem::remove(e.uninstall_marker_path, ec);
   }
+  // A Gateway connection queued as fwd exits is f-l7's to serve once
+  // the next fwd takes the listeners back, not reset here.
+  e.l7.ReleaseGateway();
+  // `proxy to` with the datapath kept: its routes stay as a SIGKILL
+  // leaves them, and a connection queued is f-l7's where it holds.
+  if (e.keep_datapath_on_stop && !uninstall) {
+    e.l7.ReleaseTerminate();
+  }
+  e.l7.Stop();
   if (e.keep_datapath_on_stop && !uninstall) {
     // `on_stop: keep`: leave the kernel exactly as a SIGKILL would. The
     // endpoints stay policed by this bundle, forwarding stays as it is,
