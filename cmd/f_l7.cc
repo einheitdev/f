@@ -48,6 +48,7 @@
 #include "f/l7/health.h"
 #include "f/l7/intake.h"
 #include "f/l7/policy_store.h"
+#include "f/l7/proxy_hold.h"
 #include "f/l7/quic.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
@@ -182,6 +183,7 @@ class Service : public f::l7::Intake::Host {
       : shared_(limits),
         offers_ahead_(offers_ahead),
         term_limits_(term_limits),
+        proxy_hold_(term_limits.proxy_hold_ns, term_limits.drain_ns),
         stats_path_(std::move(stats_path)),
         health_path_(std::move(health_path)) {
     for (size_t i = 0; i < workers; ++i) {
@@ -198,11 +200,6 @@ class Service : public f::l7::Intake::Host {
     StopWorkers();
     StopTerms();
     StopGateway();
-    for (int fd : {proxy_link_, held_link_}) {
-      if (fd >= 0) {
-        ::close(fd);
-      }
-    }
   }
 
   /// Takes a handoff: the policy, and the maps and sockets.
@@ -282,9 +279,11 @@ class Service : public f::l7::Intake::Host {
     // take this handoff's listeners and broker.
     StopTerms();
     // Held across fwd's restart: the listeners of the fwd that went
-    // are drained of what they queued, by these terminators.
+    // are drained of what they queued, by these terminators. Its link
+    // stays attached until this fwd's own comes (f/l7/proxy_hold.h).
     std::vector<std::vector<int>> drains;
-    if (held_link_ >= 0 && held_) {
+    auto held_for = proxy_hold_.Installed();
+    if (held_for && held_) {
       drains = TakeListeners(&held_->handoff);
     }
     auto pairs = ListenersOf(h);
@@ -299,7 +298,7 @@ class Service : public f::l7::Intake::Host {
     }
     for (size_t i = 0; i < terms_.size(); ++i) {
       ListenPair p = i < pairs.size() ? pairs[i] : ListenPair{};
-      terms_[i]->term.SetHoldable(proxy_link_ >= 0);
+      terms_[i]->term.SetHoldable(proxy_hold_.Holdable());
       // What waited for a broker is decided again by the ruleset just
       // taken, its legs asked of this one.
       terms_[i]->term.Rebind(p.v4, p.v6, maps, next->dialer.get(), &drops_);
@@ -316,16 +315,10 @@ class Service : public f::l7::Intake::Host {
     if (old) {
       old->handoff.CloseAll();
     }
-    if (held_link_ >= 0) {
-      // The program of the fwd that went off: new connections go to
-      // this one's listeners.
-      ::close(held_link_);
-      held_link_ = -1;
+    if (held_for) {
       spdlog::info("proxy to: the next fwd's handoff {} ms after the one "
                    "before went; the listeners held drained for {} ms",
-                   (NowNs() - proxy_hold_since_) / kNsPerMs,
-                   term_limits_.drain_ns / kNsPerMs);
-      proxy_hold_since_ = 0;
+                   *held_for / kNsPerMs, term_limits_.drain_ns / kNsPerMs);
     }
     if (!StartWorkers()) {
       taken_.store(false);
@@ -418,13 +411,12 @@ class Service : public f::l7::Intake::Host {
       }
     }
     h.CloseAll();
-    if (proxy_link_ >= 0) {
-      ::close(proxy_link_);
-    }
-    proxy_link_ = link;
+    // The program of the fwd before, if it still picked the listeners,
+    // is let go: new connections go to this one's.
+    proxy_hold_.Handed(link);
     StopTerms();
     for (auto& t : terms_) {
-      t->term.SetHoldable(link >= 0);
+      t->term.SetHoldable(proxy_hold_.Holdable());
     }
     StartTerms();
     spdlog::info("proxy to: {}",
@@ -440,22 +432,16 @@ class Service : public f::l7::Intake::Host {
   /// (f/l7/terminate.h's `Hold`). Without, as before: they are accepted
   /// on, and a connection's leg fails for want of a broker. The
   /// connections relayed go on either way.
+  ///
+  /// A second fwd that went before its handoff changes nothing: the
+  /// first one's link picks, and the hold's time runs on. One that went
+  /// after its handoff and before handing its own link is held for by
+  /// the first one's, still attached (f/l7/proxy_hold.h).
   void HoldProxy() {
-    if (held_link_ >= 0) {
-      // A second fwd went before its handoff: the first one's link is
-      // the one whose program selects, and stays held.
-      if (proxy_link_ >= 0) {
-        ::close(proxy_link_);
-        proxy_link_ = -1;
-      }
+    if (proxy_hold_.Gone(held_ != nullptr) !=
+        f::l7::ProxyHold::Step::kHold) {
       return;
     }
-    if (proxy_link_ < 0 || !held_) {
-      return;
-    }
-    held_link_ = proxy_link_;
-    proxy_link_ = -1;
-    proxy_hold_since_ = NowNs();
     StopTerms();
     for (auto& t : terms_) {
       t->term.Hold();
@@ -469,23 +455,30 @@ class Service : public f::l7::Intake::Host {
 
   /// Whether `proxy to`'s listeners are held for an fwd that went.
   [[nodiscard]] auto HoldingProxy() const -> bool {
-    return held_link_ >= 0;
+    return proxy_hold_.Holding();
   }
 
   /// No fwd handed off in time: the link let go (the kernel no longer
   /// sends terminated SYNs to the listeners), what waited reset, and
   /// the listeners accepted on as before the hold.
   void CheckProxyHold() {
-    if (held_link_ < 0 ||
-        NowNs() - proxy_hold_since_ < term_limits_.proxy_hold_ns) {
+    bool holdable = proxy_hold_.Holdable();
+    auto step = proxy_hold_.Check();
+    if (step != f::l7::ProxyHold::Step::kUnhold) {
+      if (holdable && !proxy_hold_.Holdable()) {
+        // The link retiring let go, and no other: a broker that goes
+        // from here is a reset again, as with no link.
+        StopTerms();
+        for (auto& t : terms_) {
+          t->term.SetHoldable(false);
+        }
+        StartTerms();
+      }
       return;
     }
     spdlog::warn("proxy to: no fwd handed off within {} s; the listeners "
                  "are no longer held, and what waited is reset",
                  term_limits_.proxy_hold_ns / kNsPerSec);
-    ::close(held_link_);
-    held_link_ = -1;
-    proxy_hold_since_ = 0;
     StopTerms();
     for (auto& t : terms_) {
       t->term.Unhold();
@@ -951,6 +944,9 @@ class Service : public f::l7::Intake::Host {
   /// back (f/l7/intake.h).
   f::l7::Intake intake_{&store_, &shared_.counters, this, offers_ahead_};
   f::l7::TermLimits term_limits_;
+  /// `proxy to` across fwd's restart: the sk_lookup links f-l7 keeps,
+  /// and the hold's time (f/l7/proxy_hold.h).
+  f::l7::ProxyHold proxy_hold_;
   std::vector<std::unique_ptr<TermSlot>> terms_;
   std::atomic<bool> terms_stopping_{false};
   /// Gateway API passthrough: what the last gateway update handed (its
@@ -970,12 +966,6 @@ class Service : public f::l7::Intake::Host {
   uint64_t gw_hold_since_ = 0;
   std::unique_ptr<TermSlot> gw_slot_;
   std::atomic<bool> gw_stopping_{false};
-  /// `proxy to` across fwd's restart: the sk_lookup link of the fwd in
-  /// force (`ProxyHold`), and of the one that went while its listeners
-  /// are held (`HoldProxy`), and since when; -1 and 0 otherwise.
-  int proxy_link_ = -1;
-  int held_link_ = -1;
-  uint64_t proxy_hold_since_ = 0;
   std::string stats_path_;
   std::string health_path_;
   std::vector<std::unique_ptr<Slot>> workers_;

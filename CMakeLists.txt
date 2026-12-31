@@ -528,6 +528,7 @@ add_library(libf-l7d STATIC
   src/l7/health.cc
   src/l7/intake.cc
   src/l7/policy_store.cc
+  src/l7/proxy_hold.cc
   src/l7/raw_socket.cc
   src/l7/refusal.cc
   src/l7/report.cc
