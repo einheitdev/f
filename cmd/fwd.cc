@@ -15,7 +15,9 @@
 #include <fstream>
 #include <print>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <CLI/CLI.hpp>
@@ -27,6 +29,7 @@
 #include "f/config.h"
 #include "f/engine.h"
 #include "f/ipv6_forwarding.h"
+#include "f/l7_host.h"
 #include "f/libbpf_log.h"
 #include "f/paths.h"
 #include "f/route_mgr.h"
@@ -40,14 +43,41 @@ void SignalHandler(int) {
   g_interrupted.store(true, std::memory_order_release);
 }
 
+/// The fault point `--testing-die-at` names, for the system tests that
+/// stop an fwd in the middle of f-l7's handoff (f/l7_host.h's
+/// `L7FaultHook`): reached, fwd is killed (`kill`, as a crash) or
+/// stops as on SIGTERM (`exit`), saying nothing more to f-l7. None
+/// when `point` is empty.
+auto TestingFault(const std::string& point, const std::string& how)
+    -> f::L7FaultHook {
+  if (point.empty()) {
+    return nullptr;
+  }
+  return [point, how](std::string_view at) {
+    if (at != point) {
+      return false;
+    }
+    spdlog::warn("testing: fwd {} at f-l7's fault point {}",
+                 how == "kill" ? "killed" : "exiting", at);
+    spdlog::default_logger()->flush();
+    if (how == "kill") {
+      ::raise(SIGKILL);
+    }
+    g_interrupted.store(true, std::memory_order_release);
+    return true;
+  };
+}
+
 auto RunEngine(const std::string& sock_addr,
                const std::string& pin_path,
                const std::string& bundle_dir,
                const f::DaemonConfig& cfg,
                const std::string& config_path,
                const std::string& log_level,
-               const std::string& change_rules) -> int {
+               const std::string& change_rules,
+               f::L7FaultHook fault) -> int {
   f::Engine engine;
+  engine.l7.SetFaultHook(std::move(fault));
   engine.change_rules_path = change_rules;
   // Where a runtime log level goes to survive a restart, and what is
   // running now so `show status` reports the level rather than a
@@ -228,6 +258,21 @@ int main(int argc, char** argv) {
                                              "info", "warn",
                                              "error"}));
   (void)opt_config;
+  // For the system tests alone (tests/system/test_l7_gateway.py's
+  // proxyrestart): an fwd that dies in the middle of f-l7's handoff.
+  std::string testing_die_at;
+  std::string testing_die_by = "kill";
+  std::vector<std::string> points(f::kL7FaultPoints.begin(),
+                                  f::kL7FaultPoints.end());
+  app.add_option("--testing-die-at", testing_die_at,
+                 "TESTING ONLY: die at this point of f-l7's handoff")
+      ->check(CLI::IsMember(points))
+      ->group("Testing");
+  app.add_option("--testing-die-by", testing_die_by,
+                 "TESTING ONLY: how --testing-die-at dies: kill (a "
+                 "crash) or exit (as on SIGTERM)")
+      ->check(CLI::IsMember({"kill", "exit"}))
+      ->group("Testing");
 
   std::string verify_dir;
   auto* verify = app.add_subcommand(
@@ -441,7 +486,8 @@ int main(int argc, char** argv) {
   // the fork, but the pid it records must be the child's.
   f::StampPidLock(lock_fd);
   int rc = RunEngine(socket_addr, pin_path, bundle_dir, cfg,
-                     resolved_config, log_level, change_rules);
+                     resolved_config, log_level, change_rules,
+                     TestingFault(testing_die_at, testing_die_by));
   f::ReleasePidLock(lock_fd, f::kEnginePidPath);
   return rc;
 }

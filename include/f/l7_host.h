@@ -15,6 +15,7 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <expected>
@@ -24,6 +25,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -142,6 +144,60 @@ auto LoadBpfRelabel(const std::string& object_path,
                     const std::string& pin_root)
     -> std::expected<RelabelPrograms, std::string>;
 
+/// What fwd told the connected f-l7 of the proxy hold (f/l7/handoff.h's
+/// `kUpdateProxyHold`), and so what fwd's exit leaves to it. The order
+/// on the connection: the handoff as f-l7 connects (where a bundle is
+/// loaded), f-l7's hello, then the update, with the sk_lookup link where
+/// the bundle terminates flows; again whenever the link is another.
+class L7HoldPeer {
+ public:
+  /// f-l7's hello, and whether it says it holds (`HelloHoldsProxy`).
+  void Hello(bool holds) { holds_ = holds; }
+  /// Whether an update is due, the link in force being of generation
+  /// `gen` (`L7Lookup::Generation`): to an f-l7 that holds, when it is
+  /// not the one sent last.
+  [[nodiscard]] auto Due(uint64_t gen) const -> bool {
+    return holds_ && !(sent_ && gen_ == gen);
+  }
+  /// An update went out, with the link or with none, of generation
+  /// `gen`.
+  void Sent(bool link, uint64_t gen) {
+    sent_ = true;
+    sent_link_ = link;
+    gen_ = gen;
+  }
+  /// Whether f-l7 holds the listeners across fwd's restart: it said it
+  /// does and was handed the link.
+  [[nodiscard]] auto Held() const -> bool { return holds_ && sent_link_; }
+  /// Whether fwd exiting (`kept`: with its datapath kept, `on_stop:
+  /// keep`) leaves what the listeners queued to f-l7, which accepts it
+  /// once the next fwd's handoff comes; else fwd resets it. Before the
+  /// link went (an exit between the handoff and the hello's answer),
+  /// f-l7 holds by the link of the fwd before, if any, whose program
+  /// picks the old listeners, not these.
+  [[nodiscard]] auto LeavesQueued(bool kept) const -> bool {
+    return kept && Held();
+  }
+  /// The connection gone: nothing told.
+  void Reset() { *this = L7HoldPeer{}; }
+
+ private:
+  bool holds_ = false;
+  bool sent_ = false;
+  bool sent_link_ = false;
+  uint64_t gen_ = 0;
+};
+
+/// A test's fault point in f-l7's handoff (fwd's `--testing-die-at`,
+/// never set otherwise): called with the point's name (`kL7FaultPoints`)
+/// as fwd reaches it. True stops the host from sending f-l7 anything
+/// more, as in an fwd whose exit has begun.
+using L7FaultHook = std::function<bool(std::string_view point)>;
+/// f-l7's connection accepted, nothing sent; the handoff sent; the
+/// proxy-hold update sent with the sk_lookup link.
+inline constexpr std::array<std::string_view, 3> kL7FaultPoints = {
+    "accept", "handoff", "proxy_hold"};
+
 class L7Host {
  public:
   L7Host() = default;
@@ -209,6 +265,8 @@ class L7Host {
   /// f/l7/handoff.h's `kUpdateProxyHold`) what they queued is left for
   /// it, not reset. Before `Stop`.
   void ReleaseTerminate() { release_term_ = true; }
+  /// A test's fault points (`L7FaultHook`); none by default.
+  void SetFaultHook(L7FaultHook hook) { fault_ = std::move(hook); }
   /// Every datagram waiting (f/l7/report.h): drop events decoded into
   /// `out`, f-l7's report and the names of decided flows kept here.
   /// `now_ns` (CLOCK_MONOTONIC) is when a report counts as received.
@@ -294,6 +352,9 @@ class L7Host {
 
  private:
   void SendOffer();
+  /// The test's fault point `point` reached: whether the hook stopped
+  /// the handoff there (and every one after).
+  auto Fault(std::string_view point) -> bool;
   /// To an f-l7 whose hello said it holds (`HelloHoldsProxy`): the
   /// sk_lookup link, or none, whenever it is not the one sent last.
   void SendProxyHold();
@@ -335,10 +396,10 @@ class L7Host {
   /// The connected f-l7's hello said it holds (`SendProxyHold`); the
   /// link generation sent it (`L7Lookup::Generation`), whether that
   /// carried a link, and whether one was sent at all.
-  bool peer_holds_ = false;
-  bool hold_sent_ = false;
-  bool hold_sent_link_ = false;
-  uint64_t hold_sent_gen_ = 0;
+  L7HoldPeer hold_peer_;
+  /// The test's fault hook, and whether it stopped the handoff.
+  L7FaultHook fault_;
+  bool faulted_ = false;
   /// `ReleaseTerminate` was called.
   bool release_term_ = false;
   LinkWatch links_;

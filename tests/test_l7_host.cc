@@ -445,6 +445,147 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   std::filesystem::remove_all(dir);
 }
 
+// fwd B's handoff to an f-l7 that holds for fwd A, B gone at each point
+// (`L7HoldPeer`): whether B's exit leaves to f-l7 what B's listeners
+// queued, or resets it. A crash leaves the kernel as it is either way;
+// a clean exit with the datapath kept (`kept`) asks.
+TEST(L7HoldPeerTest, BeforeTheHelloNothingIsLeft) {
+  L7HoldPeer peer;
+  EXPECT_FALSE(peer.Due(0)) << "nothing is sent before the hello";
+  EXPECT_FALSE(peer.Held());
+  EXPECT_FALSE(peer.LeavesQueued(true));
+}
+
+TEST(L7HoldPeerTest, AHelloAnsweredWithNoLinkLeavesNothing) {
+  L7HoldPeer peer;
+  peer.Hello(true);
+  EXPECT_TRUE(peer.Due(0));
+  peer.Sent(false, 0);
+  EXPECT_FALSE(peer.Due(0));
+  EXPECT_FALSE(peer.Held());
+  EXPECT_FALSE(peer.LeavesQueued(true));
+}
+
+TEST(L7HoldPeerTest, AfterTheHandoffBeforeTheLinkNothingIsLeft) {
+  // The handoff went as f-l7 connected; the hello is not answered yet.
+  // f-l7 holds by A's link, whose program picks A's listeners: what
+  // B's queued, which is nothing while A's program picks, is B's.
+  L7HoldPeer peer;
+  peer.Hello(true);
+  EXPECT_TRUE(peer.Due(1));
+  EXPECT_FALSE(peer.LeavesQueued(true));
+}
+
+TEST(L7HoldPeerTest, AfterTheLinkAKeptExitLeavesWhatQueued) {
+  L7HoldPeer peer;
+  peer.Hello(true);
+  peer.Sent(true, 1);
+  EXPECT_TRUE(peer.Held());
+  EXPECT_TRUE(peer.LeavesQueued(true));
+  EXPECT_FALSE(peer.LeavesQueued(false))
+      << "a detaching exit takes the datapath out and resets";
+  // The same link again (a reload swapped the program inside it): not
+  // sent again; another link: sent.
+  EXPECT_FALSE(peer.Due(1));
+  EXPECT_TRUE(peer.Due(2));
+  peer.Reset();
+  EXPECT_FALSE(peer.Held());
+  EXPECT_FALSE(peer.Due(2));
+}
+
+TEST(L7HoldPeerTest, AnFl7FromBeforeIsToldNothing) {
+  L7HoldPeer peer;
+  peer.Hello(false);
+  EXPECT_FALSE(peer.Due(1));
+  EXPECT_FALSE(peer.LeavesQueued(true));
+}
+
+// Root only: the raw sockets need CAP_NET_RAW.
+TEST(L7HostTest, AFaultPointStopsTheHandoffWhereItIs) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("f-l7-fault-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream(dir / "l7.json") << R"({"tables": {}})";
+  }
+  std::array<int, 2> p{};
+  ASSERT_EQ(::pipe(p.data()), 0);
+  ZoneBundleHandles bundle;
+  bundle.l7_manifest = {{"abi", 1}, {"zones", nlohmann::json::object()}};
+  bundle.l7_ring_fds = {p[0], p[0], p[0], p[0]};
+  bundle.conntrack_fd = p[0];
+  nlohmann::json hello = {{"hello", 1},
+                          {"gateway", nlohmann::json::array()},
+                          {"proxy_hold", 1}};
+  // Stopped at `point`: what the client was sent, and the points seen.
+  auto run = [&](std::string_view point, std::vector<std::string>* seen)
+      -> std::vector<nlohmann::json> {
+    const auto sock = (dir / "l7.sock").string();
+    std::vector<nlohmann::json> got;
+    L7Host host;
+    L7Settings s;
+    s.enabled = true;
+    s.mark = 0x10000000;
+    s.socket = sock;
+    if (!host.Start(s)) {
+      return got;
+    }
+    host.SetFaultHook([point, seen](std::string_view at) {
+      seen->emplace_back(at);
+      return at == point;
+    });
+    host.Offer(bundle, dir.string());
+    int client = Connect(sock);
+    host.OnListen();
+    // The hello, as f-l7 sends it on connecting, and a reload's offer.
+    l7::SendHandoff(client, hello, {});
+    host.OnPeer();
+    host.Offer(bundle, dir.string());
+    for (;;) {
+      std::array<uint8_t, 4> peek{};
+      if (::recv(client, peek.data(), peek.size(),
+                 MSG_PEEK | MSG_DONTWAIT) <= 0) {
+        break;
+      }
+      auto h = l7::RecvHandoff(client);
+      if (!h) {
+        break;
+      }
+      got.push_back(h->doc);
+      h->CloseAll();
+    }
+    ::close(client);
+    host.Stop();
+    return got;
+  };
+  std::vector<std::string> seen;
+  auto got = run("none", &seen);
+  if (got.empty()) {
+    ::close(p[0]);
+    ::close(p[1]);
+    std::filesystem::remove_all(dir);
+    GTEST_SKIP() << "the handoff socket did not start (not root)";
+  }
+  // Not stopped: the handoff, the answer to the hello (no link: the
+  // bundle terminates nothing), the reload's handoff.
+  ASSERT_EQ(got.size(), 3U);
+  EXPECT_TRUE(l7::IsProxyHoldUpdate(got[1]));
+  EXPECT_EQ(seen, (std::vector<std::string>{"accept", "handoff", "handoff"}));
+  // At the accept: nothing.
+  seen.clear();
+  EXPECT_TRUE(run("accept", &seen).empty());
+  EXPECT_EQ(seen, std::vector<std::string>{"accept"});
+  // After the handoff: that alone, the hello unanswered.
+  seen.clear();
+  got = run("handoff", &seen);
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_FALSE(l7::IsProxyHoldUpdate(got[0]));
+  EXPECT_EQ(seen, (std::vector<std::string>{"accept", "handoff"}));
+  ::close(p[0]);
+  ::close(p[1]);
+  std::filesystem::remove_all(dir);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

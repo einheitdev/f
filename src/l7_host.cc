@@ -400,10 +400,8 @@ void L7Host::DropPeer() {
   // goes stale and the datapath drops the SYN (fail closed). Not as fwd
   // exits with an f-l7 that holds them, which accepts what they queued
   // once the next fwd's handoff comes.
-  bool left = release_term_ && peer_holds_ && hold_sent_link_;
-  peer_holds_ = false;
-  hold_sent_ = false;
-  hold_sent_link_ = false;
+  bool left = hold_peer_.LeavesQueued(release_term_);
+  hold_peer_.Reset();
   if (left) {
     spdlog::info("f-l7: the proxy listeners left to f-l7, which holds "
                  "them until the next fwd");
@@ -414,14 +412,20 @@ void L7Host::DropPeer() {
   }
 }
 
+auto L7Host::Fault(std::string_view point) -> bool {
+  if (!faulted_ && fault_ && fault_(point)) {
+    spdlog::warn("f-l7: the handoff stopped at the test's fault point {}",
+                 point);
+    faulted_ = true;
+  }
+  return faulted_;
+}
+
 void L7Host::SendProxyHold() {
-  if (peer_fd_ < 0 || !peer_holds_) {
+  if (peer_fd_ < 0 || faulted_ || !hold_peer_.Due(lookup_.Generation())) {
     return;
   }
   int link = lookup_.LinkFd();
-  if (hold_sent_ && hold_sent_gen_ == lookup_.Generation()) {
-    return;
-  }
   std::vector<l7::NamedFd> fds;
   if (link >= 0) {
     fds.push_back({std::string(l7::kFdLookupLink), link});
@@ -438,13 +442,14 @@ void L7Host::SendProxyHold() {
     spdlog::warn("f-l7: the proxy hold not sent: {}", sent.error());
     return;
   }
-  hold_sent_ = true;
-  hold_sent_link_ = link >= 0;
-  hold_sent_gen_ = lookup_.Generation();
+  hold_peer_.Sent(link >= 0, lookup_.Generation());
   spdlog::info("f-l7: {}", link >= 0
                                ? "handed the sk_lookup link, to hold the "
                                  "proxy listeners while fwd is away"
                                : "no sk_lookup link to hold");
+  if (link >= 0) {
+    (void)Fault("proxy_hold");
+  }
 }
 
 void L7Host::StopTerminate() {
@@ -795,7 +800,8 @@ void L7Host::OnGuardLinkEvents(const LinkDrain& drain, int inject_fd,
 }
 
 auto L7Host::OfferAhead(const std::string& bundle_dir) -> bool {
-  if (!settings_.enabled || peer_fd_ < 0 || !offers_ahead_ok_) {
+  if (!settings_.enabled || peer_fd_ < 0 || !offers_ahead_ok_ ||
+      faulted_) {
     return false;
   }
   auto doc = L7RulesetOffer(bundle_dir, ReadWhole);
@@ -824,7 +830,7 @@ auto L7Host::OfferAhead(const std::string& bundle_dir) -> bool {
 }
 
 void L7Host::SendOffer() {
-  if (peer_fd_ < 0 || offer_.is_null()) {
+  if (peer_fd_ < 0 || offer_.is_null() || faulted_) {
     return;
   }
   std::vector<l7::NamedFd> fds;
@@ -862,12 +868,18 @@ void L7Host::SendOffer() {
   ++handoffs_;
   spdlog::info("f-l7: handed off {} descriptors and the ruleset of {}",
                fds.size(), offer_.value("bundle", std::string{}));
+  (void)Fault("handoff");
 }
 
 void L7Host::OnListen() {
   int fd = ::accept4(listen_fd_, nullptr, nullptr,
                      SOCK_CLOEXEC | SOCK_NONBLOCK);
   if (fd < 0) {
+    return;
+  }
+  if (faulted_) {
+    // Stopped at a fault point: nobody more is served.
+    ::close(fd);
     return;
   }
   ucred cred{};
@@ -895,6 +907,9 @@ void L7Host::OnListen() {
     broker_.Start(broker[0], settings_.mark);
   }
   spdlog::info("f-l7 connected (pid {}, uid {})", cred.pid, cred.uid);
+  if (Fault("accept")) {
+    return;
+  }
   SendOffer();
   // The Gateways it serves, whether or not the policy holds flows,
   // once its hello says which listeners it held across a restart of
@@ -904,6 +919,9 @@ void L7Host::OnListen() {
 }
 
 void L7Host::OnPeer() {
+  if (faulted_) {
+    return;
+  }
   // f-l7's hello: a handoff's header and document, the listeners it
   // held attached. Read whole or not at all, from a socket that does
   // not block.
@@ -935,7 +953,7 @@ void L7Host::OnPeer() {
       return;
     }
     if (l7::IsHello(h->doc)) {
-      peer_holds_ = l7::HelloHoldsProxy(h->doc);
+      hold_peer_.Hello(l7::HelloHoldsProxy(h->doc));
       gateway_.Hello(std::move(*h), MonoNs());
       SendProxyHold();
       return;
@@ -1145,7 +1163,7 @@ auto L7Host::Status() const -> nlohmann::json {
             {"transparent_rules", routes_.Proxies().size()},
             {"broker_refused", broker_.Refused()},
             {"drained", drained_},
-            {"held_by_l7", peer_holds_ && hold_sent_link_}}},
+            {"held_by_l7", hold_peer_.Held()}}},
           {"gateway", gateway_.Status()},
           {"socket", settings_.socket},
           {"last_error", last_error_}};
