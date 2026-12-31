@@ -341,7 +341,7 @@ kubectl -n demo exec client -- wget -qO- -T 5 http://example.com \
 
 ## 6. A ban written in FWL: FirewallPolicy
 
-NetworkPolicy says who may talk to whom. It cannot ban a source for what it does. A [FirewallPolicy](kubernetes.md#firewallpolicy-policy-written-in-fwl) can: its body is an FWL program, and it carries its own tests. This one bans, for a minute, any source that opens more than four connections a second to the web server:
+NetworkPolicy says who may talk to whom. It cannot ban a source for what it does. A [FirewallPolicy](kubernetes.md#firewallpolicy-policy-written-in-fwl) can: its body is an FWL program, and it carries its own tests. This one bans, for a minute, any source that opens four connections in one second to the web server:
 
 ```sh
 cat > web-guard.yaml <<'EOF'
