@@ -257,7 +257,11 @@ Scenarios, each with its control (`--only` picks):
             (SIGTERM with `on_stop: keep`, then SIGKILL) drops not one
             connection, new ones waiting for the next fwd's broker; a
             held one carries bytes both ways throughout; served again
-            after. Stopped by SIGTERM with `on_stop: detach`, not one
+            after. Killed, and the next fwd dying at each point of its
+            handoff (`fwd --testing-die-at`, killed or exiting), the
+            third one's handoff serves what queued, not one connection
+            failing; with the third past the hold, what waited is
+            reset. Stopped by SIGTERM with `on_stop: detach`, not one
             connection reaches the server around HAProxy, IPv4 or IPv6,
             a new one made while fwd is away connects to nothing, and
             it is served again after. The gap and the longest a
@@ -5658,21 +5662,30 @@ def handoffs(b):
 
 
 def proxy_restart_round(b, label, sig, gap, strict=True, around=True,
-                        relayed=True):
+                        relayed=True, restart=None):
   """`proxy to` load across a restart of fwd by `sig`: the rows, and
   what f-l7 counted. `strict`: nothing may fail (else the numbers are
   said and only being served again is checked); `around`: no
   connection may reach the server around HAProxy, `relayed`: the
-  connections held open carry bytes throughout (else each is said)."""
-  print(f"  {label}: fwd stopped by {signal.Signals(sig).name}, started "
-        f"again {gap} s later, under load")
+  connections held open carry bytes throughout (else each is said).
+  `restart`, where given, is the restart instead: it returns whether
+  the last fwd it started runs, and f-l7's handoff count before that
+  one."""
+  if restart is None:
+    print(f"  {label}: fwd stopped by {signal.Signals(sig).name}, started "
+          f"again {gap} s later, under load")
+  else:
+    print(f"  {label}, under load")
   n_srv = len(b.server_records())
   load = proxy_load(b, 15 + gap, held=2)
   time.sleep(3)
   before = b.counters()
   taken = handoffs(b)
   t_stop = time.time()
-  up = b.restart_fwd(sig, gap)
+  if restart is None:
+    up = b.restart_fwd(sig, gap)
+  else:
+    up, taken = restart()
   t_up = time.time()
   deadline = time.monotonic() + 15
   while handoffs(b) == taken and time.monotonic() < deadline:
@@ -5723,6 +5736,67 @@ def proxy_restart_round(b, label, sig, gap, strict=True, around=True,
                                 for r in again.values()),
         {t: r["counts"] for t, r in again.items()})
   return rows, grew
+
+
+def proxy_double_restart(b, point, how, gap):
+  """fwd A killed, fwd B started and dying at `point` of f-l7's handoff
+  (`--testing-die-at`, by `how`: kill or exit), fwd C started `gap` s
+  after B went: whether C runs, and f-l7's handoff count before C."""
+  b.fwd.send_signal(signal.SIGKILL)
+  b.fwd.wait(timeout=10)
+  argv = b.fwd_argv
+  b.fwd_argv = (argv[:-1] + ["--testing-die-at", point,
+                             "--testing-die-by", how] + argv[-1:])
+  start = len(b.fwd_text())
+  try:
+    b.run_fwd()
+    try:
+      rc = b.fwd.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+      rc = None
+  finally:
+    b.fwd_argv = argv
+  said = b.fwd_text()[start:]
+  died = (f"at f-l7's fault point {point}" in said and
+          rc == (-signal.SIGKILL if how == "kill" else 0))
+  check(f"fwd B died at {point} ({how})", died, (rc, said[-1500:]))
+  if rc is None:
+    b.fwd.kill()
+    b.fwd.wait()
+  time.sleep(gap)
+  taken = handoffs(b)
+  return b.run_fwd(), taken
+
+
+def proxy_double_rounds(b):
+  """`proxy to` across a second fwd that dies in the middle of its
+  handoff: f-l7 holds, with the link of the fwd before where the second
+  one's never came, and the third one's handoff serves what queued.
+  Each point, each way of dying: not one connection fails or goes
+  around the proxy."""
+  for point in ("accept", "handoff", "proxy_hold"):
+    for how in ("kill", "exit"):
+      proxy_restart_round(
+          b, f"double restart: B dies at {point} ({how})", signal.SIGKILL,
+          1.0, restart=lambda p=point, h=how: proxy_double_restart(
+              b, p, h, 1.0))
+  # Past the bound: B goes after its handoff and before its link, and
+  # no fwd comes for longer than f-l7 holds. What waited is reset, and
+  # it is as before the hold.
+  check("f-l7 restarted holding for 1.5 s at most",
+        b.start_l7("--proxy-hold-ms", "1500"), b.l7_text()[-2000:])
+  start = len(b.l7_text())
+  _, grew = proxy_restart_round(
+      b, "double restart: B dies at handoff (kill), C past the hold",
+      signal.SIGKILL, 4.0, strict=False,
+      restart=lambda: proxy_double_restart(b, "handoff", "kill", 4.0))
+  said = b.l7_text()[start:]
+  check("double restart past the hold: f-l7 let the link go and reset "
+        "what waited", "no fwd handed off within 1 s" in said and
+        grew.get("term_held", 0) >= grew.get("term_hold_expired", 0),
+        (grew, said[-1500:]))
+  check("f-l7 back to holding for the default bound", b.start_l7(),
+        b.l7_text()[-2000:])
 
 
 def proxy_mixed(b, bundle):
@@ -5811,6 +5885,7 @@ def scenario_proxyrestart(b):
         (r, proxy_status(b), {t: x["counts"] for t, x in rows.items()}))
   proxy_restart_round(b, "clean restart", signal.SIGTERM, 3.0)
   proxy_restart_round(b, "crash", signal.SIGKILL, 1.0)
+  proxy_double_rounds(b)
   # The bound: an fwd away for longer than f-l7 holds. What waited is
   # reset, and then it is as before the hold.
   check("f-l7 restarted holding for 1.5 s at most",
