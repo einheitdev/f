@@ -224,8 +224,11 @@ void Terminator::Rebind(int listen4, int listen6, CtMaps maps,
   maps_ = maps;
   dialer_ = dialer;
   drops_ = drops;
-  holding_ = false;
+  bool held = std::exchange(holding_, false);
   Listening(true);
+  if (held) {
+    ResumeDrains();
+  }
   if (dialer == nullptr) {
     return;
   }
@@ -270,8 +273,13 @@ void Terminator::Listening(bool on) {
 }
 
 void Terminator::Hold() {
-  // The kernel queues what comes until a broker is there to serve it.
+  // The kernel queues what comes until a broker is there to serve it,
+  // on the listeners being drained too: the program held may be the
+  // one that gives them SYNs.
   Listening(false);
+  for (const auto& d : drain_) {
+    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, d.fd, nullptr);
+  }
   dialer_ = nullptr;
   holding_ = true;
 }
@@ -291,6 +299,7 @@ void Terminator::Unhold() {
     }
   }
   Listening(true);
+  ResumeDrains();
 }
 
 void Terminator::Drain(const std::vector<int>& listeners) {
@@ -299,6 +308,16 @@ void Terminator::Drain(const std::vector<int>& listeners) {
     if (fd >= 0) {
       drain_.push_back({.fd = fd, .until_ns = until});
     }
+  }
+  if (!holding_) {
+    WatchDrains();
+  }
+}
+
+void Terminator::ResumeDrains() {
+  uint64_t until = Now() + limits_.drain_ns;
+  for (auto& d : drain_) {
+    d.until_ns = until;
   }
   WatchDrains();
 }
@@ -324,11 +343,20 @@ auto Terminator::ProxyWaiting() const -> size_t {
 }
 
 void Terminator::AwaitLeg(Conn& c, uint64_t now) {
+  // The bound is the connection's, from the first time it waited: an
+  // fwd that went again after deciding it gives it no more time.
+  if (c.hold_until_ns == 0) {
+    c.hold_until_ns = now + limits_.proxy_hold_ns;
+  } else if (now >= c.hold_until_ns) {
+    Bump(shared_->counters.term_hold_expired);
+    End(c, true);
+    return;
+  }
   if (c.phase != Phase::kAwait) {
     Bump(shared_->counters.term_held);
   }
   c.phase = Phase::kAwait;
-  c.deadline_ns = now + limits_.proxy_hold_ns;
+  c.deadline_ns = c.hold_until_ns;
   Update(c);
 }
 
@@ -362,6 +390,7 @@ void Terminator::Redecide(Conn& c, uint64_t now) {
   view.wire = c.flow;
   view.tail = c.tail;
   c.early = DecideEarly(*zone, view, policy->tables);
+  c.early_of = policy;
   auto r = ExtractFacts(c.head);
   if (r.status == Extraction::kDone || c.client_eof ||
       c.head.size() >= kHeadMax) {
@@ -586,6 +615,7 @@ void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
   view.wire = flow;
   view.tail = c.tail;
   c.early = DecideEarly(*zone, view, policy->tables);
+  c.early_of = policy;
   if (c.early) {
     // Decided by the tuple alone (dropped or connected onward now, its
     // bytes read when they come), or to a transparent proxy (no header,
@@ -800,6 +830,9 @@ void Terminator::Decide(Conn& c, bool deadline, uint64_t now) {
     End(c, true);
     return;
   }
+  // Decided early by a policy since replaced: by this one, so that what
+  // it refuses is not let through by the one before.
+  EarlyNow(c, policy, *zone);
   auto r = ExtractFacts(c.head);
   if (r.status != Extraction::kDone) {
     // The bytes will not become whole: the deadline, the client's end
@@ -821,6 +854,19 @@ void Terminator::Decide(Conn& c, bool deadline, uint64_t now) {
   view.wire = c.flow;
   view.tail = c.tail;
   Act(c, Evaluate(*zone, r.facts, view, policy->tables), r.facts, *zone, now);
+}
+
+void Terminator::EarlyNow(Conn& c,
+                          const std::shared_ptr<const Policy>& policy,
+                          const ZoneRules& zone) {
+  if (!c.early || c.early_of.lock() == policy) {
+    return;
+  }
+  FlowView view;
+  view.wire = c.flow;
+  view.tail = c.tail;
+  c.early = DecideEarly(zone, view, policy->tables);
+  c.early_of = policy;
 }
 
 void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
@@ -1129,8 +1175,8 @@ void Terminator::Update(Conn& c) {
 
 void Terminator::Sweep(uint64_t now) {
   // The listeners of an fwd that went, past their while: what they
-  // queued is taken a last time, then they are closed.
-  if (std::ranges::any_of(drain_, [now](const Drained& d) {
+  // queued is taken a last time, then they are closed. Not while held.
+  if (!holding_ && std::ranges::any_of(drain_, [now](const Drained& d) {
         return now >= d.until_ns;
       })) {
     std::vector<Drained> keep;

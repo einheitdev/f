@@ -208,8 +208,14 @@ class Terminator {
   /// fwd went, and `SetHoldable`: the listeners are kept and accepted
   /// on by none (the kernel queues new connections), and a connection
   /// whose far leg is due waits, its bytes kept and nothing more read,
-  /// for the next `Rebind` with a dialer, or for `proxy_hold_ns`, when
-  /// it is reset. The connections relayed go on.
+  /// for the next `Rebind` with a dialer, or until it has waited
+  /// `proxy_hold_ns` in all, however many fwds went meanwhile, when it
+  /// is reset. The listeners being drained (`Drain`) are kept as the
+  /// others, accepted on by none and closed by none: the program f-l7
+  /// holds may be the one that gives them SYNs (an fwd that went after
+  /// its handoff and before its link, f/l7/proxy_hold.h). The next
+  /// `Rebind` or `Unhold` drains them for `drain_ns` from then. The
+  /// connections relayed go on.
   void Hold();
   /// No fwd came back in time: what waits is reset, and the listeners
   /// are accepted on again with no broker, so a new connection's leg
@@ -217,7 +223,7 @@ class Terminator {
   void Unhold();
   /// The listeners of an fwd that went, owned from here: accepted on
   /// (their connections admitted as any other's) for `drain_ns`, then
-  /// closed.
+  /// closed; while held (`Hold`), neither.
   void Drain(const std::vector<int>& listeners);
   /// Terminated connections waiting for a broker now (`Hold`).
   [[nodiscard]] auto ProxyWaiting() const -> size_t;
@@ -285,8 +291,14 @@ class Terminator {
     uint16_t gw_port = 0;
     bool pended = false;
     uint64_t deadline_ns = 0;
-    /// What the rules said before the bytes (`DecideEarly`).
+    /// What the rules said before the bytes (`DecideEarly`), and of
+    /// which policy: one that has since been replaced (a reload, the
+    /// next fwd's handoff) decides it again (`Decide`).
     std::optional<Decision> early;
+    std::weak_ptr<const Policy> early_of;
+    /// Until when it may wait for a broker (`Hold`), from the first
+    /// time it did; 0 before.
+    uint64_t hold_until_ns = 0;
     std::vector<uint8_t> head;
     std::vector<uint8_t> to_up;
     size_t to_up_off = 0;
@@ -322,6 +334,12 @@ class Terminator {
   void Listening(bool on);
   /// `drain_` in the epoll set again, by their index now.
   void WatchDrains();
+  /// `drain_` drained again after a hold, for `drain_ns` from now.
+  void ResumeDrains();
+  /// `c.early` decided again by `policy`, its zone `zone`, where it was
+  /// decided by another.
+  static void EarlyNow(Conn& c, const std::shared_ptr<const Policy>& policy,
+                       const ZoneRules& zone);
   void OnClient(Conn& c, uint32_t events, uint64_t now);
   void OnUp(Conn& c, uint32_t events, uint64_t now);
   void ReadHead(Conn& c, uint64_t now);

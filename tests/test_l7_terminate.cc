@@ -1016,6 +1016,162 @@ TEST_F(ProxyHoldTest, TheListenersOfTheFwdThatWentAreDrainedThenClosed) {
   ::close(next);
 }
 
+TEST_F(ProxyHoldTest, AListenerBeingDrainedIsHeldAgainForTheNextFwd) {
+  // fwd B took the hold over (its handoff: A's listener drained) and
+  // went before handing its link: A's program, still attached, gives
+  // A's listener the SYNs, so it is held as it was before B, neither
+  // accepted on nor closed when its drain would have ended, and drained
+  // anew from C's handoff.
+  TermLimits tl;
+  tl.drain_ns = 300'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), {}, tl);
+  Away();
+  uint16_t b_port = 0;
+  int b_listener = Listen(&b_port);
+  Pause();
+  term_->Rebind(b_listener, -1, CtMaps{.ct4 = &ct_, .ct6 = &ct_}, &dialer_,
+                &drops_);
+  term_->Drain({::dup(listener_)});
+  Resume();
+  Away();
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  Pause();
+  EXPECT_EQ(term_->Draining(), 1U) << "closed while held";
+  Resume();
+  EXPECT_EQ(Count(shared_->counters.term_accepted), 0U)
+      << "accepted on while held";
+  // C's handoff: what A's listener queued is served.
+  uint16_t c_port = 0;
+  int c_listener = Listen(&c_port);
+  Pause();
+  term_->Rebind(c_listener, -1, CtMaps{.ct4 = &ct_, .ct6 = &ct_}, &dialer_,
+                &drops_);
+  term_->Drain({b_listener});
+  EXPECT_EQ(term_->Draining(), 2U);
+  Resume();
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0) << "what A's listener queued was not served";
+  ::close(p);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_drained) == 1; }));
+  EXPECT_TRUE(Eventually([&] {
+    Pause();
+    bool done = term_->Draining() == 0;
+    Resume();
+    return done;
+  })) << "the listeners drained were not let go of";
+  ::close(c_listener);
+}
+
+TEST_F(ProxyHoldTest, UnheldAListenerBeingDrainedIsDrainedAgain) {
+  TermLimits tl;
+  tl.drain_ns = 200'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), {}, tl);
+  Pause();
+  term_->Drain({::dup(listener_)});
+  Resume();
+  Away();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  Pause();
+  EXPECT_EQ(term_->Draining(), 1U);
+  term_->Unhold();
+  Resume();
+  EXPECT_TRUE(Eventually([&] {
+    Pause();
+    bool done = term_->Draining() == 0;
+    Resume();
+    return done;
+  }));
+}
+
+TEST_F(ProxyHoldTest, AConnectionWaitsTheBoundInAllAcrossTwoFwds) {
+  // A's going, then B's handoff, whose broker went as the leg was asked
+  // (B died): the connection waits on, but not past the bound from the
+  // first time it waited.
+  TermLimits tl;
+  tl.proxy_hold_ns = 600'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), {}, tl);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_accepted) == 1; }));
+  Away();
+  auto first = std::chrono::steady_clock::now();
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.term_held) == 1; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  Pause();
+  dialer_.fail_proxy = true;
+  dialer_.proxy_error = ENOTCONN;
+  Resume();
+  Back();
+  ASSERT_TRUE(
+      Eventually([&] { return Count(shared_->counters.term_held) == 2; }))
+      << "B's broker that went is waited past";
+  Away();
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  auto waited = std::chrono::steady_clock::now() - first;
+  EXPECT_LT(waited, std::chrono::milliseconds(900))
+      << "the second wait gave it more time than the bound";
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_hold_expired) == 1; }));
+  ::close(c);
+}
+
+TEST_F(ProxyHoldTest, AnEarlyDecisionByTheRulesetBeforeIsMadeAgain) {
+  // Admitted under a ruleset that hands the port to squid (decided by
+  // the tuple, waiting for the name); the next handoff's drops it. The
+  // bytes come after: the connection is dropped, not proxied by the
+  // ruleset before.
+  json rs = Retarget(Compiled(), {{80, port_}});
+  auto& zone = rs["zones"]["lan"];
+  json proxy = json::array();
+  json dropping = json::array();
+  for (const auto& r : zone["rules"]) {
+    if (r["action"] == "proxy" && r["upstream"] == "squid") {
+      proxy.push_back(r);
+    }
+    if (r["rule"] == 1) {
+      json d = r;
+      d["when"]["all"].erase(2);
+      dropping.push_back(d);
+    }
+  }
+  json before = rs;
+  before["zones"]["lan"]["rules"] = proxy;
+  before["zones"]["lan"]["rules"].push_back(zone["rules"].back());
+  before["zones"]["lan"]["first_rule"] = proxy[0]["rule"];
+  json after = rs;
+  after["zones"]["lan"]["rules"] = dropping;
+  for (const auto& r : before["zones"]["lan"]["rules"]) {
+    after["zones"]["lan"]["rules"].push_back(r);
+  }
+  after["zones"]["lan"]["first_rule"] = dropping[0]["rule"];
+  TermLimits tl;
+  tl.authority_wait_ns = 2'000'000'000;
+  Start(before, {}, tl);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  ASSERT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_accepted) == 1; }));
+  Pause();
+  Reload(after);
+  Resume();
+  Back();
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Proxied().empty()) << "proxied by the ruleset before";
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_denied) == 1; }));
+}
+
 TEST(L7KernelDialer, BothLegsComeFromFwd) {
   // f-l7 connects nothing itself: the onward leg and the proxy leg are
   // fwd's, and a TIME_WAIT fwd destroyed on the way is counted.
